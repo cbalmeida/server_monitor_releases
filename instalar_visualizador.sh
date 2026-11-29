@@ -50,6 +50,7 @@ G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
 KEYS = {
     "c2rel-2026a": "04046bf9742be8331ae192cc6b9be2698a8d3bbcc4478d9128ff6ac393166efca15729ae448659f0f19d7d44694175849cc86d7973d02b2d7f8b0d33ad3fc70393",   # ativa (secure-enclave)
     "c2res-2026a": "04bf83eb9ece5f1cddd9a124e1f9e33d564e9c89eada31bd1f2f646920b2a34533b8cbbfa4f533d6a6460a60e3cd179bc6999077587e8f4b77512170765f151176",   # reserva (pem-offline)
+    "c2rel-m-69b53421e63eacf1": "0487e408c4082d9df71eb1be42888129a7bab0b65f4f1fab013172517944f4ba76bf54815eaed94859500a4df84d820711f6258079454251b89f20dddcca8e4b65",   # ativa (senha-mestra)
 }
 MARK = b"# c2sig:"
 LINE = re.compile(rb"^# c2sig:v1:([a-z0-9][a-z0-9-]{0,31}):([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}):"
@@ -237,4 +238,4 @@ FIM
 [ "$SELF" -ef "$DIR/instalar_visualizador.sh" ] || cp "$SELF" "$DIR/instalar_visualizador.sh" 2> /dev/null
 read -r -p "Abrir agora? [S/n] " R
 case "$R" in n|N) ;; *) exec ./ver_relatorios.sh ;; esac
-# c2sig:v1:c2rel-2026a:2.28.0:20261129T002042Z:yA9xTnMVTkIcKxnt+txWajXCn3JwvQIBDyakNummp1oVfL1PBSF3/e2yvPdf4qRW/knRG/uRkkuiKbb0WmYhCA==
+# c2sig:v1:c2rel-2026a:2.29.0:20261129T212953Z:JOy6hSpswfby7PKkh73xyhieQyrMCDIZJ/mtItJIcOUChJ5jSLsgqHHvkRtzBJYR0b2sg5qklt8YTmk8UxRWMQ==

@@ -11,7 +11,7 @@
 #
 #  So instala e dispara: baixa o Python 3.8.10 "embeddable" oficial (confere o SHA-256), baixa o
 #  usage_monitor.py, abre o proprio monitor no console para ele perguntar o que faltar (JSON de
-#  configuracao: empresa, nome, Firebase, chave do catalogo) e registra a tarefa agendada
+#  configuracao: empresa, nome, Firebase) e registra a tarefa agendada
 #  "C2 Server Monitor" (ao iniciar o Windows, como SYSTEM, sem limite de tempo, reinicia em falha) que
 #  roda: python.exe -X utf8 usage_monitor.py --service --no-bench
 #  O instalador NAO faz perguntas. Rodar de novo atualiza (configuracao e historico ficam).
@@ -73,6 +73,7 @@ G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
 KEYS = {
     "c2rel-2026a": "04046bf9742be8331ae192cc6b9be2698a8d3bbcc4478d9128ff6ac393166efca15729ae448659f0f19d7d44694175849cc86d7973d02b2d7f8b0d33ad3fc70393",   # ativa (secure-enclave)
     "c2res-2026a": "04bf83eb9ece5f1cddd9a124e1f9e33d564e9c89eada31bd1f2f646920b2a34533b8cbbfa4f533d6a6460a60e3cd179bc6999077587e8f4b77512170765f151176",   # reserva (pem-offline)
+    "c2rel-m-69b53421e63eacf1": "0487e408c4082d9df71eb1be42888129a7bab0b65f4f1fab013172517944f4ba76bf54815eaed94859500a4df84d820711f6258079454251b89f20dddcca8e4b65",   # ativa (senha-mestra)
 }
 MARK = b"# c2sig:"
 LINE = re.compile(rb"^# c2sig:v1:([a-z0-9][a-z0-9-]{0,31}):([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}):"
@@ -611,7 +612,7 @@ Ok "certificados raiz (Firebase, Google, GitHub) verificados pelo Windows"
 # 2. Python 3.8.10 embeddable (dentro da pasta; nao mexe em outro Python da maquina) ---------------
 Write-Host "2. Python $PyVersion ($arch, embeddable)"
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-# so SYSTEM e Administradores acessam a pasta (segredos: server_monitor.live, .catkey, .token; o Python e o
+# so SYSTEM e Administradores acessam a pasta (segredos: server_monitor.live, .agentkey, .token; o Python e o
 # verificador da assinatura). SIDs em vez de nomes: funciona em Windows de qualquer idioma
 cmd /c "icacls `"$Dir`" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F >nul 2>&1" | Out-Null
 if ($LASTEXITCODE -ne 0) { Aviso "nao consegui restringir as permissoes de $Dir (icacls)." } else { Ok "permissoes: so SYSTEM e Administradores" }
@@ -692,7 +693,7 @@ try {
     $cfg = $env:USAGE_MONITOR_CONFIG
     if ($cfg) {
         if (Test-Path $cfg) {
-            Write-Host "  aplicando a configuracao recebida (empresa, nome, Firebase, chave do catalogo)..."
+            Write-Host "  aplicando a configuracao recebida (empresa, nome, Firebase)..."
             & $Py -X utf8 $Prog --config-json $cfg
             if ($LASTEXITCODE -eq 0) { Ok "configuracao aplicada" } else { Aviso "configuracao incompleta: o monitor pergunta o que faltar." }
             Apagar $cfg
@@ -776,4 +777,4 @@ Write-Host @"
  O monitor se atualiza sozinho (verifica a cada 10 min).
 ==================================================
 "@
-# c2sig:v1:c2rel-2026a:2.28.0:20261129T002042Z:hM8iCZmCWC7UoKdxCbFS6FiMMhpnkRlAVV34cTs97ew/fpsKWFmT+t8a1LvOjMSEEf/guS5bfU2eRmSTK9KHPA==
+# c2sig:v1:c2rel-2026a:2.29.0:20261129T212953Z:+6amFKtqjpItiFVnh08ntC83pyXkdrrFZ8pk/11lNLujAZNYQyChAnHQVo2lLUi+MtqL6kB30jwe29gGXetNaA==

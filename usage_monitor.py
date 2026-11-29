@@ -107,7 +107,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.28.0"
+VERSION = "2.29.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -3897,7 +3897,7 @@ def protect_private(path, directory=False):
 def secure_secrets(base):
     """Na partida do coletor: pasta SYNC_DIR e segredos do monitor em base restritos ({nome: bool})."""
     out = {SYNC_DIR: protect_private(os.path.join(base, SYNC_DIR), directory=True)}
-    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE, SQL_CERT_FILE):
+    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, AGENTKEY_FILE, SQL_KEY_FILE, SQL_CERT_FILE):
         p = os.path.join(base, n)
         if os.path.lexists(p):
             out[n] = protect_private(p)
@@ -4028,6 +4028,22 @@ class Identity:
             changed = True
         if changed:
             self.save()
+
+    def renew_id(self, why):
+        """Id novo para esta instalação (REV-229 r3 R3-3; o anterior fica em previous_install_id). Só grava com save()."""
+        self._renew_prev = (self.data.get("previous_install_id"), self.notice)
+        self.data["previous_install_id"] = self.install_id
+        self.data["install_id"] = uuid.uuid4().hex
+        self.notice = why
+
+    def restore_id(self, old):
+        prev, notice = getattr(self, "_renew_prev", (None, ""))
+        self.data["install_id"] = old
+        if prev is None:
+            self.data.pop("previous_install_id", None)
+        else:
+            self.data["previous_install_id"] = prev
+        self.notice = notice
 
     def set_company(self, name):
         self.data["company"] = clean_name(name)
@@ -4312,8 +4328,8 @@ HB_POLL = 5                      # s entre verificações da thread do heartbeat
 HB_BACKOFF, HB_BACKOFF_MAX = 15, 60   # espera após falha do heartbeat: 15 s, 30 s, 60 s, 60 s...
 HB_SUFFIX = ".hb"                 # live_path(log) + HB_SUFFIX, em RAM (/dev/shm): último heartbeat / falhas (para o --view)
 SIGNAL_KEYS = ("release", "config_at", "catalog_at", "agent_config_at", "rename_at",
-               "file_at", "mesh_at", "svc_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11; v2.14; v2.19; v2.24;
-                                                   # v2.28)
+               "file_at", "mesh_at", "svc_at", "crypto_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11;
+                                                                # v2.14; v2.19; v2.24; v2.28; 2.29)
 RENAME_REFRESH = 6 * 3600        # s entre releituras de garantia de rename/<sid> (o aviso signals/<sid>/rename_at antecipa)
 RENAME_RETRY = 300               # s até tentar de novo uma leitura/confirmação de renome que falhou
 NAME_MAX = 80                    # empresa e nome do servidor: até 80 caracteres (--empresa/--nome, renome pela central)
@@ -4523,6 +4539,91 @@ class HttpPool:
 FB_HTTP = HttpPool()               # REST do Firebase RTDB (não a escuta SSE, que já é uma conexão longa)
 
 
+GATE_FILE = "gate.json"            # SYNC_DIR/gate.json: agente parado/suspenso (REV-229 r3 R3-3)
+GATE_RECHECK = 3600                # s: no máximo uma verificação por hora (sem laço de tentativas)
+_GATES = {}                        # caminho do gate.json -> LiveGate (instâncias de LiveStatus do processo dividem)
+_GATES_LOCK = threading.Lock()
+
+
+class GateError(CloudError):
+    """Pedido ao Firebase barrado: o agente está parado (sid removido) ou suspenso (owners/{sid} ausente)."""
+    parked = True
+    denied = True                      # para quem trata recusa (cadastro: gera id novo)
+
+
+class LiveGate:
+    """REV-229 r3 R3-3. "removido" = removed_sids/{sid} existe: PARADO de vez (nada vai ao Firebase; só sai com
+    recadastro explícito, que gera install_id novo). "suspenso" = owners/{sid} ausente (ou de outro uid) sem lápide:
+    também não grava nem atende, mas volta sozinho quando owners/{sid} reaparecer com o mesmo uid (um admin roubado
+    que apaga owners em lote não obriga a recadastrar a frota). Verificação no máximo a cada GATE_RECHECK."""
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.RLock()
+        d = read_json(path)
+        d = d if isinstance(d, dict) else {}
+        self.sid = d.get("sid") if isinstance(d.get("sid"), str) else ""
+        self.state = d.get("state") if d.get("state") in ("removido", "suspenso") else ""
+        self.since = d.get("since") if is_num(d.get("since")) else 0
+        self.checked = d.get("checked") if is_num(d.get("checked")) else 0
+        self.note = clip(d.get("note"), 300) if isinstance(d.get("note"), str) else ""
+        self.owned = d.get("owned") if isinstance(d.get("owned"), str) else ""   # sid já confirmado como meu
+        self.lap_checked = None           # monotonic da última verificação só da lápide (sid ainda não meu)
+        self.mono = None                  # I-r3-b: monotonic da última verificação completa (em memória)
+        self.checking = False
+
+    def due(self, lapide=False):
+        """Passou GATE_RECHECK desde a última verificação? Relógio monotônico em memória (I-r3-b: ajuste do relógio de
+        parede não adia a volta do suspenso); depois de reiniciar, o checked gravado (no futuro = 0)."""
+        if lapide:
+            return self.lap_checked is None or time.monotonic() - self.lap_checked >= GATE_RECHECK
+        if self.mono is not None:
+            return time.monotonic() - self.mono >= GATE_RECHECK
+        wall = self.checked if self.checked <= time.time() else 0
+        return time.time() - wall >= GATE_RECHECK
+
+    def mark_checked(self, lapide=False):
+        if lapide:
+            self.lap_checked = time.monotonic()
+        else:
+            self.mono, self.checked = time.monotonic(), time.time()
+
+    @classmethod
+    def of(cls, base):
+        path = os.path.join(base, SYNC_DIR, GATE_FILE)
+        with _GATES_LOCK:
+            g = _GATES.get(path)
+            if g is None:
+                g = _GATES[path] = cls(path)
+        return g
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            write_private(self.path, json.dumps({"sid": self.sid, "state": self.state, "since": self.since,
+                                                 "checked": self.checked, "note": self.note, "owned": self.owned}))
+        except OSError:
+            pass
+
+    def active(self, sid):
+        return bool(self.state) and self.sid == sid
+
+    def text(self, sid):
+        if not self.active(sid):
+            return ""
+        if self.state == "removido":
+            return ("AGENTE PARADO: servidor removido na central (removed_sids). Nada vai ao Firebase; para voltar, "
+                    "cadastre de novo (gera um id novo)")
+        return ("AGENTE SUSPENSO: o cadastro deste servidor (owners/%s) sumiu do Firebase. Nada vai ao Firebase até "
+                "ele voltar com a mesma identidade (verificado a cada hora)" % sid)
+
+    def say(self, msg):
+        self.note = clip(msg, 300)
+        try:
+            sys.stderr.write("%s %s\n" % (iso_now(), msg))
+        except Exception:
+            pass
+
+
 class LiveStatus:
     """Status atual + medições recentes de cada servidor no Firebase Realtime Database.
 
@@ -4538,11 +4639,114 @@ class LiveStatus:
         self.id_token, self.exp = None, 0.0
         self.tok_lock = threading.Lock()      # worker e thread do heartbeat: um só renova o token
         self.skew = 0.0                       # hora do Firebase - hora local (cabeçalho Date), para pedidos ao banco
+        self.ident = ident
+        self.gate = LiveGate.of(base)
 
     def configured(self):
         return bool(self.db and self.key and os.path.exists(self.path))
 
+    # ---- R3-3: parado (sid removido) / suspenso (owners ausente) ----
+    def gate_sid(self):
+        return getattr(self.ident, "install_id", "") or ""
+
+    def gate_text(self):
+        return self.gate.text(self.gate_sid())
+
+    def gate_paths(self, sid):
+        return ("%s/owners/%s/uid.json" % (self.db, sid), "%s/removed_sids/%s/at.json" % (self.db, sid))
+
+    def gate_block(self, url):
+        """Levanta GateError para qualquer pedido ao banco enquanto parado/suspenso (as leituras da verificação
+        passam). Suspenso: verifica de novo (no máximo 1x por hora) e libera se o cadastro voltou."""
+        g, sid = self.gate, self.gate_sid()
+        base = url.split("?", 1)[0]
+        if not self.db or not url.startswith(self.db + "/") or not base.endswith(".json") or not g.active(sid):
+            return                                        # login (identitytoolkit/securetoken) segue livre
+        if base in self.gate_paths(sid):
+            return                                        # as duas leituras da própria verificação
+        if g.state == "suspenso" and g.due():
+            self.gate_check()
+            if not g.active(sid):
+                return
+        raise GateError(g.text(sid))
+
+    def gate_denied(self):
+        """Regra recusou um pedido: confere (no máximo 1x por hora) se o cadastro deste sid ainda vale."""
+        g, sid = self.gate, self.gate_sid()
+        if g.checking or g.active(sid) or not g.due(lapide=g.owned != sid):
+            return
+        # suspenso só para sid já confirmado como meu; a lápide vale sempre (gate.json apagado não tira do parado)
+        self.gate_check(lapide_only=g.owned != sid)
+
+    def gate_mark(self, sid):
+        if sid and self.gate.owned != sid:
+            self.gate.owned = sid
+            self.gate.save()
+
+    def startup(self, sid):
+        """Partida (thread 'cadastro'): confirma uma vez que owners/{sid} é meu (marca o sid para o R3-3; instalações
+        anteriores à 2.29) e apaga o código de cadastro (v2.24)."""
+        if self.gate.owned != sid and not self.gate.active(sid):
+            mine = False
+            try:
+                mine = self.get("owners/%s/uid" % sid, timeout=15) == self.uid()
+            except CloudError:
+                pass
+            if mine:
+                self.gate_mark(sid)
+            else:
+                self.gate_check(lapide_only=True)         # sem cadastro: o sid está na lápide? (parado de vez)
+        if not self.gate.active(sid):
+            self.drop_code(sid)
+
+    def gate_check(self, lapide_only=False):
+        """owners/{sid}/uid é o meu uid = ok (sai do suspenso). Senão removed_sids/{sid}/at existe = removido (parado
+        de vez), senão suspenso. Falha de rede = não muda nada."""
+        g, sid = self.gate, self.gate_sid()
+        if not sid or g.checking or (g.active(sid) and g.state == "removido"):
+            return
+        with g.lock:
+            g.checking = True
+            try:
+                try:
+                    cur = self.get("owners/%s/uid" % sid, timeout=15)
+                except CloudError as e:
+                    if getattr(e, "code", 0) not in (401, 403):
+                        return
+                    cur = None
+                try:
+                    me = self.uid()
+                except CloudError:
+                    return
+                if cur is not None and cur == me:
+                    g.owned = sid
+                    if g.active(sid):
+                        g.say("Firebase: cadastro do servidor %s voltou (owners/%s com a mesma identidade): agente "
+                              "volta a operar" % (sid, sid))
+                    g.sid, g.state, g.since = "", "", 0
+                    g.mark_checked()
+                    g.save()
+                    return
+                try:
+                    rem = self.get("removed_sids/%s/at" % sid, timeout=15)
+                except CloudError as e:
+                    if getattr(e, "code", 0) not in (401, 403):
+                        return
+                    rem = None
+                state = "removido" if rem is not None else "suspenso"
+                if state == "suspenso" and lapide_only:
+                    g.mark_checked(lapide=True)
+                    return
+                if not (g.active(sid) and g.state == state):
+                    g.sid, g.state, g.since = sid, state, time.time()
+                    g.say(g.text(sid))
+                g.mark_checked()
+                g.save()
+            finally:
+                g.checking = False
+
     def _req(self, url, data, ctype="application/json", method="POST", timeout=30):
+        self.gate_block(url)
         try:
             with self.http(url, data, {"Content-Type": ctype, "User-Agent": "usage-monitor/" + VERSION}, method,
                            timeout) as r:
@@ -4557,6 +4761,8 @@ class LiveStatus:
             err = CloudError(firebase_error(e.code, str(msg)))
             err.code = e.code
             err.denied = "denied" in str(msg).lower()      # regra recusou (não é token vencido)
+            if err.denied and self.db and url.startswith(self.db + "/"):
+                self.gate_denied()                         # R3-3: o cadastro deste sid ainda vale?
             raise err
         except (urllib.error.URLError, OSError) as e:
             raise CloudError("sem conexão com o Firebase (%s)" % getattr(e, "reason", e))
@@ -4607,6 +4813,7 @@ class LiveStatus:
         q = dict(params or {})
         q["auth"] = self.token()
         url = "%s/%s.json?%s" % (self.db, path, urllib.parse.urlencode(q))
+        self.gate_block(url)
         try:
             with self.http(url, None, {"User-Agent": "usage-monitor/" + VERSION}, "GET", timeout) as r:
                 self.note_date(r.headers)
@@ -4614,6 +4821,8 @@ class LiveStatus:
         except urllib.error.HTTPError as e:
             err = CloudError(firebase_error(e.code, ""))
             err.code = e.code
+            if e.code in (401, 403) and not self.gate.checking:
+                self.gate_denied()                         # R3-3: leitura recusada (pode ser token: confere 1x/h)
             raise err
         except (urllib.error.URLError, OSError) as e:
             raise CloudError("sem conexão com o Firebase (%s)" % getattr(e, "reason", e))
@@ -4639,10 +4848,12 @@ class LiveStatus:
         except CloudError:
             cur = None
         if cur == uid:
+            self.gate_mark(sid)
             self.drop_code(sid)
             return "já cadastrado"
         self._req("%s/owners/%s.json?print=silent&auth=%s" % (self.db, sid, urllib.parse.quote(self.token())),
                   json.dumps({"uid": uid, "code": code, "at": {".sv": "timestamp"}}).encode(), method="PUT")
+        self.gate_mark(sid)
         self.drop_code(sid)
         return "cadastrado"
 
@@ -4726,7 +4937,8 @@ class CloudSync:
         install_alert_read(self.base)     # 2.28: alerta do instalador (lido na partida; o status relê se mudar)
 
     def hist_on(self):
-        return bool(self.ident.repo)
+        gt = getattr(self.live, "gate_text", None)
+        return bool(self.ident.repo) and not (gt and gt())    # R3-3: parado/suspenso não sincroniza nada
 
     def configured(self):
         return self.hist_on() or self.live.configured()
@@ -5302,6 +5514,7 @@ class CloudSync:
         ia = install_alert_read(self.base)       # 2.28 (opcional): instalador publicado recusado pelo instalador
         if ia:
             doc["install_alert"] = dict(ia)
+        doc["crypto"] = crypto_of(self).status_doc()   # 2.29: chaves (o que a central usa para o corte do HMAC)
         if fs is not None:                      # schema 2: ocupação de cada filesystem real
             doc["filesystems"] = [{k: f[k] for k in ("mount", "device", "fstype", "total_bytes", "free_bytes", "used_pct")}
                                   for f in fs[:FS_MAX]]
@@ -5397,6 +5610,9 @@ class CloudSync:
         doc = clip({**self.ident_doc(), "monitor_version": VERSION, "timezone": clip(timezone_name(), RTDB_ID_MAX),
                     "hardware": hw, "benchmark": bench, "benchmark_measured": src.get("when", "")[:40],
                     "files_dir": clip(os.path.join(self.base, FILE_DIR), 400)})   # v2.20: recebidos (envio de arquivos)
+        ak = crypto_of(self).info_doc()               # 2.29: pública do agente (a central fixa e sela para ela)
+        if ak:
+            doc["agent_key"] = ak
         h = hashlib.sha1(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         doc["updated_at_ms"] = {".sv": "timestamp"}
         doc.update(self.sql_info)                     # info/<sid> é sobrescrito inteiro: a impressão digital vai junto
@@ -5421,9 +5637,28 @@ class CloudSync:
                         {"applied_id": rid, "applied_at": {".sv": "timestamp"}, "error": clip(error, 256) or None}, timeout=15)
 
     def agent_config(self):
-        """(agent_config/default, agent_config/servers/<sid>): dois GETs pequenos (v2.11)."""
-        return (self.live.get("agent_config/default", timeout=15),
-                self.live.get("agent_config/servers/" + self.ident.install_id, timeout=15))
+        """(agent_config/default, agent_config/servers/<sid>): dois GETs pequenos (v2.11). 2.29 (D9): cada documento
+        só vale com o esig da central (c2-agentcfg-v1) e ts não mais antigo que o último aceito; o recusado conta
+        como ausente (vale o outro e os padrões locais) e o motivo vai no log e em acfg.refused."""
+        sid = self.ident.install_id
+        docs = (self.live.get("agent_config/default", timeout=15),
+                self.live.get("agent_config/servers/" + sid, timeout=15))
+        c = crypto_of(self)
+        out, refused = [], []
+        for target, d in zip(("default", sid), docs):
+            why = agent_cfg_check(target, d, c.acfg_ts(target), c.acfg_esig(target)) if d is not None else None
+            if why:
+                refused.append("%s: %s" % ("geral" if target == "default" else "servidor", why))
+                d = None
+            elif d is not None:
+                c.acfg_seen(target, d["ts"], d["esig"])
+            out.append(d)
+        acfg = getattr(self, "acfg", None)
+        if acfg is not None and refused != getattr(acfg, "refused", []):
+            acfg.refused = refused
+            for r in refused:
+                acfg.say("Configuração da central recusada (%s)" % r)
+        return tuple(out)
 
     def prune(self, st, timeout=30):
         """Retenção na nuvem (1x por dia): apaga, só nos nós desta instalação, o que passou da
@@ -5954,7 +6189,22 @@ class SyncManager:
             self.refresh_agent_cfg()                  # na partida e a cada AGENT_CFG_REFRESH (garantia)
         if sent and time.time() >= self.rename_next and not self.stop_ev.is_set():
             self.check_rename()                       # na partida (pedido feito com o agente offline) e a cada 6 h
+        if sent and time.time() >= crypto_of(self.cloud).next_check and not self.stop_ev.is_set():
+            self.check_crypto()                       # 2.29: fixação e corte, no 1º heartbeat e a cada 6 h
         return sent
+
+    def check_crypto(self):
+        """2.29: agent_keys/{sid} (fixação da pública deste agente) e crypto_config/hmac_cut (corte, lista). Fixação conferida
+        com a senha do banco ainda no formato antigo = o DbAgent relê (a central ressela logo depois de fixar)."""
+        c = crypto_of(self.cloud)
+        try:
+            c.check(self.cloud.live)
+        except Exception:                             # nunca atrapalha o heartbeat
+            c.next_check = time.time() + CRYPTO_RETRY
+            return None
+        if c.pin == "ok" and self.db is not None and c.secrets.get("db") in ("v1", "falhou"):
+            self.db.wake()
+        return c.pin
 
     def refresh_agent_cfg(self):
         """Lê agent_config/default + servers/<sid> e aplica (v2.11). Frequências: valem já (e o próximo heartbeat
@@ -6022,6 +6272,9 @@ class SyncManager:
         if cur["svc_at"] != prev["svc_at"] and self.svc is not None:
             self.svc.wake()
             woke.append("svc")
+        if cur["crypto_at"] != prev["crypto_at"]:
+            self.check_crypto()
+            woke.append("crypto")
         return woke
 
     def check_rename(self):
@@ -6178,6 +6431,9 @@ class SyncManager:
             return "", ""
         if not self.cloud.live.configured():
             return "FIREBASE NÃO CONFIGURADO: rode --firebase-setup", "erro"
+        gt = self.cloud.live.gate_text() if hasattr(self.cloud.live, "gate_text") else ""
+        if gt:
+            return gt, "erro"                             # R3-3: parado/suspenso
         hb = self.hb_info()
         if hb.get("fails") and time.time() - (hb.get("ok_at") or 0) > self.eff()["offline_after"]:
             return "NUVEM: FALHA · sinal de vida atrasado", "erro"   # o Central já mostra 'sem comunicação'
@@ -6209,22 +6465,72 @@ DB_AUDIT_FILE = "server_monitor_db_audit.log"   # auditoria local: uma linha JSO
 DB_SUFFIX = ".db"               # live_path(log) + DB_SUFFIX, em RAM: estado para o painel e pedidos em execução
 # v2.24: sem conexão padrão no código (a credencial saiu do programa público). Sem db_config/{sid} o acesso fica
 # parado com db_status.config_source "sem_config"; a central grava a conexão com a senha cifrada (password_seal).
-DB_SEAL_AAD = "db_config:%s:password"   # aad do seal da senha (c2-seal-v1, chave do catálogo), docs/PROPOSTA_BANCO.md
+DB_SEAL_AAD = "db_config:%s:password"   # aad da senha selada antiga: password_seal (v1., catkey)
+
+
+def db_seal_aad2(sid, cfg):
+    """REV-16 r5 A-r5-1: aad do password_eseal (c2-seal-v2) amarrado ao destino da senha:
+    "db_config:<sid>:password" LF host LF port LF dbname LF user (como estão no db_config; ausente = ""). Mudou a
+    conexão = a senha selada não abre (um admin que troca o host não leva a senha junto)."""
+    return "\n".join((DB_SEAL_AAD % sid, str(cfg.get("host", "")), str(cfg.get("port", "")), str(cfg.get("dbname", "")),
+                      str(cfg.get("user", ""))))
+
+
+def dest_seal_aad2(base, url):
+    """REV-16 r5 A-r5-1: aad do segredo selado (c2-seal-v2) que vai para uma url configurável: base LF url
+    (token do depósito: file:<sid>:<fid> / pull:<sid>:<fid>; meshid: mesh:<sid>)."""
+    return base + "\n" + (url if isinstance(url, str) else "")
 DB_DIAG = {"host": "127.0.0.1", "port": 5432}   # --diagnostico: só confere se há um PostgreSQL escutando (sem login)
 
 
-def db_cfg_open(cfg, key, sid):
+DB_CFG_TAG = "c2-dbcfg-v1"     # 2.29 (D9): db_config/{sid} assinado pela central (esig)
+
+
+def db_cfg_canon(sid, cfg):
+    """Texto assinado do db_config (D9): conexão + a senha selada para este agente (password_eseal, "" sem ela) e o ts
+    da central (ms, anti-repetição). updated_at/updated_by (carimbo do servidor) e os campos antigos da senha
+    (password, password_seal: só na transição) ficam de fora."""
+    return "\n".join((DB_CFG_TAG, sid, str(cfg.get("host", "")), str(cfg.get("port", "")), str(cfg.get("dbname", "")),
+                      str(cfg.get("user", "")), str(cfg.get("sslmode", "")), str(cfg.get("password_eseal") or ""),
+                      str(cfg.get("ts", ""))))
+
+
+def ts_replay(ts, esig, last_ts, last_esig):
+    """I-2 (REV-16 r2): anti-repetição ESTRITA. ts menor que o último aceito, ou igual com outro documento (esig
+    diferente) = repetição; igual com o mesmo esig = o documento já aceito (no-op). Estado sem o esig guardado
+    (gravado antes desta regra) aceita o igual uma vez e passa a guardá-lo."""
+    if not is_int(last_ts):
+        return False
+    return ts < last_ts or (ts == last_ts and last_esig is not None and esig != last_esig)
+
+
+def db_cfg_check(cfg, sid, last_ts, last_esig=None):
+    """None (assinado pela central e mais novo que o último aceito, ou ele mesmo) ou (código, mensagem)."""
+    if not order_keys():
+        return "sem_chave", "agente sem chave de ordens embutida (ORDER_KEYS): atualize o agente"
+    if "esig" not in cfg:
+        return "assinatura", "db_config sem esig (%s): atualize a central" % ESIG_OLD
+    if not is_int(cfg.get("ts")) or not esig_verify(db_cfg_canon(sid, cfg), cfg["esig"]):
+        return "assinatura", "assinatura (esig) do db_config não confere"
+    if ts_replay(cfg["ts"], cfg["esig"], last_ts, last_esig):
+        return "assinatura", "db_config não mais novo que o último aceito (repetição)"
+    return None
+
+
+def db_cfg_open(cfg, crypto, sid):
     """db_config/{sid} -> (configuração com a senha em claro só em memória, None) ou (None, (código, mensagem)).
-    Senha em `password` (claro, legado) ou `password_seal` (v2.24: seal com aad db_config:<sid>:password)."""
-    if "password_seal" not in cfg:
+    Senha em `password` (claro, legado), `password_eseal` (2.29: c2-seal-v2 para a chave deste agente) ou
+    `password_seal` (v2.24: c2-seal-v1 da chave do catálogo, só enquanto ela existir), aad db_config:<sid>:password."""
+    if "password_seal" not in cfg and "password_eseal" not in cfg:
+        crypto.report("db", "ausente")
         return dict(cfg), None
-    if key is None:
-        return None, ("sem_chave", "falta a chave do catálogo no servidor: a senha cifrada do db_config não abre"
-                                   " (--catalogo-chave)")
-    pw = unseal(key, DB_SEAL_AAD % sid, cfg["password_seal"])
+    pw, code = crypto.open("db", cfg, "password_eseal", "password_seal", DB_SEAL_AAD % sid, aad2=db_seal_aad2(sid, cfg))
     if pw is None:
-        return None, ("senha_selada", "a senha cifrada do db_config não confere com a chave do catálogo deste servidor")
-    out = {k: v for k, v in cfg.items() if k != "password_seal"}
+        if code == "sem_chave":
+            return None, ("sem_chave", "a senha do db_config ainda está no formato antigo (chave do catálogo, que este"
+                                       " servidor não usa mais): a central precisa selar a senha para este servidor")
+        return None, ("senha_selada", "a senha cifrada do db_config não abre com a chave deste servidor")
+    out = {k: v for k, v in cfg.items() if k not in ("password_seal", "password_eseal")}
     out["password"] = pw
     return out, None
 # v2.25.3: host do banco pelo DBParams.ini dos aplicativos da C2 (Windows de empresa com Windows + Linux: o banco roda
@@ -6388,10 +6694,6 @@ def catalog_canon(sid, version, ops):
     """Texto assinado do catálogo (§4.1): o sid amarra o catálogo a um servidor."""
     return json.dumps({"sid": sid, "version": version, "ops": ops}, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
-
-
-def catalog_sig(key, sid, version, ops):
-    return hmac.new(key, catalog_canon(sid, version, ops), hashlib.sha256).hexdigest()
 
 
 def is_int(v):
@@ -6742,6 +7044,12 @@ class PgConn:
         if code == 0:
             return
         if code == 3:                                            # senha em texto
+            # REV-16 r5 A-r5-1: nunca a senha em claro fora de TLS (servidor falso/desviado pediria só isso);
+            # socket Unix local segue valendo. md5/SCRAM não mandam a senha.
+            if not (self.host.startswith("/") or (ssl is not None and isinstance(self.sock, ssl.SSLSocket))):
+                raise DbError("autenticacao", "o PostgreSQL em %s pediu a senha em texto sem TLS "
+                                              "(AuthenticationCleartextPassword): recusado; use md5/scram-sha-256 "
+                                              "ou TLS (sslmode)" % self.where())
             self.send(_pg_msg(b"p", pw + b"\0"))
         elif code == 5:                                          # md5
             inner = hashlib.md5(pw + self.user.encode("utf-8")).hexdigest().encode()
@@ -7147,6 +7455,9 @@ class SseListen:
     def sse_once(self):
         """Uma conexão de escuta. True = terminou normalmente (renovar token, servidor fechou); False = falha."""
         try:
+            gate = getattr(self.live, "gate_block", None)
+            if gate is not None:
+                gate(self.live.db + "/" + self.sse_path())  # R3-3: parado/suspenso não escuta pedidos
             tok = self.live.token(min_valid=SSE_RENEW + 60)
             url = "%s/%s.json?%s" % (self.live.db, self.sse_path(), urllib.parse.urlencode({"auth": tok}))
             req = urllib.request.Request(url, headers={"Accept": "text/event-stream",
@@ -7283,7 +7594,8 @@ class DbAgent(SseListen):
     def __init__(self, cloud, out=None):
         self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
         self.sid = self.ident.install_id
-        self.key_path = os.path.join(cloud.base, CATKEY_FILE)
+        self.key_path = os.path.join(cloud.base, CATKEY_FILE)   # 2.29: só o formato antigo da senha (crypto)
+        self.crypto = crypto_of(cloud, out)
         self.audit_path = os.path.join(cloud.base, DB_AUDIT_FILE)
         self.shm = db_panel_file(cloud.log)
         self.q = queue.Queue()
@@ -7414,12 +7726,26 @@ class DbAgent(SseListen):
             self.close_stream()
             self.close_pg()
             return
+        self.crypto.register("db")
         at = self.live.get("db_config/%s/updated_at" % sid)
+        if (at is not None and at == self.cfg_at and self.crypto.secrets.get("db") in ("v1", "falhou")
+                and self.live.get("db_config/%s/password_eseal" % sid, {"shallow": "true"}) is not None):
+            self.cfg_at = None                            # 2.29: a central resselou a senha para este servidor
         if at is not None and (at != self.cfg_at or self.cfg is None):
             raw = self.live.get("db_config/" + sid)
             at = raw.get("updated_at") if isinstance(raw, dict) else None
             if at is not None:
-                self.cfg, self.cfg_err = db_cfg_open(raw, read_catkey(self.key_path), sid)
+                dbd = self.ident.data.get("db") or {}
+                last = dbd.get("config_ts")
+                bad = db_cfg_check(raw, sid, last, dbd.get("config_esig"))   # 2.29 (D9) + I-2: estrito
+                self.cfg, self.cfg_err = (None, bad) if bad else db_cfg_open(raw, self.crypto, sid)
+                if bad:
+                    self.crypto.register("db")
+                else:
+                    if raw["ts"] != last:
+                        self.ident.update("db", "config_ts", raw["ts"])
+                    if raw["esig"] != dbd.get("config_esig"):
+                        self.ident.update("db", "config_esig", raw["esig"])
                 self.cfg_base = self.cfg
                 self.cfg_at = at
                 self.close_pg()
@@ -7460,7 +7786,7 @@ class DbAgent(SseListen):
             return
         changed = mt != self.key_mtime
         self.key_mtime = mt
-        self.key = read_catkey(self.key_path) if mt is not None else None
+        self.key = order_keys() or None               # 2.29: o catálogo só confere com as chaves de ordens
         if changed and self.cfg_err is not None and self.cfg_err[0] != "sem_config":
             self.cfg_at = None                            # chave nova: tenta abrir a senha cifrada de novo
             self.next_refresh = 0
@@ -7471,13 +7797,13 @@ class DbAgent(SseListen):
             self.save_shm()
 
     def load_cat_cache(self):
-        """Partida: catálogo da cópia local (v2.11) se for deste servidor e estiver inteiro. Vale só enquanto o sig
-        remoto for o mesmo (load_catalog compara antes de usar) e a assinatura conferir com a chave atual."""
+        """Partida: catálogo da cópia local (v2.11) se for deste servidor e estiver inteiro. Vale só enquanto o esig
+        remoto for o mesmo (load_catalog compara antes de usar) e a assinatura conferir (2.29: esig, não o sig)."""
         d = read_json(self.cat_path)
         raw = d.get("raw") if isinstance(d, dict) else None
-        if (isinstance(raw, dict) and d.get("sid") == self.sid and isinstance(d.get("sig"), str)
-                and raw.get("sig") == d["sig"]):
-            self.cat_raw, self.cat_sig, self.cat_cached = raw, d["sig"], True
+        if (isinstance(raw, dict) and d.get("sid") == self.sid and isinstance(d.get("esig"), str)
+                and raw.get("esig") == d["esig"]):
+            self.cat_raw, self.cat_sig, self.cat_cached = raw, d["esig"], True
 
     def save_cat_cache(self, raw):
         """Guarda o catálogo baixado e verificado (gravação atômica, 600). Falha de disco só custa um download."""
@@ -7487,7 +7813,7 @@ class DbAgent(SseListen):
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(self.cat_path)
             else:
-                write_private(self.cat_path, json.dumps({"sid": self.sid, "sig": raw.get("sig"), "raw": raw},
+                write_private(self.cat_path, json.dumps({"sid": self.sid, "esig": raw.get("esig"), "raw": raw},
                                                         separators=(",", ":"), ensure_ascii=False))
         except OSError:
             pass
@@ -7498,7 +7824,10 @@ class DbAgent(SseListen):
         return raw if isinstance(raw, dict) else None
 
     def load_catalog(self):
-        sig = self.live.get("db_catalog/%s/sig" % self.sid)
+        sig = self.live.get("db_catalog/%s/esig" % self.sid)   # 2.29: marca de mudança = esig (sig some no corte)
+        if sig is None:                                   # central antiga (só sig): baixa para recusar com o motivo
+            old = self.live.get("db_catalog/%s/sig" % self.sid)
+            sig = "hmac:%s" % old if isinstance(old, str) else None
         fetched = False
         if sig is None:
             if self.cat_raw is not None or self.cat_cached:
@@ -7512,20 +7841,22 @@ class DbAgent(SseListen):
             # cópia local recusada (chave trocada, arquivo mexido): baixa o nó do Firebase e confere de novo
             self.cat_raw, fetched = self.fetch_catalog(), True
             self.catalog, self.cat_error = self.verify(self.cat_raw)
-        if fetched and self.catalog is not None and self.cat_raw.get("sig") == sig:
+        if fetched and self.catalog is not None and self.cat_raw.get("esig") == sig:
             self.save_cat_cache(self.cat_raw)
 
     def verify(self, raw):
         """(catálogo aceito, motivo da recusa). Só com a assinatura certa e versão >= à última aceita."""
         if self.key is None:
-            return None, "falta a chave do catálogo"
+            return None, "agente sem chave de ordens embutida (ORDER_KEYS)"
         if not raw:
             return None, "catálogo não publicado"
-        version, ops, sig = raw.get("version"), raw.get("ops"), raw.get("sig")
-        if not (is_int(version) and isinstance(ops, dict) and isinstance(sig, str)):
+        version, ops, esig = raw.get("version"), raw.get("ops"), raw.get("esig")
+        if not (is_int(version) and isinstance(ops, dict)):
             return None, "catálogo malformado"
-        if not hmac.compare_digest(catalog_sig(self.key, self.sid, version, ops), sig):
-            return None, "assinatura do catálogo não confere (chave errada ou catálogo adulterado)"
+        if esig is None:
+            return None, "catálogo sem esig (%s)" % ESIG_OLD
+        if not esig_verify(catalog_canon(self.sid, version, ops), esig):
+            return None, "assinatura do catálogo (esig) não confere (outra chave, outro servidor ou catálogo adulterado)"
         last = (self.ident.data.get("db") or {}).get("catalog_version", 0)
         if is_int(last) and version < last:
             return None, "catálogo versão %d é mais antigo que o último aceito (%d)" % (version, last)
@@ -7654,7 +7985,7 @@ class DbAgent(SseListen):
         if age > DB_EXPIRE * 1000:
             raise DbError("expirado", "pedido expirado (%d s na fila): não foi executado" % (age // 1000))
         if self.key is None:
-            raise DbError("sem_chave", "o agente não tem a chave do catálogo (no servidor: --catalogo-chave)")
+            raise DbError("sem_chave", "agente sem chave de ordens embutida (ORDER_KEYS): atualize o agente")
         op = (self.catalog or {}).get("ops", {}).get(op_id)
         if op is None and time.time() - self.cat_forced >= DB_CAT_FORCE:
             self.cat_forced = time.time()                 # catálogo pode ter sido publicado agora
@@ -7799,7 +8130,7 @@ class DbAgent(SseListen):
             if self.host_src == "dbparams":
                 msg = "%s (host lido do %s)" % (msg, DBPARAMS_FILE)
         elif self.key is None:
-            code, msg = "sem_chave", "falta a chave do catálogo no servidor (--catalogo-chave)"
+            code, msg = "sem_chave", "agente sem chave de ordens embutida (ORDER_KEYS): atualize o agente"
         elif self.catalog is None:
             code, msg = "catalogo_invalido", "catálogo de operações inválido: " + self.cat_error
         mc = getattr(self, "max_conn", None)              # 2.28 e: lido pela thread 'filas' (QueueReader)
@@ -7870,8 +8201,8 @@ class DbAgent(SseListen):
             return {}
         if not self.enabled:
             return {"text": "Banco: acesso desligado neste servidor (sync.db_access)", "kind": "aviso"}
-        if self.key is None:                          # a ação que falta é do usuário: vem antes dos outros erros
-            return {"text": "Banco: falta a chave do catálogo — tecle k para informar", "kind": "erro",
+        if self.key is None:                          # 2.29: release sem ORDER_KEYS (nada a informar no servidor)
+            return {"text": "Banco: agente sem chave de ordens (atualize o agente)", "kind": "erro",
                     "code": "sem_chave"}
         st = self.status_doc()
         if self.sse["state"] == "erro" and self.sse["fails"] >= 2:
@@ -7910,7 +8241,11 @@ SQL_INBOX = "sql"                  # db_requests/{sid}/sql/{sess}: pedidos de se
 SQL_CERT_FILE = "server_monitor_sql.crt"     # certificado do TLS interno (ECDSA P-256, autoassinado)
 SQL_KEY_FILE = "server_monitor_sql.key"      # chave privada (600)
 SQL_AUDIT_FILE = "server_monitor_sql_audit.log"   # auditoria local: uma linha JSON por sessão/execução (600)
-SQL_RELAYS_DEFAULT = "relay.cbalmeida.com:443,cbalmeida.com:443,c2.dyndns.org:443,c2tecnologia.dyndns.org:443"
+SQL_RELAYS_DEFAULT = "relay.cbalmeida.com:443,cbalmeida.com:443"
+# 2.29 (decisão do usuário): os nomes dinâmicos saíram da lista padrão e são recusados venham de onde vierem
+# (agent_config sql.relays, relays do pedido SQL, url de file/pull), sem diferenciar maiúsculas, com ou sem ponto
+# final ou porta: quem controla o DNS dinâmico poderia receber o ID token do agente ou servir o arquivo.
+SQL_RELAYS_BANNED = ("c2.dyndns.org", "c2tecnologia.dyndns.org")
 SQL_RELAY_CAFILE = os.environ.get("USAGE_MONITOR_SQL_RELAY_CA") or None   # só testes: CA do relay falso
 # Raízes da Let's Encrypt embutidas (v2.14.1) como âncoras ADICIONAIS só do TLS até o relay: o Python no Windows usa só
 # as raízes já presentes no repositório do sistema (load_default_certs lê ROOT/CA) e não baixa as que faltam, como a
@@ -7999,7 +8334,7 @@ SQL_CERT_RETRY = 600               # s até tentar de novo gerar/ler o certifica
 SQL_RECENT = 500                   # execuções lembradas (estado e exec_id repetido)
 SQL_ZLIB_DEFAULT = 1
 # escrita autorizada (v2.23, docs/EDITOR_SQL.md §11): texto exato assinado (HMAC) com a chave do catálogo
-SQL_WRITE_SIG_HEAD = "c2-sql-write-v1"
+SQL_WRITE_SIG_HEAD = "c2-sql-write-v1"   # 2.29: recusado (só o v2 com esig vale)
 SQL_WRITE_SKEW = 300               # s: |agora - at| máximo da autorização (relógio do Firebase estimado)
 SQL_WRITE_TIMEOUT_MAX = 3600       # s: timeout_s máximo de escrita/ensaio (statement_timeout e prazo total)
 SQL_WRITE_GRACE = 5                # s além do timeout_s até o agente cancelar o texto inteiro (prazo total)
@@ -8317,6 +8652,15 @@ def sql_relay_split(relay):
     return host, int(port or 443)
 
 
+def relay_host_banned(host):
+    """Host (com ou sem porta, maiúsculas ou ponto final) de um relay recusado (SQL_RELAYS_BANNED) ou subdomínio dele."""
+    h = host.strip() if isinstance(host, str) else ""
+    if h.count(":") == 1:
+        h = h.partition(":")[0]
+    h = h.lower().rstrip(".")
+    return any(h == b or h.endswith("." + b) for b in SQL_RELAYS_BANNED)   # REV-16 r2 B-1: subdomínio também
+
+
 def sql_relay_norm(relay):
     host, port = sql_relay_split(relay)
     return "%s:%d" % (host, port)
@@ -8326,6 +8670,8 @@ def sql_relays_parse(text):
     """Lista de relays (host[:porta], separados por vírgula) ou None se inválida."""
     items = [x.strip() for x in text.split(",")] if isinstance(text, str) else []
     if not items or len(items) > 8 or not all(SQL_RELAY_RE.match(x) for x in items):
+        return None
+    if any(relay_host_banned(x) for x in items):            # 2.29: nome recusado = lista inteira inválida
         return None
     if any(not 1 <= sql_relay_split(x)[1] <= 65535 for x in items):
         return None
@@ -9332,16 +9678,6 @@ def sql_stmt_index(sql, position):
     return None
 
 
-def sql_write_canon(sid, exec_id, wid, at, timeout_s, lock_timeout_s, by, sql_sha256):
-    """Texto assinado da escrita (§11.3): uma linha por campo (LF), sem LF no fim; números em decimal."""
-    return "\n".join((SQL_WRITE_SIG_HEAD, sid, exec_id, wid, "%d" % at, "%d" % timeout_s, "%d" % lock_timeout_s,
-                      by, sql_sha256)).encode("utf-8")
-
-
-def sql_write_sig(key, *canon):
-    return hmac.new(key, sql_write_canon(*canon), hashlib.sha256).hexdigest()
-
-
 def sql_affected(tags):
     """Soma dos números finais das etiquetas de INSERT/UPDATE/DELETE."""
     n = 0
@@ -9400,10 +9736,6 @@ def diag_args_canon(args):
 def diag_canon(sid, exec_id, op, at, by, args):
     h = hashlib.sha256(diag_args_canon(args).encode("utf-8")).hexdigest()
     return "\n".join((DIAG_SIG_HEAD, sid, exec_id, op, "%d" % at, by, h)).encode("utf-8")
-
-
-def diag_sig(key, sid, exec_id, op, at, by, args):
-    return hmac.new(key, diag_canon(sid, exec_id, op, at, by, args), hashlib.sha256).hexdigest()
 
 
 def diag_value_ok(v, depth=0):
@@ -9707,12 +10039,15 @@ class SqlSession:
         if diag_on:                                       # 2.28: canal de diagnóstico (docs/DIAGNOSTICO.md §1)
             extra.update(diag=1, diag_ops=diag_ops_here(), banco={"ok": True} if self.banco_ok else {
                 "ok": False, "erro": self.banco_err})
-            if read_catkey(self.ed.db.key_path) is not None:
+            if order_keys():                              # 2.29: ops de arquivo pelo esig (ORDER_KEYS)
                 extra["diag_assina"] = 1
         else:
             extra["diag_motivo"] = "desligado"
         if version is not None:
             extra["pg_version"] = clip(version, 128)
+        kids = sorted(order_keys())
+        if kids:                                          # 2.29: autorizações só com esig destas chaves
+            extra.update(esig=1, order_kids=kids)
         self.send(SQL_A_HELLO_OK, dict(extra, **{
             "proto": min(proto, SQL_PROTO), "agente": VERSION, "sess": self.sess,
             "nivel": "leitura", "formatos": ["pg", "json"], "formato": self.fmt, "tls": tls.version(),
@@ -9898,8 +10233,8 @@ class SqlSession:
         """Valida na ordem do contrato (§11.3) antes de tocar no banco: chave/sync.sql_write (C2010), campos
         (C2003), tamanho (54000), at (C2012), hash e assinatura (C2011), exec_id já visto (C2001), controle de
         transação no texto (C2013). Ensaio: só chave, campos, tamanho, exec_id e controle de transação.
-        2.28: comando (§12, C2015 com mais de uma instrução) e analisar (§13, C2016 sem EXPLAIN) exigem o
-        c2-sql-write-v2; a escrita aceita o v1 ou o v2."""
+        2.28: comando (§12, C2015 com mais de uma instrução) e analisar (§13, C2016 sem EXPLAIN). 2.29: todo modo
+        autorizado só com esig sobre o c2-sql-write-v2 (o v1 e o HMAC não valem; sem esig = C2011)."""
         write = modo in SQL_WRITE_MODOS                   # autorizado (assinado); ensaio não
         cmd = modo == "comando"
         eid = d.get("exec_id")
@@ -9911,7 +10246,7 @@ class SqlSession:
             key, why = self.ed.write_status()
             if key is None:
                 raise SqlExecError("C2010", "escrita desligada neste servidor (sync.sql_write)" if why == "desligada"
-                                   else "sem a chave do catálogo neste servidor: escrita indisponível")
+                                   else "agente sem chave de ordens embutida (ORDER_KEYS): escrita indisponível")
             if eid_s is None:
                 raise SqlExecError("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
             if not isinstance(sql, str) or not sql.strip() or "\0" in sql:
@@ -9937,11 +10272,13 @@ class SqlSession:
                            "max": SQL_ANALYZE_ROWS, "fmt": fmt}
                 except ValueError:
                     raise SqlExecError("C2003", "formato, zlib, lote_linhas ou credito_bytes fora dos limites")
-            at, h, sig = d.get("at"), d.get("sql_sha256"), d.get("sig")
+            at, h, esig = d.get("at"), d.get("sql_sha256"), d.get("esig")
+            if write and esig is None:
+                raise SqlExecError("C2011", "autorização sem esig (%s)" % ESIG_OLD)
             if write and not (isinstance(wid, str) and SQL_ID_RE.match(wid) and is_int(at) and at > 0
                               and isinstance(h, str) and SQL_HEX64_RE.match(h)
-                              and isinstance(sig, str) and SQL_HEX64_RE.match(sig)):
-                raise SqlExecError("C2003", "autorização incompleta (wid, at, sql_sha256 e sig do contrato)")
+                              and isinstance(esig, str) and ESIG_RE.fullmatch(esig)):
+                raise SqlExecError("C2003", "autorização incompleta (wid, at, sql_sha256 e esig do contrato)")
             if len(sql.encode("utf-8")) > SQL_SQL_MAX:
                 raise SqlExecError("54000", "sql maior que %d KB" % (SQL_SQL_MAX // 1024))
             if write:
@@ -9949,16 +10286,13 @@ class SqlSession:
                     raise SqlExecError("C2012", "autorização vencida (mais de %d min): autorize de novo"
                                        % (SQL_WRITE_SKEW // 60))
                 real = hashlib.sha256(sql.encode("utf-8")).hexdigest()
-                v2 = hmac.new(key, sql_write_canon_v2(modo, self.ed.sid, eid, wid, at, timeout, lock, self.by, h),
-                              hashlib.sha256).hexdigest()
-                ok_s = hmac.compare_digest(v2, sig)
-                if modo == "escrita" and not ok_s:        # a central 1.5 manda v1 na escrita (agentes 2.23-2.27)
-                    ok_s = hmac.compare_digest(sql_write_sig(key, self.ed.sid, eid, wid, at, timeout, lock, self.by,
-                                                             h), sig)
+                # 2.29: sempre o c2-sql-write-v2 (com o modo, também na escrita); o v1 e o HMAC não valem mais
+                ok_s = esig_verify(sql_write_canon_v2(modo, self.ed.sid, eid, wid, at, timeout, lock, self.by, h),
+                                   esig)
                 ok_h = hmac.compare_digest(real, h)
                 if not (ok_h and ok_s):
                     raise SqlExecError("C2011", "autorização inválida (%s não confere)"
-                                       % ("hash do texto" if not ok_h else "assinatura"))
+                                       % ("hash do texto" if not ok_h else "assinatura esig"))
             if self.ed.exec_known(eid) or (write and self.ed.write_seen(eid)):
                 raise SqlExecError("C2001", "exec_id já recebido: nada foi reexecutado")
             bad = sql_text_error(sql) or sql_tx_mode_error(sql)   # rt7 (D1) / rt8: em todo modo
@@ -10358,16 +10692,18 @@ class SqlSession:
                 raise DiagErro("C2021", "zlib, lote_linhas ou credito_bytes fora dos limites")
             signed = bool(meta.get("assina"))
             if signed:
-                key = read_catkey(ed.db.key_path)
-                if key is None:
-                    raise DiagErro("C2010", "sem a chave do catálogo neste servidor: operação de arquivo indisponível")
-                at, sig = d.get("at"), d.get("sig")
-                if not (is_int(at) and at > 0 and isinstance(sig, str) and SQL_HEX64_RE.match(sig)):
-                    raise DiagErro("C2011", "assinatura ausente ou malformada (at e sig do c2-diag-v1)")
+                if not order_keys():
+                    raise DiagErro("C2010", "agente sem chave de ordens embutida (ORDER_KEYS): operação de arquivo "
+                                            "indisponível")
+                at, esig = d.get("at"), d.get("esig")
+                if esig is None:
+                    raise DiagErro("C2011", "autorização sem esig (%s)" % ESIG_OLD)
+                if not (is_int(at) and at > 0 and isinstance(esig, str) and ESIG_RE.fullmatch(esig)):
+                    raise DiagErro("C2011", "assinatura ausente ou malformada (at e esig do c2-diag-v1)")
                 if abs(ed.live.server_now() * 1000 - at) > SQL_WRITE_SKEW * 1000:
                     raise DiagErro("C2012", "assinatura vencida (mais de %d min)" % (SQL_WRITE_SKEW // 60))
-                if not hmac.compare_digest(diag_sig(key, ed.sid, eid, op, at, self.by, args), sig):
-                    raise DiagErro("C2011", "assinatura inválida (c2-diag-v1 não confere)")
+                if not esig_verify(diag_canon(ed.sid, eid, op, at, self.by, args), esig):
+                    raise DiagErro("C2011", "assinatura inválida (esig do c2-diag-v1 não confere)")
             if ed.exec_known(eid) or (signed and ed.write_seen(eid)):
                 raise DiagErro("C2001", "exec_id já recebido: nada foi reexecutado")
             if meta.get("banco") and not self.banco_ok:
@@ -10815,7 +11151,7 @@ class SqlEditor:
         if req["proto"] < 1:
             return self.refuse(sess, "pedido_invalido", "proto inválido")
         allowed = {sql_relay_norm(r) for r in self.allowed_relays()}
-        use = [sql_relay_norm(r) for r in relays if sql_relay_norm(r) in allowed]
+        use = [sql_relay_norm(r) for r in relays if sql_relay_norm(r) in allowed and not relay_host_banned(r)]
         if not use:
             return self.refuse(sess, "relay_nao_permitido", "nenhum relay do pedido está na lista permitida "
                                                             "(agent_config sql.relays)")
@@ -10887,11 +11223,11 @@ class SqlEditor:
 
     # ---- escrita autorizada (v2.23): chave, interruptor e anti-repetição persistente ----
     def write_status(self):
-        """(chave do catálogo, '') se a escrita está disponível; senão (None, 'desligada' | 'sem_chave')."""
+        """(True, '') se a escrita está disponível; senão (None, 'desligada' | 'sem_chave'). 2.29: a autorização é
+        o esig da central (ORDER_KEYS embutidas); a chave do catálogo não conta mais."""
         if not self.ident.sync_cfg()["sql_write"]:
             return None, "desligada"
-        key = read_catkey(self.db.key_path)
-        return (key, "") if key is not None else (None, "sem_chave")
+        return (True, "") if order_keys() else (None, "sem_chave")
 
     def write_load(self):
         """Chamar com self.wlock. Arquivo ilegível = vazio (a janela de 300 s do at limita a repetição)."""
@@ -17351,32 +17687,16 @@ class Profiler:
         self.save()
 
 
+CATKEY_OFF_MSG = ("A chave do catálogo não é mais usada (2.29): a central assina as ordens e sela os segredos para "
+                  "este servidor. Nada a informar.")
+
+
 def ask_catkey(ident, live=None, force=False):
-    """Pergunta a chave do catálogo (com *, como os outros segredos) e grava em server_monitor.catkey (600).
-    Sem force: só quando o acesso está permitido, o Firebase está configurado e ainda não há chave (a conexão
-    usa db_config/{sid}, que pode trazer a senha cifrada com esta chave). Devolve True se gravou."""
-    path = os.path.join(ident.base, CATKEY_FILE)
-    if not force:
-        if read_catkey(path) is not None or not ident.sync_cfg()["db_access"] or live is None:
-            return False
-        print("\nACESSO AO BANCO: falta a chave do catálogo de operações deste servidor")
-        print("(está com o administrador da C2; também dá para informar depois no painel, tecla k).")
-    print("Chave do catálogo: 64 caracteres hexadecimais. Enter sem nada pula.")
-    while True:
-        try:
-            s = ask_secret("Chave do catálogo (aparece como *): ")
-        except EOFError:
-            return False
-        if not s:
-            print("Sem chave: os pedidos ao banco serão recusados (depois: %s --catalogo-chave)." % sys.argv[0])
-            return False
-        k = parse_catkey(s)
-        if k is None:
-            print("Chave inválida: são 64 caracteres de 0-9 e a-f. Tente de novo.")
-            continue
-        write_private(path, k.hex() + "\n")
-        print("OK: chave salva em %s (permissão 600)." % path)
-        return True
+    """2.29: a chave do catálogo saiu dos servidores (docs/ORDENS_ASSINADAS.md). Nunca pergunta nem grava; com force
+    (--catalogo-chave) só avisa. Devolve False (nada gravado)."""
+    if force:
+        print(CATKEY_OFF_MSG)
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -17407,26 +17727,37 @@ FILE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 FILE_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
 FILE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._ -]+(/[A-Za-z0-9._ -]+)*$")   # v2.20: subpasta relativa em recebidos/
 FILE_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
-FILE_FIELDS = ("name", "size", "sha256", "url", "token", "overwrite", "expires_at", "created_at", "by_name", "sig")
+FILE_FIELDS = ("name", "size", "sha256", "url", "token", "overwrite", "expires_at", "created_at", "by_name", "esig")
 
 
-def file_token_open(d, key_path, aad):
-    """v2.24: o token do depósito pode vir cifrado (token_seal = seal com a chave do catálogo, aad
-    file:<sid>:<fid> / pull:<sid>:<fid>) em vez de `token` em claro. Devolve o pedido com `token` em claro (só em
-    memória e no estado local 600) ou FileError. Exatamente um dos dois (as regras exigem o mesmo)."""
-    if not isinstance(d, dict) or "token_seal" not in d:
+def file_token_open(d, crypto, aad):
+    """aad = file:<sid>:<fid> / pull:<sid>:<fid> (v1.); o token_eseal (v2.) amarra também a url (A-r5-1)."""
+    """O token do depósito pode vir cifrado em vez de `token` em claro: token_eseal (2.29, c2-seal-v2 para a chave
+    deste agente) ou token_seal (v2.24, chave do catálogo, só enquanto ela existir); aad file:<sid>:<fid> /
+    pull:<sid>:<fid>. Devolve o pedido com `token` em claro (só em memória e no estado local 600) ou FileError."""
+    if not isinstance(d, dict) or ("token_seal" not in d and "token_eseal" not in d):
         return d
     if "token" in d:
         raise FileError("pedido_invalido", "pedido com token em claro e cifrado ao mesmo tempo")
-    key = read_catkey(key_path)
-    if key is None:
-        raise FileError("sem_chave", "o agente não tem a chave do catálogo (no servidor: --catalogo-chave)")
-    tok = unseal(key, aad, d["token_seal"])
+    tok, code = crypto.open(None, d, "token_eseal", "token_seal", aad, aad2=dest_seal_aad2(aad, d.get("url")))
     if tok is None:
-        raise FileError("assinatura", "token cifrado do pedido não confere com a chave do catálogo deste agente")
-    out = {k: v for k, v in d.items() if k != "token_seal"}
+        if code == "sem_chave":
+            raise FileError("sem_chave", "o token do pedido só está no formato antigo (chave do catálogo, que este "
+                                         "servidor não usa mais)")
+        raise FileError("assinatura", "token cifrado do pedido não abre com a chave deste servidor")
+    out = {k: v for k, v in d.items() if k not in ("token_seal", "token_eseal")}
     out["token"] = tok
     return out
+
+
+def order_esig_check(d, text):
+    """Ordem de arquivo (file/fs/pull): só com esig de ORDER_KEYS (2.29); só o sig HMAC = formato antigo recusado."""
+    if not order_keys():
+        raise FileError("sem_chave", "agente sem chave de ordens embutida (ORDER_KEYS): atualize o agente")
+    if "esig" not in d:
+        raise FileError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
+    if not esig_verify(text, d["esig"]):
+        raise FileError("assinatura", "assinatura do pedido (esig) não confere")
 
 
 class FileError(Exception):
@@ -17437,13 +17768,12 @@ class FileError(Exception):
         self.code, self.final = code, final
 
 
-def file_sig(key, sid, fid, d):
-    """Assinatura do pedido (HMAC-SHA256 com a chave do catálogo): amarra servidor, arquivo, destino e validade.
+def file_canon(sid, fid, d):
+    """Texto assinado do pedido (esig desde a 2.29): amarra servidor, arquivo, destino e validade.
     Com `subdir` (v2.20) o texto é o "c2-file-v2", que inclui a subpasta; sem ela, o "c2-file-v1" de sempre."""
     sub = d.get("subdir")
     head = ["c2-file-v2" if sub else "c2-file-v1", sid, fid, d["name"], str(d["size"]), d["sha256"], d.get("dest_path") or ""]
-    text = "\n".join(head + ([sub] if sub else []) + ["1" if d.get("overwrite") else "0", str(d["expires_at"])])
-    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+    return "\n".join(head + ([sub] if sub else []) + ["1" if d.get("overwrite") else "0", str(d["expires_at"])])
 
 
 def file_name_ok(name):
@@ -17486,6 +17816,8 @@ def file_url_ok(url, fid, relays):
     if u.scheme != "https" or u.query or u.fragment or u.username or u.password or u.path != "/f/" + fid:
         return False
     host = (u.hostname or "").lower()
+    if relay_host_banned(host) or relay_host_banned(u.netloc):     # 2.29: nunca um nome recusado
+        return False
     return any(sql_relay_split(r) == (host, port) for r in relays or ())
 
 
@@ -17508,24 +17840,22 @@ FS_MAX_ENTRIES = 2000
 FS_EXPIRE = 600                    # s: pedido de listagem mais velho que isso = expirado
 FS_KEEP = 3600                     # s: listagens gravadas há mais tempo são apagadas pelo agente
 FS_PRUNE_EVERY = 600               # s entre verificações da poda das listagens
-FS_FIELDS = ("op", "path", "ts", "sig")
-PULL_FIELDS = ("path", "url", "token", "expires_at", "ts", "sig")
+FS_FIELDS = ("op", "path", "ts", "esig")
+PULL_FIELDS = ("path", "url", "token", "expires_at", "ts", "esig")
 PULL_CHUNK = 8 * 1024 * 1024       # bytes por PUT no depósito
 PULL_READ = 1 << 20                # bytes por leitura do arquivo (SHA-256 em streaming)
 PULL_REFUSE = {"pedido_invalido", "url_nao_permitida", "sem_chave", "assinatura", "expirado", "bloqueado", "vazio",
                "tamanho", "nao_e_arquivo"}   # recusas (antes de ler); o resto = erro
 
 
-def fs_sig(key, sid, rid, path, ts):
-    """Assinatura do pedido de listagem (c2-fs-v1)."""
-    text = "\n".join(("c2-fs-v1", sid, rid, "listar", path, str(ts)))
-    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+def fs_canon(sid, rid, path, ts):
+    """Texto assinado do pedido de listagem (c2-fs-v1)."""
+    return "\n".join(("c2-fs-v1", sid, rid, "listar", path, str(ts)))
 
 
-def pull_sig(key, sid, fid, d):
-    """Assinatura do pedido de arquivo (c2-pull-v1): servidor, arquivo, caminho, depósito e validade."""
-    text = "\n".join(("c2-pull-v1", sid, fid, d["path"], d["url"], str(d["expires_at"]), str(d["ts"])))
-    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+def pull_canon(sid, fid, d):
+    """Texto assinado do pedido de arquivo (c2-pull-v1): servidor, arquivo, caminho, depósito e validade."""
+    return "\n".join(("c2-pull-v1", sid, fid, d["path"], d["url"], str(d["expires_at"]), str(d["ts"])))
 
 
 def fs_path_ok(path, windows=None):
@@ -17547,7 +17877,7 @@ def fs_path_ok(path, windows=None):
 def fs_blocked(path, agent=(), sync_dir=None, inbox=None, windows=None):
     """Caminho (absoluto, já com os links resolvidos) que a central e o diagnóstico não podem listar nem trazer
     (RECEBER_ARQUIVOS.md §5, decisão do usuário 2026-11-27): só os segredos do próprio monitor, com os quais daria
-    para assinar pedidos e pular a autorização — server_monitor.token/.live/.catkey, server_monitor_sql.key (em
+    para assinar pedidos e pular a autorização — server_monitor.token/.live/.catkey/.agentkey, server_monitor_sql.key (em
     `agent`) e o SYNC_DIR inteiro (estado com token/chave). O resto do servidor é leitura livre. `inbox` fica por
     compatibilidade. No Windows a comparação não diferencia maiúsculas."""
     windows = IS_WINDOWS if windows is None else windows
@@ -17619,7 +17949,7 @@ class FileReceiver:
     def __init__(self, cloud, db=None, out=None):
         self.cloud, self.db, self.live, self.ident, self.out = cloud, db, cloud.live, cloud.ident, out
         self.sid = self.ident.install_id
-        self.key_path = os.path.join(cloud.base, CATKEY_FILE)
+        self.crypto = crypto_of(cloud, out)   # 2.29: tokens selados (v2.; v1. só enquanto houver a catkey)
         self.dir = os.path.join(cloud.base, FILE_DIR)
         self.part_dir = os.path.join(self.dir, FILE_PART_DIR)
         self.path = os.path.join(cloud.dir, FILE_STATE)
@@ -17644,7 +17974,7 @@ class FileReceiver:
         self.fs_path = os.path.join(cloud.dir, FS_STATE)
         self.fs_st = self.fs_load()
         self.agent_secrets = []
-        for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE):
+        for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, AGENTKEY_FILE, SQL_KEY_FILE):
             p = os.path.join(cloud.base, n)
             self.agent_secrets += [p, os.path.realpath(p)]
         self.st = self.load()
@@ -17776,13 +18106,15 @@ class FileReceiver:
 
     def check(self, fid, d):
         """Pedido validado (cópia só com os campos do contrato) ou FileError (nada é baixado)."""
-        d = file_token_open(d, self.key_path, "file:%s:%s" % (self.sid, fid))
+        if isinstance(d, dict) and "esig" not in d and "sig" in d:
+            raise FileError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
+        d = file_token_open(d, self.crypto, "file:%s:%s" % (self.sid, fid))
         if not isinstance(d, dict) or not all(k in d for k in FILE_FIELDS):
             raise FileError("pedido_invalido", "pedido incompleto")
         ok = (isinstance(d["name"], str) and is_int(d["size"]) and isinstance(d["sha256"], str)
               and FILE_SHA_RE.match(d["sha256"]) and isinstance(d["token"], str) and FILE_TOKEN_RE.match(d["token"])
               and isinstance(d["overwrite"], bool) and is_int(d["expires_at"]) and is_num(d["created_at"])
-              and isinstance(d["sig"], str) and FILE_SIG_RE.match(d["sig"]) and isinstance(d["url"], str)
+              and isinstance(d["esig"], str) and isinstance(d["url"], str)
               and (d.get("dest_path") is None or isinstance(d["dest_path"], str))
               and (d.get("subdir") is None or isinstance(d["subdir"], str)))
         if not ok:
@@ -17802,12 +18134,8 @@ class FileReceiver:
             raise FileError("expirado", "pedido expirado antes de ser recebido")
         if d["expires_at"] - d["created_at"] > FILE_VALID_MAX:
             raise FileError("pedido_invalido", "validade maior que 7 dias")
-        key = read_catkey(self.key_path)
-        if key is None:
-            raise FileError("sem_chave", "o agente não tem a chave do catálogo (no servidor: --catalogo-chave)")
-        if not hmac.compare_digest(file_sig(key, self.sid, fid, d), d["sig"]):
-            raise FileError("assinatura", "assinatura do pedido não confere com a chave do catálogo deste agente")
-        return {k: d[k] for k in FILE_FIELDS + ("dest_path", "subdir") if k in d and k != "sig"}
+        order_esig_check(d, file_canon(self.sid, fid, d))
+        return {k: d[k] for k in FILE_FIELDS + ("dest_path", "subdir") if k in d and k != "esig"}
 
     def allowed_relays(self):
         acfg = getattr(self.cloud, "acfg", None)
@@ -18228,18 +18556,16 @@ class FileReceiver:
             return self.fs_doc(state, getattr(e, "path", None) or path, e.code, str(e))
 
     def fs_check(self, rid, d):
+        if isinstance(d, dict) and "esig" not in d and "sig" in d:
+            raise FileError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
         if not isinstance(d, dict) or not all(k in d for k in FS_FIELDS):
             raise FileError("pedido_invalido", "pedido incompleto")
         if (d["op"] != "listar" or not isinstance(d["path"], str) or not is_int(d["ts"])
-                or not isinstance(d["sig"], str) or not FILE_SIG_RE.match(d["sig"])):
+                or not isinstance(d["esig"], str)):
             raise FileError("pedido_invalido", "pedido com campo inválido")
         if self.live.server_now() * 1000 - d["ts"] > FS_EXPIRE * 1000:
             raise FileError("expirado", "pedido de listagem expirado")
-        key = read_catkey(self.key_path)
-        if key is None:
-            raise FileError("sem_chave", "o agente não tem a chave do catálogo (no servidor: --catalogo-chave)")
-        if not hmac.compare_digest(fs_sig(key, self.sid, rid, d["path"], d["ts"]), d["sig"]):
-            raise FileError("assinatura", "assinatura do pedido não confere com a chave do catálogo deste agente")
+        order_esig_check(d, fs_canon(self.sid, rid, d["path"], d["ts"]))
 
     def fs_list(self, rid, d):
         self.fs_check(rid, d)
@@ -18316,22 +18642,20 @@ class FileReceiver:
     def pull_check(self, fid, d, info):
         """Pedido validado → job {path real, name, size, mtime_ns, url, token, expires_at}; senão FileError (o que
         já se sabe do arquivo, nome e tamanho, fica em `info` para o pull_status)."""
-        d = file_token_open(d, self.key_path, "pull:%s:%s" % (self.sid, fid))
+        if isinstance(d, dict) and "esig" not in d and "sig" in d:
+            raise FileError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
+        d = file_token_open(d, self.crypto, "pull:%s:%s" % (self.sid, fid))
         if not isinstance(d, dict) or not all(k in d for k in PULL_FIELDS):
             raise FileError("pedido_invalido", "pedido incompleto")
         if not (isinstance(d["path"], str) and isinstance(d["url"], str) and isinstance(d["token"], str)
                 and FILE_TOKEN_RE.match(d["token"]) and is_int(d["expires_at"]) and is_int(d["ts"])
-                and isinstance(d["sig"], str) and FILE_SIG_RE.match(d["sig"])):
+                and isinstance(d["esig"], str)):
             raise FileError("pedido_invalido", "pedido com campo inválido")
         if not file_url_ok(d["url"], fid, self.allowed_relays()):
             raise FileError("url_nao_permitida", "endereço do depósito fora da lista de relays deste agente")
         if d["expires_at"] <= self.live.server_now() * 1000:
             raise FileError("expirado", "pedido expirado antes de ser atendido")
-        key = read_catkey(self.key_path)
-        if key is None:
-            raise FileError("sem_chave", "o agente não tem a chave do catálogo (no servidor: --catalogo-chave)")
-        if not hmac.compare_digest(pull_sig(key, self.sid, fid, d), d["sig"]):
-            raise FileError("assinatura", "assinatura do pedido não confere com a chave do catálogo deste agente")
+        order_esig_check(d, pull_canon(self.sid, fid, d))
         if not fs_path_ok(d["path"]):
             raise FileError("pedido_invalido", "caminho inválido para este servidor: %s" % clip(d["path"], 200))
         real = os.path.realpath(os.path.normpath(d["path"]))
@@ -18761,8 +19085,8 @@ DIAG_MESH_NAME_RE = re.compile(r"^(meshagent[\w ()-]*(\.exe)?((\.(msh|mshx|db)|[
 # rt2b (D5): radical server_monitor + extensão de segredo com qualquer coisa antes, no meio e depois de um separador
 # ("server_monitor - Copia.catkey", "copia_server_monitor.catkey", "server_monitor.catkey (1)", .tmp-XXXX-...) e
 # qualquer *.catkey (extensão só nossa); usado com search no nome.
-DIAG_MON_SECRET_RE = re.compile(r"(server_monitor[^\\/]*\.(token|live|catkey)|server_monitor_sql[^\\/]*\.key|"
-                                r"\.catkey)([^a-z0-9][^\\/]*)?$", re.IGNORECASE)
+DIAG_MON_SECRET_RE = re.compile(r"(server_monitor[^\\/]*\.(token|live|catkey|agentkey)|server_monitor_sql[^\\/]*\.key|"
+                                r"\.(catkey|agentkey))([^a-z0-9][^\\/]*)?$", re.IGNORECASE)   # 2.29: .agentkey
 DIAG_SHORT_RE = re.compile(r"^[^.~]{1,6}~\d+(\.[^.]{0,3})?$")                         # PROGRA~1, SERVER~1.CAT
 DIAG_DIR_TTL = 5.0
 _diag_dir_cache = {}
@@ -19147,7 +19471,7 @@ def diag_blocked(ctx, path):
     sem fluxo/ponto/espaço no fim e com o 8.3 expandido (8.3 que não expandiu = bloqueado)."""
     base = diag_base(ctx)
     agent = []
-    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE):
+    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, AGENTKEY_FILE, SQL_KEY_FILE):
         p = os.path.join(base, n)
         agent += [p, os.path.realpath(p)]
     sync = os.path.realpath(getattr(ctx, "sync_dir", None) or os.path.join(base, SYNC_DIR))
@@ -19212,7 +19536,7 @@ def diag_secret_ids(ctx):
     """Identidades (st_dev, st_ino) dos segredos conhecidos: os do agente, o SYNC_DIR (1º nível) e os do MeshAgent nas
     pastas conhecidas. Um hardlink para um deles tem a mesma identidade."""
     base, w = diag_base(ctx), diag_windows(ctx)
-    paths = [os.path.join(base, n) for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE)]
+    paths = [os.path.join(base, n) for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, AGENTKEY_FILE, SQL_KEY_FILE)]
     dirs = [getattr(ctx, "sync_dir", None) or os.path.join(base, SYNC_DIR)]
     if w == IS_WINDOWS:
         dirs += diag_mesh_dirs(w)[0]
@@ -20002,7 +20326,7 @@ MESH_NODE_WAITS = (5, 15, 30, 60)      # s antes de cada leitura do nodeid depoi
                                        # registro pode ser o da instalação anterior até o MeshAgent novo conectar)
 MESH_CONFIRM_AFTER = 120               # s: ciclo extra depois de uma instalação, para confirmar o nodeid
 MESH_SWITCH_TAG = "c2-mesh-switch-v1"  # mesh_config/switch (interruptor geral)
-MESH_SERVER_TAG = "c2-mesh-v2"         # mesh_config/servers/{sid} (com url e meshid, cópia por servidor)
+MESH_SERVER_TAG = "c2-mesh-v3"         # mesh_config/servers/{sid} (url e meshid_e selado para este agente; 2.29)
 MESH_WIN_SERVICE = "Mesh Agent"        # nome do serviço e da chave HKLM\SOFTWARE\Open Source\<nome> (agentcore.c)
 MESH_WIN_REG = "SOFTWARE\\Open Source\\Mesh Agent"
 MESH_WIN_DIR = ""                      # vazio = %ProgramFiles%\Mesh Agent (service-manager.js); testes sobrescrevem
@@ -20018,8 +20342,13 @@ MESH_HEX_NODE_RE = re.compile(r"^[0-9a-fA-F]{96}$")      # saída do "meshagent 
 MESH_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
 MESH_STATES = ("desligado", "instalando", "rodando", "parado", "ausente", "desinstalando", "erro", "sem_permissao",
                "sem_suporte")
-MESH_SWITCH_FIELDS = ("enabled", "rev", "ts", "sig")
-MESH_SERVER_FIELDS = ("url", "meshid", "enabled", "reinstall", "rev", "ts", "sig")
+MESH_SWITCH_FIELDS = ("enabled", "rev", "ts", "esig")
+MESH_SERVER_FIELDS = ("url", "meshid_e", "enabled", "reinstall", "rev", "ts", "expires_at", "sha256", "msh_sha256",
+                      "esig")
+MESH_EXPIRES_MAX = 8 * 3600 * 1000     # ms: prazo máximo de uma ordem do Mesh (D10: acesso sob demanda, ~8 h)
+MESH_EXPIRES_SLACK = 5 * 60 * 1000     # ms de folga de relógio entre o ts assinado e o expires_at
+MESH_TS_FUTURE = 5 * 60 * 1000         # ms: ts assinado à frente do relógio do Firebase aceito (B-2, = regras)
+MESH_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 SEAL_TAG = "c2-seal-v1"
@@ -20078,6 +20407,498 @@ def unseal(key, aad, sealed):
         return None
 
 
+# ---- 2.29 ordens assinadas ----
+# Fim da chave do catálogo (docs/ORDENS_ASSINADAS.md; SNT-SMON-0003). A catkey é tratada como VAZADA: nada novo
+# depende dela. As ordens da central valem só com `esig` (ECDSA P-256, c2-esig-v1) de uma chave de ORDER_KEYS (só as
+# públicas, embutidas; girar = release assinada); `sig` (HMAC) nunca é conferido, nem como alternativa. Os segredos
+# chegam selados para a chave pública DESTE agente (c2-seal-v2, ECIES: ECDH + HKDF-SHA256 + o seal c2-seal-v1): o
+# arquivo de um servidor não abre o de outro. A catkey só abre o formato antigo (v1.) enquanto existir; o agente a
+# apaga quando tudo abre por v2. (fixação conferida) ou quando vê o corte assinado (crypto_config/hmac_cut).
+# ---- ORDER_KEYS (públicas do cofre da central = kOrderKeys, NUNCA de order_keys do Firebase; embutir_ordens.py) ----
+ORDER_KEYS = {
+    "4fb2eb85e21ed210": "p256.BG-U3jU7H-ZT-_rbpHBuGddfkrlZEnMr-r78a_T0opEwvDIcDlz1sZKOpSgaVVVZqsvC_20OHfx-qd4zdzESe78",   # ativa
+}
+# ---- fim ORDER_KEYS ----
+ESIG_TAG = "c2-esig-v1"
+ESIG_RE = re.compile(r"^e1\.([0-9a-f]{16})\.([A-Za-z0-9_-]{86})$")
+P256_PUB_RE = re.compile(r"^p256\.[A-Za-z0-9_-]{87}$")
+KID_RE = re.compile(r"^[0-9a-f]{16}$")
+SEAL2_TAG = "c2-seal-v2"
+SEAL2_RE = re.compile(r"^v2\.[A-Za-z0-9_-]{151,600}$")
+ESIG_OLD = "formato antigo recusado"          # motivo de toda ordem só com HMAC (a central mostra "atualize a central")
+AGENTKEY_FILE = "server_monitor.agentkey"     # par P-256 do agente (JSON, 600 / ACL restrita): {v, d, pub, kid, at}
+AGENTKEY_TAG = "c2-agentkey-v2"               # agent_keys/{sid}: fixação da pública do agente pela central (A-3: + by_uid)
+HMAC_OFF_TAG = "c2-hmac-off-v1"               # itens de crypto_config/hmac_cut: corte do formato antigo
+CRYPTO_FILE = "crypto.json"                   # SYNC_DIR/crypto.json: corte visto (definitivo) e catkey apagada
+CRYPTO_REFRESH = 6 * 3600                     # s entre leituras de agent_keys/crypto_config (signals crypto_at antecipa)
+CRYPTO_RETRY = 300                            # s até tentar de novo depois de falha de leitura
+CRYPTO_ERR_MAX = 64
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+
+
+def b64u_dec(s):
+    """base64url sem '=' -> bytes, só na forma canônica (bits de sobra zerados); senão None."""
+    if not isinstance(s, str) or not re.match(r"^[A-Za-z0-9_-]*$", s) or len(s) % 4 == 1:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    except (ValueError, TypeError):
+        return None
+    return raw if b64u(raw) == s else None
+
+
+def p256_rand():
+    """Escalar em [1, n-1] por rejeição (nunca redução mod n): §3.1."""
+    while True:
+        d = int.from_bytes(os.urandom(32), "big")
+        if 1 <= d < EC_N:
+            return d
+
+
+def ec_mul_ladder(k, pt):
+    """k·pt por escada de Montgomery: 256 passos fixos, sempre uma soma e uma duplicação (para a chave privada do
+    agente; os inteiros do Python não são de tempo constante: limitação registrada no §11 do contrato)."""
+    r0, r1 = None, pt
+    for i in range(255, -1, -1):
+        if (k >> i) & 1:
+            r0, r1 = ec_add(r0, r1), ec_add(r1, r1)
+        else:
+            r0, r1 = ec_add(r0, r0), ec_add(r0, r1)
+    return r0
+
+
+def p256_raw(pt):
+    return b"\x04" + pt[0].to_bytes(32, "big") + pt[1].to_bytes(32, "big")
+
+
+def p256_point(raw):
+    """65 bytes 04 || X || Y -> (x, y) na curva (validação do §3.1), senão None."""
+    if not isinstance(raw, bytes) or len(raw) != 65 or raw[0] != 4:
+        return None
+    pt = (int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:], "big"))
+    return pt if ec_on_curve(pt) else None
+
+
+def p256_text(pt):
+    return "p256." + b64u(p256_raw(pt))
+
+
+def p256_parse(text):
+    """'p256.' + base64url(04||X||Y) -> ponto validado, ou None."""
+    if not isinstance(text, str) or not P256_PUB_RE.fullmatch(text):
+        return None
+    return p256_point(b64u_dec(text[5:]))
+
+
+def p256_kid(pt):
+    return hashlib.sha256(p256_raw(pt)).hexdigest()[:16]
+
+
+def order_keys(keys=None):
+    """{kid: ponto} das chaves de ordens embutidas; entrada com kid que não é o da pública fica de fora."""
+    out = {}
+    for kid, pub in (ORDER_KEYS if keys is None else keys).items():
+        pt = p256_parse(pub)
+        if pt is not None and isinstance(kid, str) and KID_RE.fullmatch(kid) and p256_kid(pt) == kid:
+            out[kid] = pt
+    return out
+
+
+def esig_message(kid, text):
+    """M = "c2-esig-v1" LF kid LF texto canônico (§3.2): o prefixo separa o domínio e amarra à chave usada."""
+    body = text if isinstance(text, bytes) else text.encode("utf-8")
+    return (ESIG_TAG + "\n" + kid + "\n").encode("ascii") + body
+
+
+def esig_verify(text, esig, keys=None):
+    """True só com e1.<kid>.<r||s>: kid de ORDER_KEYS, 1 <= r,s < n, s <= n/2 (s baixo) e ECDSA-P256-SHA256 válido."""
+    m = ESIG_RE.fullmatch(esig) if isinstance(esig, str) else None
+    if not m:
+        return False
+    pub = order_keys(keys).get(m.group(1))
+    raw = b64u_dec(m.group(2))
+    if pub is None or raw is None or len(raw) != 64:
+        return False
+    r, s = int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")
+    if s > EC_N // 2:
+        return False
+    return ecdsa_verify(pub, esig_message(m.group(1), text), r, s)
+
+
+def seal2_kdf(z, e_raw, q_raw):
+    """HKDF-SHA256 (RFC 5869, L = 32): salt "c2-seal-v2", IKM = Z, info = "c2-seal-v2 key" LF || E || Q_A."""
+    prk = hmac.new(SEAL2_TAG.encode(), z, hashlib.sha256).digest()
+    return hmac.new(prk, (SEAL2_TAG + " key\n").encode() + e_raw + q_raw + b"\x01", hashlib.sha256).digest()
+
+
+def seal2(pub, aad, text, eph=None, nonce=None):
+    """Sela para a pública `pub` (lado da central; aqui para os testes e vetores): v2. + E || nonce || ct || tag."""
+    e = p256_rand() if eph is None else eph
+    big_e, s = ec_mul(e), ec_mul(e, pub)
+    if s is None:
+        raise ValueError("ECDH no infinito")
+    k = seal2_kdf(s[0].to_bytes(32, "big"), p256_raw(big_e), p256_raw(pub))
+    return "v2." + b64u(p256_raw(big_e) + b64u_dec(seal(k, aad, text, nonce)[3:]))
+
+
+def unseal2(d, aad, sealed, pub=None):
+    """Texto de seal2() com a chave privada d (pub = d·G, se já conhecida) ou None: formato, E fora da curva, chave,
+    aad ou tag errados dão o mesmo None (a tag é conferida em tempo constante antes de decifrar)."""
+    if not isinstance(sealed, str) or not SEAL2_RE.fullmatch(sealed) or not is_int(d) or not 1 <= d < EC_N:
+        return None
+    raw = b64u_dec(sealed[3:])
+    if raw is None or len(raw) < 113:
+        return None
+    big_e = p256_point(raw[:65])
+    s = ec_mul_ladder(d, big_e) if big_e is not None else None
+    if s is None:
+        return None
+    pub = pub if pub is not None else ec_mul_ladder(d, EC_G)
+    k = seal2_kdf(s[0].to_bytes(32, "big"), raw[:65], p256_raw(pub))
+    return unseal(k, aad, "v1." + b64u(raw[65:]))
+
+
+def agentkey_canon(sid, pub, pinned_at, by_uid):
+    """c2-agentkey-v2 (REV-16 r2 A-3): sid, pub, pinned_at (ms) e by_uid (o admin que fixou; as regras exigem
+    by_uid = auth.uid). Substitui o c2-agentkey-v1 (sem by_uid), que deixa de valer."""
+    return "\n".join((AGENTKEY_TAG, sid, pub, str(pinned_at), by_uid))
+
+
+def hmac_off_canon(d):
+    return "\n".join((HMAC_OFF_TAG, "*", "1", str(d["rev"]), str(d["ts"])))
+
+
+def drop_file(path):
+    """Apaga um segredo antigo: sobrescreve com zeros (melhor esforço) e remove. True se não existe mais."""
+    try:
+        n = os.lstat(path).st_size
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    with contextlib.suppress(OSError):
+        if not os.path.islink(path):
+            with open(path, "r+b") as f:
+                f.write(b"\0" * n)
+                f.flush()
+                os.fsync(f.fileno())
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+class AgentCrypto:
+    """Chaves deste agente (2.29, docs/ORDENS_ASSINADAS.md §5): par P-256 em server_monitor.agentkey (gerado na 1ª
+    vez), info/{sid}/agent_key (só a pública), status/{sid}/crypto, fixação agent_keys/{sid} conferida pelo esig e o
+    corte crypto_config/hmac_cut. Abre os segredos: v2. com a chave do agente; v1. com a catkey só enquanto ela existir e
+    antes do corte. Fontes (db, mesh) informam como abriram (v2/v1/falhou/ausente) para o v2_ok e o apagar da catkey
+    (D2 a: assim que tudo abre por v2. com a fixação conferida; no corte, de qualquer jeito)."""
+
+    def __init__(self, base, sdir, sid, out=None, expect=("db", "mesh")):
+        self.base, self.sid, self.out = base, sid, out
+        self.expect = tuple(expect)       # fontes de segredo que precisam informar antes do v2_ok (B-1)
+        self.path = os.path.join(base, AGENTKEY_FILE)
+        self.catkey_path = os.path.join(base, CATKEY_FILE)
+        self.state_path = os.path.join(sdir, CRYPTO_FILE)
+        self.lock = threading.RLock()
+        self._key = None
+        self.key_err = ""
+        self.secrets = {s: None for s in self.expect}   # fonte -> None (não leu) | v2 | v1 | falhou | ausente
+        self.pin = None                   # None (não leu) | "ok" | "ausente" | "diferente" | "invalida"
+        self.next_check = 0.0
+        d = read_json(self.state_path)
+        d = d if isinstance(d, dict) else {}
+        self.st = {"hmac_off": d.get("hmac_off") is True,
+                   "hmac_rev": d.get("hmac_rev") if is_int(d.get("hmac_rev")) else 0,
+                   "catkey_dropped_at": d.get("catkey_dropped_at") if is_int(d.get("catkey_dropped_at")) else 0,
+                   "acfg_ts": {k: v for k, v in (d.get("acfg_ts") or {}).items()
+                               if k in ("default", "server") and is_int(v)} if isinstance(d.get("acfg_ts"), dict)
+                   else {},
+                   "acfg_esig": {k: v for k, v in (d.get("acfg_esig") or {}).items()
+                                 if k in ("default", "server") and isinstance(v, str)}
+                   if isinstance(d.get("acfg_esig"), dict) else {}}
+
+    def say(self, s):
+        if self.out:
+            self.out(s)
+
+    def save(self):
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(self.state_path), mode=0o700, exist_ok=True)
+            write_private(self.state_path, json.dumps(self.st, separators=(",", ":")), durable=True)
+
+    # ---- par do agente ----
+    def key(self):
+        """{d, pt, pub, kid, at} (gerado e gravado na 1ª vez) ou None (pasta sem permissão de escrita)."""
+        with self.lock:
+            if self._key is None:
+                self._key = self.load_or_create()
+            return self._key
+
+    def load_or_create(self):
+        try:
+            with open(self.path) as f:
+                text = f.read(4096)
+        except FileNotFoundError:
+            text = None
+        except OSError as e:              # sem permissão (outro usuário rodou antes?): não troca a chave às cegas
+            self.key_err = "chave_ilegivel"
+            self.say("Chaves: não leu %s (%s)" % (AGENTKEY_FILE, e.strerror or e))
+            return None
+        if text is not None:
+            k = self.parse(text, self.sid)
+            if k is not None:
+                self.key_err = ""
+                return k
+            self.say("Chaves: %s corrompido ou de outra instalação (pasta copiada?); gerando outro par (a central "
+                     "vai pedir aprovação da troca)" % AGENTKEY_FILE)
+        d = p256_rand()
+        pt = ec_mul_ladder(d, EC_G)
+        k = {"d": d, "pt": pt, "pub": p256_text(pt), "kid": p256_kid(pt), "at": int(time.time() * 1000)}
+        try:
+            write_private(self.path, json.dumps({"v": 1, "d": "%064x" % d, "pub": k["pub"], "kid": k["kid"],
+                                                 "at": k["at"], "sid": self.sid}, separators=(",", ":")) + "\n",
+                          durable=True)
+        except OSError as e:
+            self.key_err = "chave_nao_gravada"
+            self.say("Chaves: não gravou %s (%s)" % (AGENTKEY_FILE, e.strerror or e))
+            return None
+        self.key_err = ""
+        self.say("Chaves: par do agente gerado (kid %s)" % k["kid"])
+        return k
+
+    @staticmethod
+    def parse(text, sid):
+        """Conteúdo do arquivo -> chave, só se d gera a pública/kid gravados e o sid é o desta instalação."""
+        try:
+            j = json.loads(text)
+            d = int(j["d"], 16) if isinstance(j.get("d"), str) and re.match(r"^[0-9a-f]{64}$", j["d"]) else 0
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
+        if not 1 <= d < EC_N or j.get("v") != 1 or j.get("sid") != sid:
+            return None
+        pt = ec_mul_ladder(d, EC_G)
+        if j.get("pub") != p256_text(pt) or j.get("kid") != p256_kid(pt) or not is_int(j.get("at")):
+            return None
+        return {"d": d, "pt": pt, "pub": j["pub"], "kid": j["kid"], "at": j["at"]}
+
+    def info_doc(self):
+        """info/{sid}/agent_key (só a pública) ou None."""
+        k = self.key()
+        return {"pub": k["pub"], "kid": k["kid"], "at": k["at"]} if k else None
+
+    # ---- catkey (formato antigo) ----
+    def catkey(self):
+        """Chave do catálogo só para abrir segredos v1. antes do corte (nunca para ordens); None depois."""
+        if self.st["hmac_off"] or self.st["catkey_dropped_at"]:
+            return None                                   # I-3: apagada uma vez não volta a valer
+        return read_catkey(self.catkey_path)
+
+    def catkey_present(self):
+        return os.path.lexists(self.catkey_path)
+
+    # ---- anti-repetição do agent_config (D9) ----
+    def acfg_ts(self, target):
+        return (self.st.get("acfg_ts") or {}).get("default" if target == "default" else "server")
+
+    def acfg_esig(self, target):
+        return (self.st.get("acfg_esig") or {}).get("default" if target == "default" else "server")
+
+    def acfg_seen(self, target, ts, esig=None):
+        key = "default" if target == "default" else "server"
+        cur = self.st.setdefault("acfg_ts", {})
+        ce = self.st.setdefault("acfg_esig", {})
+        if cur.get(key) != ts or (esig is not None and ce.get(key) != esig):
+            cur[key] = ts
+            if esig is not None:
+                ce[key] = esig
+            self.save()
+
+    # ---- segredos ----
+    def register(self, src):
+        with self.lock:
+            self.secrets.setdefault(src, None)
+
+    def report(self, src, state):
+        if src is None:
+            return
+        with self.lock:
+            changed = self.secrets.get(src, "?") != state
+            self.secrets[src] = state
+        if changed:
+            self.maybe_drop()
+
+    def open(self, src, doc, f2, f1, aad, v1_ok=True, aad2=None):
+        """(texto, None) ou (None, código): v2. (campo f2) com a chave do agente; senão, se v1_ok e a catkey ainda
+        existir (antes do corte), o v1. (campo f1). Sem nenhum dos campos = (None, None) e a fonte fica 'ausente'.
+        Códigos: 'sem_chave' (só v1. e sem catkey), 'selado' (não abriu)."""
+        v2, v1 = doc.get(f2) if f2 else None, doc.get(f1) if f1 and v1_ok else None
+        if v2 is None and v1 is None:
+            self.report(src, "ausente")
+            return None, None
+        if v2 is not None:
+            k = self.key()
+            t = unseal2(k["d"], aad2 if aad2 is not None else aad, v2, k["pt"]) if k else None
+            if t is not None:
+                self.report(src, "v2")
+                return t, None
+            self.report(src, "falhou")                    # I-3: v2. presente que não abre não cai no v1.
+            return None, "selado"
+        ck = self.catkey()
+        t = unseal(ck, aad, v1) if ck is not None else None
+        if t is not None:
+            self.report(src, "v1")
+            return t, None
+        self.report(src, "falhou")
+        return None, ("sem_chave" if ck is None else "selado")
+
+    def v2_ok(self):
+        """A fixação confere e TODAS as fontes esperadas (B-1: as de expect, registradas na criação conforme a
+        configuração) já informaram, com os segredos abertos por v2. (ou inexistentes)."""
+        with self.lock:
+            return (self.pin == "ok" and all(s in self.secrets for s in self.expect)
+                    and all(v in ("v2", "ausente") for v in self.secrets.values()))
+
+    def maybe_drop(self):
+        """Apaga o .catkey (D2 a) quando tudo abre por v2., ou de qualquer jeito depois do corte."""
+        if not self.catkey_present() or not (self.st["hmac_off"] or self.v2_ok()):
+            return False
+        why = "corte do formato antigo" if self.st["hmac_off"] else "segredos já selados para este servidor"
+        if not drop_file(self.catkey_path):
+            self.say("Chaves: não apagou %s" % CATKEY_FILE)
+            return False
+        self.st["catkey_dropped_at"] = int(time.time() * 1000)
+        self.save()
+        self.say("Chaves: %s apagado (%s; não é mais usado)" % (CATKEY_FILE, why))
+        return True
+
+    # ---- central: fixação e corte ----
+    def judge_pin(self, doc):
+        k = self.key()
+        if doc is None:
+            return "ausente"
+        if not (isinstance(doc, dict) and isinstance(doc.get("pub"), str) and is_int(doc.get("pinned_at"))
+                and isinstance(doc.get("by_uid"), str) and doc["by_uid"]
+                and isinstance(doc.get("kid"), str) and p256_parse(doc["pub"]) is not None
+                and doc["kid"] == p256_kid(p256_parse(doc["pub"]))             # REV-229 r3 R3-6: kid = H(pub)
+                and esig_verify(agentkey_canon(self.sid, doc["pub"], doc["pinned_at"], doc["by_uid"]), doc.get("esig"))):
+            return "invalida"
+        return "ok" if k is not None and doc["pub"] == k["pub"] else "diferente"
+
+    def judge_hmac(self, items):
+        """Corte assinado (REV-229 r3 R3-1): crypto_config/hmac_cut/{push} é uma lista só-acréscimo; vale se QUALQUER
+        item tiver esig válido (c2-hmac-off-v1); os inválidos são ignorados e avisados. Definitivo (gravado; nunca
+        volta atrás)."""
+        if self.st["hmac_off"] or not isinstance(items, dict):
+            return False
+        bad = 0
+        for k in sorted(items):
+            doc = items[k]
+            if (isinstance(doc, dict) and is_int(doc.get("rev")) and is_int(doc.get("ts"))
+                    and esig_verify(hmac_off_canon(doc), doc.get("esig"))):
+                self.st.update(hmac_off=True, hmac_rev=doc["rev"])
+                self.save()
+                self.say("Chaves: corte do formato antigo (HMAC) recebido da central (rev %d)" % doc["rev"])
+                return True
+            bad += 1
+        if bad != getattr(self, "hmac_bad", 0):
+            self.hmac_bad = bad
+            self.say("Chaves: %d item(ns) do corte (crypto_config/hmac_cut) sem assinatura válida: ignorados" % bad)
+        return False
+
+    def check(self, live):
+        """Lê agent_keys/{sid} e crypto_config/hmac_cut (6 h e no aviso signals/{sid}/crypto_at). Devolve a espera."""
+        self.key()
+        try:
+            pin = live.get("agent_keys/" + self.sid, timeout=15)
+            hm = live.get("crypto_config/hmac_cut", timeout=15)    # R3-1: lista só-acréscimo
+        except CloudError as e:
+            self.say("Chaves: não leu a fixação/corte da central (%s)" % e)
+            self.next_check = time.time() + CRYPTO_RETRY
+            return CRYPTO_RETRY
+        self.next_check = time.time() + CRYPTO_REFRESH
+        with self.lock:
+            prev, self.pin = self.pin, self.judge_pin(pin)
+        if self.pin != prev and self.pin in ("diferente", "invalida"):
+            self.say("Chaves: fixação da central %s" % ("é de outra chave (reinstalação ou cópia da pasta?)"
+                                                       if self.pin == "diferente" else "sem assinatura válida"))
+        self.judge_hmac(hm)
+        self.maybe_drop()
+        return CRYPTO_REFRESH
+
+    def erro(self):
+        if not order_keys():
+            return "sem_chave_de_ordens"
+        if self.key_err:
+            return self.key_err
+        return {"diferente": "chave_fixada_diferente", "invalida": "fixacao_invalida"}.get(self.pin, "")
+
+    def status_doc(self):
+        """status/{sid}/crypto (§5.4)."""
+        k = self.key()
+        doc = {"v": 1, "agent_kid": k["kid"] if k else "", "order_kids": clip(",".join(sorted(order_keys())), 64),
+               "catkey": "presente" if self.catkey_present() else "ausente", "v2_ok": self.v2_ok()}
+        e = self.erro()
+        if e:
+            doc["erro"] = clip(e, CRYPTO_ERR_MAX)
+        return doc
+
+    def report_text(self):
+        """Linhas do --diagnostico (só o kid; nunca a chave)."""
+        k = self.key()
+        st = self.status_doc()
+        return ["Chave do agente: %s" % ("kid " + k["kid"] if k else "indisponível (%s)" % self.key_err),
+                "Chaves de ordens embutidas: %s" % (st["order_kids"] or "NENHUMA (ordens da central recusadas)"),
+                "Chave do catálogo (antiga): %s%s" % (st["catkey"], "; corte do HMAC recebido" if self.st["hmac_off"]
+                                                      else "")]
+
+
+AGENT_CFG_TAG = "c2-agentcfg-v1"   # 2.29 (D9): agent_config/default e agent_config/servers/{sid} assinados (esig)
+AGENT_CFG_UNSIGNED = ("updated_at", "updated_by", "esig", "ts")
+
+
+def agent_cfg_canon(target, d):
+    """Texto assinado do agent_config: alvo ("default" ou o sid), ts da central (ms) e o JSON canônico das seções
+    (chaves ordenadas, sem espaços, sem escapar não-ASCII; sem updated_at/updated_by/esig/ts)."""
+    body = {k: v for k, v in d.items() if k not in AGENT_CFG_UNSIGNED}
+    return "\n".join((AGENT_CFG_TAG, target, str(d.get("ts", "")),
+                      json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)))
+
+
+def agent_cfg_check(target, d, last_ts, last_esig=None):
+    """None (aceito) ou o motivo da recusa."""
+    if not isinstance(d, dict):
+        return "fora do formato"
+    if "esig" not in d:
+        return "sem esig (%s)" % ESIG_OLD
+    if not is_int(d.get("ts")) or not esig_verify(agent_cfg_canon(target, d), d["esig"]):
+        return "assinatura (esig) não confere"
+    if ts_replay(d["ts"], d["esig"], last_ts, last_esig):
+        return "não mais novo que o último aceito (repetição)"
+    return None
+
+
+def crypto_of(cloud, out=None):
+    """AgentCrypto da instalação (um por CloudSync; criado na 1ª vez)."""
+    c = getattr(cloud, "crypto", None)
+    if c is None:
+        sc = cloud.ident.sync_cfg() if hasattr(cloud.ident, "sync_cfg") else {}
+        expect = tuple(s for s, k in (("db", "db_access"), ("mesh", "remote_access")) if sc.get(k, True))
+        c = cloud.crypto = AgentCrypto(cloud.base, os.path.join(cloud.base, SYNC_DIR), cloud.ident.install_id,
+                                       expect=expect)
+    if c.out is None and out is not None:
+        c.out = out
+    return c
+# ---- fim 2.29 ordens assinadas ----
+
+
 class MeshError(Exception):
     """Falha de uma ação do acesso remoto: code = error.code de mesh_status (§1.3)."""
 
@@ -20092,13 +20913,14 @@ def mesh_switch_canon(d):
 
 
 def mesh_server_canon(sid, d):
-    """Texto assinado do documento do servidor (mesh_config/servers/{sid}), que leva url e meshid."""
-    return "\n".join([MESH_SERVER_TAG, sid, d["url"], d["meshid"], "1" if d["enabled"] else "0", str(d["reinstall"]),
-                      str(d["rev"]), str(d["ts"])])
-
-
-def mesh_sig(key, text):
-    return hmac.new(key, text.encode("utf-8"), hashlib.sha256).hexdigest()
+    """Texto assinado (esig) do documento do servidor (mesh_config/servers/{sid}, c2-mesh-v3): url, meshid_e (o
+    meshid selado para este agente, c2-seal-v2; o esig cobre o selado, então o meshid usado é o da central), e (D10)
+    expires_at (ms; vencido = desligado) e sha256 do MeshAgent baixado para este servidor (hex; "" se desligado) e
+    (Sentinela REV-229 r2) msh_sha256 = SHA-256 do .msh do grupo como o MeshCentral entrega (Linux ligado; Windows e
+    desligado = "", o .exe do Windows já leva o .msh e é coberto pelo sha256)."""
+    return "\n".join([MESH_SERVER_TAG, sid, d["url"], d["meshid_e"], "1" if d["enabled"] else "0",
+                      str(d["reinstall"]), str(d["rev"]), str(d["ts"]), str(d["expires_at"]), d["sha256"],
+                      d["msh_sha256"]])
 
 
 def mesh_int(v):
@@ -20138,6 +20960,44 @@ def mesh_scrub(text, secret):
     for f in sorted(forms, key=len, reverse=True):
         text = text.replace(f, "***")
     return text
+
+
+def mesh_msh_check(data, meshid, url):
+    """B-1 (REV-229 r2): o .msh do Linux (fora do sha256 do binário) amarrado à ordem assinada. None = confere;
+    senão o motivo. MeshID = hex do meshid assinado (como o MeshCentral grava, 0x opcional) e MeshServer = wss no
+    mesmo host e porta (padrão 443) da url assinada. Chave repetida (sem diferenciar maiúsculas) = recusa."""
+    try:
+        text = data.decode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        return "configuração do grupo (.msh) inválida"
+    vals = {}
+    for line in text.splitlines():
+        k, sep, val = line.strip().partition("=")
+        k = k.strip().lower()
+        if not sep or not k:
+            continue
+        if k in vals:
+            return "configuração do grupo (.msh) com %s repetido" % k
+        vals[k] = val.strip()
+    try:
+        want = base64.b64decode(meshid.replace("@", "+").replace("$", "/") + "=" * (-len(meshid) % 4)).hex()
+    except (ValueError, TypeError, AttributeError):
+        want = ""
+    got = vals.get("meshid", "")
+    if got[:2].lower() == "0x":
+        got = got[2:]
+    if not want or got.lower() != want:
+        return "MeshID do .msh diferente do grupo da ordem assinada"
+    try:
+        su, mu = urllib.parse.urlsplit(vals.get("meshserver", "")), urllib.parse.urlsplit(url)
+        same = (su.scheme == "wss" and not (su.username or su.password) and mu.hostname
+                and (su.hostname or "").rstrip(".") == mu.hostname.rstrip(".")
+                and (su.port or 443) == (mu.port or 443))
+    except (ValueError, TypeError):
+        same = False
+    if not same:
+        return "MeshServer do .msh fora do servidor da ordem assinada"
+    return None
 
 
 def mesh_nodeid_from_hex(h):
@@ -20373,7 +21233,7 @@ class MeshLocal:
 
 class MeshKeeper:
     """Thread 'acesso-remoto' (v2.24, docs/ACESSO_REMOTO.md). Depois do 1º heartbeat, a cada MESH_CHECK e no aviso
-    signals/{sid}/mesh_at: lê mesh_config/switch e mesh_config/servers/{sid}, confere assinatura (chave do catálogo)
+    signals/{sid}/mesh_at: lê mesh_config/switch e mesh_config/servers/{sid}, confere a assinatura (esig, 2.29)
     e rev (anti-repetição em SYNC_DIR/mesh.json), calcula o desejado (geral E servidor) e age: instala, inicia,
     reinstala (contador reinstall ou troca de grupo) ou desinstala. Grava mesh_status/{sid} a cada mudança e no
     máximo a cada 6 h sem mudança. Desligado: desinstala o que o próprio agente instalou; um MeshAgent instalado à mão
@@ -20384,7 +21244,7 @@ class MeshKeeper:
     def __init__(self, cloud, out=None, ready=None):
         self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
         self.sid = self.ident.install_id
-        self.key_path = os.path.join(cloud.base, CATKEY_FILE)
+        self.crypto = crypto_of(cloud, out)   # 2.29: meshid_e selado para este agente
         self.path = os.path.join(cloud.dir, MESH_FILE)
         self.tmp = os.path.join(cloud.dir, MESH_TMP)
         self.ready = ready                    # 1º heartbeat já foi (ligado pelo main)
@@ -20472,55 +21332,122 @@ class MeshKeeper:
             self.say("Acesso remoto: não leu a configuração da central (%s)" % e)
             return MESH_RETRY
         self.cycle(g, s)
+        wait = MESH_CHECK
+        sd = self.st["server"]
+        if sd and sd.get("enabled") and mesh_int(sd.get("expires_at")):
+            left = sd["expires_at"] / 1000.0 - self.live.server_now()
+            if left > 0:
+                wait = min(wait, left + 1)            # D10: ciclo logo depois de vencer (desinstala no prazo)
         if self.confirm_at:
             left = self.confirm_at - time.time()
             if left > 0:
-                return min(MESH_CHECK, left)          # depois de instalar: ciclo extra para confirmar o nodeid
+                return min(wait, left)                # depois de instalar: ciclo extra para confirmar o nodeid
             self.confirm_at = 0.0
-        return MESH_CHECK
+        return wait
 
     # ---- documentos da central ----
     def judge(self, kind, raw, key):
-        """('ausente'|'aceito'|'mesmo', doc) ou ('ignorado', MeshError). doc aceito = cópia sem meshid/sig crus."""
+        """('ausente'|'aceito'|'mesmo', doc) ou ('ignorado', MeshError). doc aceito = cópia sem meshid/esig crus.
+        2.29: só com esig de ORDER_KEYS (o sig HMAC não é conferido: documento só com ele = formato antigo recusado)
+        e o meshid só do meshid_e (c2-seal-v2 para este agente, coberto pelo esig; o meshid v1. nunca é usado)."""
         if raw is None:
+            if kind == "server":
+                self.crypto.report("mesh", "ausente")
             return "ausente", None
         srv = kind == "server"
+        if srv and isinstance(raw, dict) and (raw.get("meshid") or None) is not None and not raw.get("meshid_e"):
+            # "v1" = o segredo só existe no formato antigo (a central ainda não resselou para este agente); ele nunca
+            # é aberto aqui, mas segura o v2_ok (e o apagar da catkey) até o meshid_e chegar
+            self.crypto.report("mesh", "v1")
+        if isinstance(raw, dict) and "esig" not in raw and "sig" in raw:
+            return "ignorado", MeshError("assinatura", "documento %s sem esig (%s)" % (kind, ESIG_OLD))
         fields = MESH_SERVER_FIELDS if srv else MESH_SWITCH_FIELDS
         if (not isinstance(raw, dict) or not all(k in raw for k in fields) or not isinstance(raw["enabled"], bool)
-                or not all(mesh_int(raw[k]) for k in ("rev", "ts") + (("reinstall",) if srv else ()))
-                or not isinstance(raw["sig"], str) or not MESH_SIG_RE.match(raw["sig"])
-                or (srv and not (isinstance(raw["url"], str) and isinstance(raw["meshid"], str)))):
+                or not all(mesh_int(raw[k]) for k in ("rev", "ts") + (("reinstall", "expires_at") if srv else ()))
+                or not isinstance(raw["esig"], str) or not ESIG_RE.fullmatch(raw["esig"])
+                or (srv and not (isinstance(raw["url"], str) and isinstance(raw["meshid_e"], str)
+                                 and isinstance(raw["sha256"], str)
+                                 and (raw["sha256"] == "" or MESH_SHA_RE.fullmatch(raw["sha256"]))
+                                 and isinstance(raw["msh_sha256"], str)
+                                 and (raw["msh_sha256"] == "" or MESH_SHA_RE.fullmatch(raw["msh_sha256"]))))):
             return "ignorado", MeshError("assinatura", "documento %s fora do formato" % kind)
         if key is None:
-            return "ignorado", MeshError("chave_ausente", "sem a chave do catálogo (server_monitor.catkey)")
+            return "ignorado", MeshError("chave_ausente", "agente sem chave de ordens embutida (ORDER_KEYS)")
         canon = mesh_server_canon(self.sid, raw) if srv else mesh_switch_canon(raw)
-        if not hmac.compare_digest(mesh_sig(key, canon), raw["sig"]):
-            return "ignorado", MeshError("assinatura", "assinatura do documento %s não confere" % kind)
+        if not esig_verify(canon, raw["esig"]):
+            return "ignorado", MeshError("assinatura", "assinatura (esig) do documento %s não confere" % kind)
+        if srv and raw["enabled"] and (not raw["sha256"] or
+                                       raw["expires_at"] - raw["ts"] > MESH_EXPIRES_MAX + MESH_EXPIRES_SLACK):
+            return "ignorado", MeshError("formato", "ordem do servidor sem sha256 do MeshAgent ou com prazo maior que"
+                                                    " %d h" % (MESH_EXPIRES_MAX // 3600000))
+        if srv and raw["enabled"] and (mesh_os() == "linux") != bool(raw["msh_sha256"]):
+            # Linux: o .msh vem à parte e só executa com o SHA-256 assinado; Windows: "" (o .exe cobre o .msh)
+            return "ignorado", MeshError("formato", "ordem do servidor sem msh_sha256 do .msh (Linux)" if mesh_os() ==
+                                         "linux" else "ordem do servidor com msh_sha256 no Windows (deve ser vazio)")
+        if srv and not raw["enabled"] and raw["msh_sha256"]:
+            return "ignorado", MeshError("formato", "ordem desligada com msh_sha256 (deve ser vazio)")
         prev = self.st[kind]
-        if prev is not None and raw["rev"] == prev.get("rev") and raw["sig"] == prev.get("sig"):
+        # mesmo documento: mesmo esig, ou (1ª leitura depois de atualizar da 2.28, estado com o sig antigo) mesma
+        # rev e ts, agora com o esig conferido
+        if prev is not None and raw["rev"] == prev.get("rev") and (
+                raw["esig"] == prev.get("esig") or ("esig" not in prev and raw["ts"] == prev.get("ts"))):
+            prev = dict(prev, esig=raw["esig"])
+            prev.pop("sig", None)
             if srv:
-                p = unseal(key, "mesh:" + self.sid, raw["meshid"]) if raw["enabled"] else ""
-                self.plain = p if p and MESH_ID_RE.match(p) else ""
+                prev.update(expires_at=raw["expires_at"], sha256=raw["sha256"], msh_sha256=raw["msh_sha256"])
+                p = self.open_meshid(raw)
+                self.plain = (p or "") if raw["enabled"] else ""
             return "mesmo", prev
         last = self.st["revs"][kind]
-        if raw["rev"] <= last.get("rev", 0) and raw["ts"] <= last.get("ts", 0):
-            # repetição de um documento antigo (rev e ts assinados não avançaram). Rev menor com ts novo = documento
-            # apagado e recriado pela central (rev recomeça), aceito.
+        if raw["ts"] <= last.get("ts", 0):
+            # repetição de um documento antigo: I-2 (REV-16 r2) ts ESTRITAMENTE maior que o último aceito (o mesmo
+            # documento já aceito saiu acima como "mesmo"). Rev menor com ts novo = documento apagado e recriado
+            # pela central (rev recomeça), aceito.
             return "ignorado", MeshError("rev_antiga", "documento %s com rev %d já usada (aceita: %d)" % (
                 kind, raw["rev"], last.get("rev", 0)))
+        now_ms = self.live.server_now() * 1000
+        if raw["ts"] > now_ms + MESH_TS_FUTURE:
+            # B-2: ts à frente do relógio do Firebase (relógio da central adiantado) = recusado, como nas regras
+            return "ignorado", MeshError("relogio_central", "documento %s com ts %d s à frente do relógio do "
+                                                            "Firebase" % (kind, (raw["ts"] - now_ms) // 1000))
+        if srv and raw["enabled"] and raw["expires_at"] <= now_ms:
+            # B-2: ordem que já chega vencida (relógio da central atrasado): a central mostra o problema de relógio
+            return "ignorado", MeshError("ordem_vencida_ao_chegar", "ordem do servidor já vencida ao chegar "
+                                                                    "(confira o relógio da central)")
         plain = ""
         if srv and raw["enabled"]:
             if not mesh_url_ok(raw["url"]):
                 return "ignorado", MeshError("url_invalida", "url do MeshCentral fora da lista permitida (%s)" % (
                     ", ".join(MESH_HOSTS)))
-            plain = unseal(key, "mesh:" + self.sid, raw["meshid"])
-            if plain is None or not MESH_ID_RE.match(plain):
-                return "ignorado", MeshError("assinatura", "meshid cifrado não confere com a chave do catálogo")
-        doc = {"enabled": raw["enabled"], "rev": raw["rev"], "ts": raw["ts"], "sig": raw["sig"]}
+            plain = self.open_meshid(raw)
+            if plain is None:
+                return "ignorado", MeshError("assinatura", "meshid selado (meshid_e) não abre com a chave deste "
+                                                           "servidor")
+        elif srv:
+            self.open_meshid(raw)                         # desligado: só informa a fonte (v2_ok)
+        doc = {"enabled": raw["enabled"], "rev": raw["rev"], "ts": raw["ts"], "esig": raw["esig"]}
         if srv:
             self.plain = plain
-            doc.update(url=raw["url"], mid=mesh_mid(plain) if plain else "", reinstall=raw["reinstall"])
+            doc.update(url=raw["url"], mid=mesh_mid(plain) if plain else "", reinstall=raw["reinstall"],
+                       expires_at=raw["expires_at"], sha256=raw["sha256"], msh_sha256=raw["msh_sha256"])
         return "aceito", doc
+
+    def expired(self, sd):
+        """D10: ordem do servidor vencida (expires_at no relógio do Firebase) = acesso desligado."""
+        exp = sd.get("expires_at") if sd else None
+        return not mesh_int(exp) or self.live.server_now() * 1000 >= exp
+
+    def open_meshid(self, raw):
+        """meshid em claro do meshid_e (só em memória) ou None; informa a fonte 'mesh' do AgentCrypto."""
+        if not raw.get("meshid_e"):
+            self.crypto.report("mesh", "v1" if raw.get("meshid") else "ausente")
+            return None
+        p, _ = self.crypto.open("mesh", raw, "meshid_e", None, "mesh:" + self.sid,
+                                aad2=dest_seal_aad2("mesh:" + self.sid, raw.get("url")))
+        if p is not None and not MESH_ID_RE.match(p):
+            self.crypto.report("mesh", "falhou")
+            return None
+        return p
 
     def take(self, kind, raw, key, errors):
         how, doc = self.judge(kind, raw, key)
@@ -20541,7 +21468,8 @@ class MeshKeeper:
 
     # ---- ciclo ----
     def cycle(self, g, s):
-        key = read_catkey(self.key_path)
+        key = order_keys() or None                       # 2.29: documentos só com esig das chaves embutidas
+        self.crypto.register("mesh")
         errors = []
         self.plain = ""
         self.take("switch", g, key, errors)
@@ -20549,6 +21477,11 @@ class MeshKeeper:
         self.secret = meshid = self.plain if s_ok else ""     # meshid decifrado (só em memória, neste ciclo)
         gd, sd = self.st["switch"], self.st["server"]
         on = bool(gd and gd["enabled"] and sd and sd["enabled"])
+        if on and self.expired(sd):
+            on = False                                    # D10: prazo vencido = desligado (o agente desinstala)
+            if self.st.get("expired_rev") != sd["rev"]:
+                self.st["expired_rev"] = sd["rev"]
+                self.say("Acesso remoto: ordem do servidor rev %d venceu (prazo da central)" % sd["rev"])
         loc = MeshLocal()
         f = loc.facts() if loc.os else {"exe": False, "service": False, "running": False, "installed": False}
         err = errors[0] if errors else None
@@ -20596,10 +21529,10 @@ class MeshKeeper:
         if not f["installed"]:
             self.need_admin(loc)
             if key is None:
-                raise MeshError("chave_ausente", "sem a chave do catálogo: o MeshAgent não é instalado")
+                raise MeshError("chave_ausente", "agente sem chave de ordens embutida: o MeshAgent não é instalado")
             if not meshid:
                 raise MeshError("assinatura", "sem configuração do servidor válida neste ciclo: o MeshAgent não é instalado")
-            self.install(loc, sd["url"], meshid, sd["mid"])
+            self.install(loc, sd["url"], meshid, sd["mid"], sd.get("sha256") or "", sd.get("msh_sha256") or "")
             f = loc.facts()
         if f["installed"] and not f["running"]:
             self.need_admin(loc)
@@ -20631,7 +21564,7 @@ class MeshKeeper:
         """mesh_status de transição (instalando/desinstalando), antes de uma ação demorada."""
         self.report(loc, {"installed": False, "running": False}, on, None, state=state, light=True)
 
-    def install(self, loc, url, meshid, mid):
+    def install(self, loc, url, meshid, mid, sha="", msh_sha=""):
         self.status_now(loc, "instalando", True)
         old = loc.reg_nodeid()
         if old:                                          # o que sobrou de uma instalação anterior (manual ou nossa)
@@ -20645,19 +21578,26 @@ class MeshKeeper:
             if loc.os == "windows":
                 exe = os.path.join(self.tmp, "meshagent%d.exe" % loc.type)
                 mesh_download("%s/meshagents?id=%d&meshid=%s&installflags=2" % (base, loc.type, q), exe)
-                self.check_file(exe, b"MZ")
+                self.check_file(exe, b"MZ", sha)
                 cmd = [exe, "-fullinstall"]
             else:
                 exe = os.path.join(self.tmp, "meshagent")
                 mesh_download("%s/meshagents?id=%d" % (base, loc.type), exe)
-                self.check_file(exe, b"\x7fELF")
+                self.check_file(exe, b"\x7fELF", sha)
                 os.chmod(exe, 0o700)
                 msh = os.path.join(self.tmp, "meshagent.msh")
                 mesh_download("%s/meshsettings?id=%s&installflags=2" % (base, q), msh, limit=64 << 10)
                 os.chmod(msh, 0o600)
                 with open(msh, "rb") as fh:
-                    if b"MeshID=" not in fh.read():
-                        raise MeshError("download", "configuração do grupo (.msh) inválida")
+                    data = fh.read()
+                if not MESH_SHA_RE.fullmatch(msh_sha or "") or not hmac.compare_digest(
+                        hashlib.sha256(data).hexdigest(), msh_sha):
+                    # REV-229 r2: o .msh (fora do binário) só vale com o SHA-256 da ordem assinada
+                    raise MeshError("download", "SHA-256 do .msh baixado não confere com o da ordem da central: não "
+                                                "executado")
+                why = mesh_msh_check(data, meshid, url)
+                if why:                                   # B-1 (2ª camada): .msh de outro grupo/servidor não executa
+                    raise MeshError("download", why)
                 cmd = [exe, "-fullinstall", "--copy-msh=1"]
             name = mesh_agent_name(self.ident.name)
             if name:                                      # nome do servidor da C2 no MeshCentral, não o hostname
@@ -20758,10 +21698,19 @@ class MeshKeeper:
             shutil.rmtree(loc.dir, ignore_errors=True)
 
     @staticmethod
-    def check_file(path, magic):
+    def check_file(path, magic, sha):
+        """Executável baixado: assinatura do formato e (D10, SNT-SMON-0005) o SHA-256 da ordem assinada; diferente =
+        não executa."""
+        h = hashlib.sha256()
         with open(path, "rb") as fh:
             if fh.read(len(magic)) != magic:
                 raise MeshError("download", "o arquivo baixado não é o executável do MeshAgent")
+            fh.seek(0)
+            for b in iter(lambda: fh.read(FILE_CHUNK), b""):
+                h.update(b)
+        if not MESH_SHA_RE.fullmatch(sha or "") or not hmac.compare_digest(h.hexdigest(), sha):   # REV-16 r2 I-4
+            raise MeshError("download", "SHA-256 do MeshAgent baixado não confere com o da ordem da central: não "
+                                        "executado")
 
     def tail(self, out):
         lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
@@ -20786,6 +21735,8 @@ class MeshKeeper:
                "applied_reinstall": self.st["applied_reinstall"] or 0, "agent_version": VERSION}
         if loc.os and not why:
             doc["service"] = loc.service
+        if loc.type:                                      # D10: a central confere o sha256 do MeshAgent deste tipo
+            doc["agent_type"] = loc.type
         if not light and f["installed"]:
             nid = self.read_nodeid(loc)                   # todo ciclo: nodeid mudou = mesh_status regravado
             if nid:
@@ -20919,6 +21870,7 @@ RELEASE_KEYID_RX = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 RELEASE_KEYS = {
     "c2rel-2026a": "04046bf9742be8331ae192cc6b9be2698a8d3bbcc4478d9128ff6ac393166efca15729ae448659f0f19d7d44694175849cc86d7973d02b2d7f8b0d33ad3fc70393",   # ativa (secure-enclave)
     "c2res-2026a": "04bf83eb9ece5f1cddd9a124e1f9e33d564e9c89eada31bd1f2f646920b2a34533b8cbbfa4f533d6a6460a60e3cd179bc6999077587e8f4b77512170765f151176",   # reserva (pem-offline)
+    "c2rel-m-69b53421e63eacf1": "0487e408c4082d9df71eb1be42888129a7bab0b65f4f1fab013172517944f4ba76bf54815eaed94859500a4df84d820711f6258079454251b89f20dddcca8e4b65",   # ativa (senha-mestra)
 }
 # ---- fim RELEASE_KEYS ----
 UPDATE_STATE_FILE = "update.json"     # SYNC_DIR/update.json: última atualização aceita (issued_at = anti-rollback)
@@ -21478,6 +22430,7 @@ def db_url_ok(url):
 
 def setup_firebase(ident):
     """Cadastra esta instalação no Firebase (status ao vivo, eventos e histórico)."""
+    parked_renew(ident)
     cur = ident.data.get("live") or {}
     if not ident.name:                                    # sem nome o painel central só teria o hostname
         ident.ask_name()
@@ -21508,7 +22461,28 @@ def enroll_firebase(ident, db, key, code):
                 live.sign_up()
         else:
             live.sign_up()
-        res = live.claim(ident.install_id, code)
+        try:
+            if live.gate.active(ident.install_id) and live.gate.state == "removido":
+                e = CloudError("servidor removido na central")    # R3-3: o sid na lápide nunca volta
+                e.denied = True
+                raise e
+            res = live.claim(ident.install_id, code)
+        except CloudError as e:
+            if not getattr(e, "denied", False):
+                raise
+            # REV-229 r3 R3-3: sid removido na central (lápide removed_sids) ou de outra instalação nunca volta; um id
+            # novo = servidor novo (entra pela lista/token com destaque). Código errado recusa os dois: volta o id.
+            old = ident.install_id
+            ident.renew_id("servidor removido na central ou de outra instalação: gerado um novo id")
+            try:
+                res = live.claim(ident.install_id, code)
+            except CloudError:
+                ident.restore_id(old)                     # só para mostrar o motivo: o sid antigo segue parado
+                if prev is not None and live.gate.owned == old:
+                    live.gate.checked, live.gate.mono = 0, None
+                    live.gate_check()
+                raise
+            res += " com id novo (o anterior foi recusado)"
         live.patch("", {"info/" + ident.install_id: {
             "install_id": ident.install_id, "company": clip(ident.company, RTDB_ID_MAX),
             "company_id": clip(ident.company_id, RTDB_ID_MAX), "hostname": clip(platform.node().split(".")[0], RTDB_ID_MAX),
@@ -21523,6 +22497,7 @@ def enroll_firebase(ident, db, key, code):
         if "recusou" in str(e):
             print("      (código de cadastro errado, ou este servidor já pertence a outra instalação)")
         return 1
+    ident.data.pop("needs_enroll", None)
     ident.save()
     print("OK: servidor %s no Firebase (%s). Identidade própria em %s (permissão 600)." % (res, db, live.path))
     return 0
@@ -21532,11 +22507,33 @@ def enroll_firebase(ident, db, key, code):
 # Configuração por JSON colado (v2.7.1): tudo o que falta de uma vez, na partida ou com --config-json
 # --------------------------------------------------------------------------
 CONFIG_ITEMS = (("empresa", "empresa"), ("nome", "nome do servidor"),
-                ("firebase", "Firebase (url, api_key, codigo_cadastro)"), ("chave_catalogo", "chave do catálogo do banco"))
+                ("firebase", "Firebase (url, api_key, codigo_cadastro)"),
+                ("chave_catalogo", "chave do catálogo (obsoleta desde a 2.29: ignorada)"))
 CONFIG_EXAMPLE = ('{"empresa": "Empresa Exemplo", "nome": "Empresa Exemplo - Linux", "firebase": {"url": '
-                  '"https://projeto-exemplo.firebaseio.com", "api_key": "AIza...", "codigo_cadastro": "..."}, '
-                  '"chave_catalogo": "<64 caracteres 0-9 a-f>"}')
+                  '"https://projeto-exemplo.firebaseio.com", "api_key": "AIza...", "codigo_cadastro": "..."}}')
 CONFIG_MAX = 65536               # tamanho máximo do JSON colado
+
+
+def parked_renew(ident):
+    """REV-229 r3 R3-3: com o portão PARADO (sid na lápide), qualquer recadastro (comando único com token,
+    --config-json, --firebase-setup) começa por um install_id novo ANTES de falar com o Firebase; o sid antigo nunca é
+    liberado. O novo fica marcado como "precisa cadastrar" (firebase conta como faltando) até o cadastro dar certo."""
+    g = LiveGate.of(ident.base)
+    if not (ident.install_id and g.active(ident.install_id) and g.state == "removido"):
+        return False
+    # REV-16 r4 M-r4-1: identidade anônima nova também (o sign_up seguinte dá outro uid): nada que dependa do uid
+    # antigo (claim, vínculo, trava da empresa pelo token antigo) passa ao sid novo. r5 I-r5-a: não apagou = para
+    # com erro, sem mudar nada (seguiria com o uid antigo)
+    live = os.path.join(ident.base, LIVE_FILE)
+    if not drop_file(live):
+        print("ERRO: não consegui apagar %s (identidade anônima do sid removido): recadastro interrompido; apague o "
+              "arquivo e rode de novo" % live)
+        raise SystemExit(1)
+    ident.renew_id("servidor removido na central: id novo para o recadastro (o anterior nunca volta)")
+    ident.data["needs_enroll"] = True
+    ident.save()
+    print("AVISO: " + ident.notice)
+    return True
 
 
 def config_missing(ident):
@@ -21546,11 +22543,11 @@ def config_missing(ident):
         miss.append("empresa")
     if not ident.name:
         miss.append("nome")
-    if not LiveStatus(ident, ident.base).configured():
-        miss.append("firebase")
-    if read_catkey(os.path.join(ident.base, CATKEY_FILE)) is None:
-        miss.append("chave_catalogo")
-    return miss
+    g = LiveGate.of(ident.base)
+    parked = bool(ident.install_id) and g.active(ident.install_id) and g.state == "removido"
+    if parked or ident.data.get("needs_enroll") or not LiveStatus(ident, ident.base).configured():
+        miss.append("firebase")                           # R3-3: parado/id novo = cadastrar de novo
+    return miss                                           # 2.29: chave_catalogo não é mais pedida
 
 
 def parse_config_json(text):
@@ -21567,7 +22564,7 @@ def parse_config_json(text):
     out = {}
     extra = sorted(k for k in doc if k not in dict(CONFIG_ITEMS))
     if extra:
-        return None, "campo desconhecido: %s (use empresa, nome, firebase, chave_catalogo)" % ", ".join(extra)
+        return None, "campo desconhecido: %s (use empresa, nome, firebase)" % ", ".join(extra)
     for k in ("empresa", "nome"):
         if k in doc:
             if not isinstance(doc[k], str) or not doc[k].strip():
@@ -21589,11 +22586,7 @@ def parse_config_json(text):
             if not db_url_ok(f["url"]):
                 return None, '"firebase.url" precisa começar com https:// (http:// só para o emulador local)'
         out["firebase"] = f
-    if "chave_catalogo" in doc:
-        k = parse_catkey(doc["chave_catalogo"] if isinstance(doc["chave_catalogo"], str) else "")
-        if k is None:
-            return None, '"chave_catalogo" precisa ter 64 caracteres de 0-9 e a-f'
-        out["chave_catalogo"] = k
+    # 2.29: "chave_catalogo" (comandos antigos da central) é aceito e descartado: nunca é gravado
     return out, ""
 
 
@@ -21622,11 +22615,6 @@ def apply_config(ident, cfg, missing):
             print("Firebase: falta o codigo_cadastro no JSON (será perguntado)")
         elif enroll_firebase(ident, db, key, fb["codigo_cadastro"]) == 0:
             left.remove("firebase")
-    if "chave_catalogo" in missing and "chave_catalogo" in cfg:
-        path = os.path.join(ident.base, CATKEY_FILE)
-        write_private(path, cfg["chave_catalogo"].hex() + "\n")
-        print("OK: chave do catálogo salva em %s (permissão 600)" % path)
-        left.remove("chave_catalogo")
     return left
 
 
@@ -21650,6 +22638,7 @@ def read_json_paste(prompt):
 def ask_config_json(ident):
     """Na partida com painel: faltando qualquer item, mostra a lista e aceita um JSON único com tudo.
     Enter vazio = segue para as perguntas individuais. Devolve os itens que continuam faltando."""
+    parked_renew(ident)
     missing = config_missing(ident)
     if not missing:
         return []
@@ -21677,6 +22666,7 @@ def config_from_file(ident, src):
     except OSError as e:
         print("ERRO: não consegui ler %s: %s" % (src, e.strerror or e))
         return 1
+    parked_renew(ident)
     cfg, err = parse_config_json(text)
     if not err:
         cfg, err = insttok_resolve(ident, cfg)
@@ -21716,6 +22706,15 @@ def insttok_derive(raw):
     prk = hmac.new(INSTTOK_SALT, raw, hashlib.sha256).digest()
     return (hmac.new(prk, b"c2-insttok-key\x01", hashlib.sha256).digest(),
             hmac.new(prk, b"c2-insttok-id\x01", hashlib.sha256).hexdigest())
+
+
+def insttok_claim_key(raw):
+    """REV-16 r3 R3-A: claim_key = HMAC-SHA256(PRK, "c2-insttok-claim" || 0x01) (Expand separado da chave do cifrado e
+    do ID). O agente grava claim/proof = hex(claim_key) no MESMO write do claim; a central guardou
+    claim_h = hex(sha256(claim_key)) no token e dentro do company_esig (c2-install-token-v2) e confere: só quem tem o
+    segredo do token chega ao proof."""
+    prk = hmac.new(INSTTOK_SALT, raw, hashlib.sha256).digest()
+    return hmac.new(prk, b"c2-insttok-claim\x01", hashlib.sha256).digest()
 
 
 def insttok_aad(tid):
@@ -21786,7 +22785,9 @@ def insttok_event(live, tid, kind, where, msg):
 def insttok_redeem(ident, cfg):
     """Resgata a configuração do token (uso único). Devolve (texto JSON da configuração, erro). Mensagens sem o
     token, o ID ou o conteúdo."""
-    key, tid = insttok_derive(insttok_bytes(cfg["token_instalacao"]))
+    raw = insttok_bytes(cfg["token_instalacao"])
+    key, tid = insttok_derive(raw)
+    parked_renew(ident)                                   # R3-3: sid na lápide = id novo antes do resgate
     fb = cfg.get("firebase") or {}
     live = LiveStatus(ident, ident.base)
     live.db, live.key = (fb.get("url") or FIREBASE_DB_URL).rstrip("/"), fb.get("api_key") or FIREBASE_API_KEY
@@ -21804,7 +22805,8 @@ def insttok_redeem(ident, cfg):
     where = insttok_where(live.db)
     base = "%s/%s" % (INSTTOK_NODE, tid)
     try:
-        live.patch("", {base + "/claim": dict(where, uid=uid, at={".sv": "timestamp"})}, timeout=20)
+        live.patch("", {base + "/claim": dict(where, uid=uid, at={".sv": "timestamp"},
+                                              proof=insttok_claim_key(raw).hex())}, timeout=20)
     except CloudError as e:
         if getattr(e, "code", 0) in (401, 403):
             insttok_event(live, tid, "recusado", where, "claim_negado")
@@ -22083,8 +23085,7 @@ COMO LER
   cor mostra o ESTADO naquele momento (não o tamanho do número), e a linha abaixo marca
   início e fim de cada problema:  ─ atenção   ═ crítico   · monitor parado (sem dados).
   Parte cheia da coluna = média; parte sombreada = pico (picos curtos não somem).
-  "Banco:" (só se a central configurou o acesso ao PostgreSQL) = conexão e último pedido;
-  faltando a chave do catálogo, a tecla k a pede ali mesmo (aparece como *).
+  "Banco:" (só se a central configurou o acesso ao PostgreSQL) = conexão e último pedido.
 
 ESTADOS (avaliados em cada janela gravada; o geral é o pior dos recursos)
   NORMAL     sem sinais de pressão.
@@ -22599,95 +23600,12 @@ class Dashboard:
                 self.db_cache = {}
         return db_panel_text(self.db_cache)
 
-    # ---- chave do catálogo (tecla k) ----
-    def catkey_path(self):
-        db = getattr(self.mon, "db", None)
-        if db is not None:
-            return db.key_path
-        return os.path.join(os.path.dirname(os.path.abspath(self.hist.path)), CATKEY_FILE)
-
-    def modal(self, lines, attr):
-        """Desenha o painel e, por cima, uma caixa com as linhas dadas (entrada da tecla k)."""
-        self.draw_base()
-        H, W = self.H, self.W
-        w = min(W - 2, max(len(t) for t in lines) + 4)
-        x, y = max(0, (W - w) // 2), max(0, (H - len(lines) - 2) // 2)
-        self.put(y, x, " " * w, attr | curses.A_REVERSE)
-        for i, t in enumerate(lines):
-            self.put(y + 1 + i, x, ("  " + t).ljust(w)[:w], attr | curses.A_REVERSE)
-        self.put(y + 1 + len(lines), x, " " * w, attr | curses.A_REVERSE)
-        self.scr.noutrefresh()
-        curses.doupdate()
-
-    def modal_key(self):
-        """Próxima tecla da caixa; None = desistiu (terminal caiu ou PROMPT_IDLE s sem tecla)."""
-        start = last_tty = time.time()
-        while True:
-            ch = self.scr.getch()
-            if ch != -1 and ch != curses.KEY_RESIZE:
-                return ch
-            now = time.time()
-            if now - start > PROMPT_IDLE:
-                return None
-            if now - last_tty > 5:
-                last_tty = now
-                if not self.tty_alive():
-                    return None
-
-    def read_secret(self, title):
-        """Linha digitada sem eco (cada caractere vira *); só ASCII imprimível. None = cancelado (Esc)."""
-        buf = []
-        while True:
-            self.modal([title, "", "> " + "*" * min(len(buf), 40) + "_   (%d caracteres)" % len(buf), "",
-                        "Enter grava   Esc cancela   Backspace apaga"], self.A["bold"])
-            ch = self.modal_key()
-            if ch is None or ch == 27:
-                return None
-            if ch in (10, 13, curses.KEY_ENTER):
-                return "".join(buf)
-            if ch in (8, 127, curses.KEY_BACKSPACE):
-                if buf:
-                    buf.pop()
-            elif 32 <= ch < 127 and len(buf) < 256:
-                buf.append(chr(ch))
-
+    # ---- tecla k (2.29: a chave do catálogo não é mais usada) ----
     def catkey_prompt(self):
-        """Tecla k: pede a chave do catálogo dentro do painel e grava em server_monitor.catkey (600).
-        A chave nunca é desenhada nem registrada: só a contagem de caracteres aparece."""
-        A = self.A
-        self.db_checked = 0
-        self.db_text()
-        if not self.db_cache.get("text"):
-            self.flash = ("acesso ao banco não configurado pela central", A["warn"], time.time() + 6)
-            return
-        path = self.catkey_path()
-        if read_catkey(path) is not None:
-            self.modal(["Este servidor já tem a chave do catálogo.", "", "Trocar a chave? (s = sim, outra tecla = não)"],
-                       A["warn"])
-            ch = self.modal_key()
-            if ch not in (ord("s"), ord("S")):
-                self.flash = ("chave do catálogo mantida", A["dim"], time.time() + 4)
-                return
-        s = self.read_secret("Chave do catálogo: 64 caracteres hexadecimais (0-9, a-f)")
-        if s is None or not s.strip():
-            self.flash = ("chave do catálogo não alterada", A["dim"], time.time() + 4)
-            return
-        k = parse_catkey(s)
-        if k is None:
-            self.flash = ("chave inválida: são 64 caracteres de 0-9 e a-f (tecle k de novo)", A["crit"],
-                          time.time() + 8)
-            return
-        try:
-            write_private(path, k.hex() + "\n")
-        except OSError as e:
-            self.flash = ("não consegui gravar a chave: %s" % (e.strerror or type(e).__name__), A["crit"],
-                          time.time() + 8)
-            return
-        db = getattr(self.mon, "db", None)
-        if db is not None:
-            db.key_changed()                              # coletor: relê já; no --view, o coletor percebe em DB_KEY_CHECK s
-        self.db_checked = 0
-        self.flash = ("chave do catálogo salva (permissão 600)", A["ok"] | curses.A_BOLD, time.time() + 8)
+        """Tecla k: até a 2.28 pedia a chave do catálogo. Desde a 2.29 as ordens chegam assinadas pela central
+        (esig) e os segredos selados para este servidor: não há nada a digitar; só avisa."""
+        self.flash = ("a chave do catálogo não é mais usada: a central assina as ordens (nada a informar aqui)",
+                      self.A["dim"], time.time() + 8)
 
     def cloud_sync(self):
         A = self.A
@@ -23658,7 +24576,6 @@ Fila de I/O    operações em andamento no disco ao mesmo tempo.
 
 # ---- formatação ----
 REDRAW_IDLE = 5          # s entre redesenhos do painel sem dado novo
-PROMPT_IDLE = 300        # s sem tecla na caixa da chave do catálogo (tecla k) até desistir
 DISPLAY_TZ = [None]      # deslocamento UTC (s) do servidor do relatório; None = fuso desta máquina
 
 
@@ -24452,10 +25369,15 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
     live = LiveStatus(ident, ident.base)
     cfg = ident.sync_cfg()
     out("Configuração: empresa=%r nome=%r id=%s" % (ident.company, ident.name, ident.install_id or "-"))
-    out("  Firebase: %s | chave do catálogo: %s | auto_update: %s | db_access: %s" % (
+    ak = AgentCrypto.parse(read_file(os.path.join(ident.base, AGENTKEY_FILE)), ident.install_id)
+    cs = read_json(os.path.join(ident.base, SYNC_DIR, CRYPTO_FILE))
+    out("  Firebase: %s | chave do catálogo (antiga): %s | auto_update: %s | db_access: %s" % (
         (ident.data.get("live") or {}).get("db_url") if live.configured() else "NÃO CONFIGURADO",
-        "presente" if read_catkey(os.path.join(ident.base, CATKEY_FILE)) is not None else "ausente",
+        "presente" if os.path.lexists(os.path.join(ident.base, CATKEY_FILE)) else "ausente",
         cfg["auto_update"], cfg["db_access"]))
+    out("  chaves (2.29): agente %s | ordens embutidas: %s | corte do HMAC: %s" % (
+        "kid " + ak["kid"] if ak else "ainda não gerada", ", ".join(sorted(order_keys())) or "NENHUMA (ordens recusadas)",
+        "recebido" if isinstance(cs, dict) and cs.get("hmac_off") is True else "não"))
     ac = AgentConfig(os.path.join(ident.base, SYNC_DIR, AGENT_CFG_FILE))
     e = ac.apply(cfg)
     out("  frequências (%s%s): faixa %s, heartbeat %d s, status %d s, offline após %d s, atualização a cada %d s%s" % (
@@ -24472,6 +25394,8 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
         out("  ALERTA do instalador: %s (%s, %s)" % (ia["message"], ia["file"], ia["at"]))
     db_url =(ident.data.get("live") or {}).get("db_url") or FIREBASE_DB_URL
     out("  Firebase (%s): %s (401 = acessível; as regras exigem login)" % (db_url, probe(db_url + "/.json?shallow=true")))
+    if live.gate_text():
+        out("  %s%s" % (live.gate_text(), " (último aviso: %s)" % live.gate.note if live.gate.note else ""))
     if live.configured():
         try:
             live.token()
@@ -24521,8 +25445,8 @@ def run_sql_diagnostics(ident, cfg, ac, out=print):
             fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
     except (OSError, ValueError, AttributeError):
         pass
-    write = ("DESLIGADA (sync.sql_write)" if not cfg.get("sql_write", True) else "autorizada pela central"
-             if read_catkey(os.path.join(ident.base, CATKEY_FILE)) is not None else "sem a chave do catálogo")
+    write = ("DESLIGADA (sync.sql_write)" if not cfg.get("sql_write", True) else "autorizada pela central (esig)"
+             if order_keys() else "sem chave de ordens embutida")
     out("SQL (editor remoto): %s | escrita: %s | openssl: %s | certificado: %s" % (
         "ligado" if on else "DESLIGADO (sync.%s)" % ("sql_editor" if not cfg["sql_editor"] else "db_access"),
         write, shutil.which("openssl") or "ausente (gerador próprio em Python)", fp))
@@ -24584,7 +25508,7 @@ def parse_args():
     c.add_argument("--configurar", action="store_true",
                    help="pergunta o que faltar (JSON colado ou uma a uma) sem iniciar a coleta e sai (instalar.ps1)")
     c.add_argument("--catalogo-chave", action="store_true",
-                   help="pergunta (de novo) a chave do catálogo de operações do banco, salva e sai")
+                   help="(obsoleto desde a 2.29: a chave do catálogo não é mais usada) só avisa e sai")
     c.add_argument("--cloud-setup", action="store_true", help="configura a nuvem: Firebase (painel central) e/ou GitHub (arquivo)")
     c.add_argument("--firebase-setup", action="store_true", help="configura só o Firebase")
     c.add_argument("--sync", action="store_true", help="envia agora os relatórios para a nuvem e sai (no painel: tecla u)")
@@ -24687,7 +25611,8 @@ def main():
     if a.catalogo_chave:
         ident.ensure_id()
         try:
-            sys.exit(0 if ask_catkey(ident, force=True) else 1)
+            ask_catkey(ident, force=True)
+            sys.exit(0)
         except KeyboardInterrupt:
             print()
             sys.exit(1)
@@ -24819,6 +25744,7 @@ def main():
         sync = SyncManager(cloud, auto=True)
         mon.sync = sync
         if sync.auto and cloud.live.configured():
+            crypto_of(cloud, mon.say).key()                   # 2.29: par do agente (gerado na 1ª partida)
             mon.db = DbAgent(cloud, out=mon.say)              # liga sozinho quando existir db_config/<sid>
             mon.sysev = SysEvents(cloud, mon.db, out=mon.say)  # eventos do sistema: mesma conexão do DbAgent
             mon.sql = SqlEditor(cloud, mon.db, out=mon.say)    # editor SQL: pedidos pela mesma escuta do DbAgent
@@ -24857,7 +25783,7 @@ def main():
             print("Atualização automática: ATIVA (verifica a cada %d min)." % (mon.updater.cur_interval() // 60))
         if sync is not None:
             if cloud.live.configured():                   # v2.24: instalações antigas apagam o código de cadastro
-                threading.Thread(target=cloud.live.drop_code, args=(ident.install_id,), name="cadastro",
+                threading.Thread(target=cloud.live.startup, args=(ident.install_id,), name="cadastro",
                                  daemon=True).start()
             sync.start()
             c = ident.sync_cfg()
@@ -25059,8 +25985,8 @@ def svc_cfg_valid(d):
     """Documento svc_config no formato do contrato (antes de conferir a assinatura)."""
     if not (isinstance(d, dict) and mesh_int(d.get("rev")) and d["rev"] >= 1 and mesh_int(d.get("ts"))
             and d["ts"] >= 0 and svc_text_ok(d.get("by_uid"), 128, False) and isinstance(d.get("maquina"), dict)
-            and isinstance(d["maquina"].get("reiniciar"), bool) and isinstance(d.get("sig"), str)
-            and MESH_SIG_RE.match(d["sig"])):
+            and isinstance(d["maquina"].get("reiniciar"), bool) and isinstance(d.get("esig"), str)
+            and ESIG_RE.fullmatch(d["esig"])):
         return False
     alvos = d.get("alvos")
     if alvos is None:
@@ -25087,7 +26013,7 @@ def svc_request_valid(d):
             and mesh_int(d.get("at")) and d["at"] >= 1 and mesh_int(d.get("cfg_rev")) and d["cfg_rev"] >= 0
             and isinstance(d.get("alvo_sha256"), str) and MESH_SIG_RE.match(d["alvo_sha256"])
             and svc_text_ok(d.get("by"), 128, False) and isinstance(d.get("motivo"), str) and len(d["motivo"]) <= 500
-            and isinstance(d.get("sig"), str) and MESH_SIG_RE.match(d["sig"])
+            and isinstance(d.get("esig"), str) and ESIG_RE.fullmatch(d["esig"])
             and (d.get("depois") in (None, "") or (isinstance(d["depois"], str) and SVC_DEPOIS_RE.match(d["depois"])))
             and (d.get("ref") in (None, "") or (isinstance(d["ref"], str) and SVC_AID_RE.match(d["ref"]))))
 
@@ -25708,7 +26634,6 @@ class ServiceKeeper:
     def __init__(self, cloud, out=None, ready=None, busy=None):
         self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
         self.sid = self.ident.install_id
-        self.key_path = os.path.join(cloud.base, CATKEY_FILE)
         self.path = os.path.join(cloud.dir, SVC_FILE)
         self.seen_path = os.path.join(cloud.dir, SVC_SEEN_FILE)
         self.audit_path = os.path.join(cloud.base, SVC_AUDIT_FILE)
@@ -25737,11 +26662,9 @@ class ServiceKeeper:
         d = read_json(self.path)
         d = d if isinstance(d, dict) else {}
         st = {"cfg": None, "revs": {}, "visto": None, "desde": {}, "reboot": None}
-        key = read_catkey(self.key_path)
         cfg = d.get("cfg")
-        # a config guardada só vale se a assinatura ainda conferir com a chave atual (arquivo adulterado = ignorado)
-        if (svc_cfg_valid(cfg) and key is not None
-                and hmac.compare_digest(mesh_sig(key, svc_cfg_canon(self.sid, cfg)), cfg["sig"])):
+        # a config guardada só vale se o esig ainda conferir (arquivo adulterado ou da 2.28, com o sig = ignorado)
+        if svc_cfg_valid(cfg) and esig_verify(svc_cfg_canon(self.sid, cfg), cfg["esig"]):
             st["cfg"] = cfg
         r = d.get("revs")
         if isinstance(r, dict):
@@ -25834,7 +26757,7 @@ class ServiceKeeper:
             self.wake_ev.clear()
 
     def step(self):
-        key = read_catkey(self.key_path)
+        key = order_keys() or None                       # 2.29: só esig das chaves de ordens embutidas
         ok = True
         try:
             raw = self.live.get("svc_config/" + self.sid, timeout=15)
@@ -25869,25 +26792,30 @@ class ServiceKeeper:
                 self.save()
             self.cfg_error = ""
             return "ausente"
+        if isinstance(raw, dict) and "esig" not in raw and "sig" in raw:
+            self.cfg_error = "assinatura"                  # 2.29: só o sig HMAC = formato antigo recusado
+            self.say("Serviços: configuração sem esig (%s)" % ESIG_OLD)
+            return "ignorado"
         if not svc_cfg_valid(raw):
             self.cfg_error = "formato"
             return "ignorado"
         if key is None:
             self.cfg_error = "chave_ausente"
             return "ignorado"
-        if not hmac.compare_digest(mesh_sig(key, svc_cfg_canon(self.sid, raw)), raw["sig"]):
+        if not esig_verify(svc_cfg_canon(self.sid, raw), raw["esig"]):
             self.cfg_error = "assinatura"
             return "ignorado"
         prev = self.st["cfg"]
-        if prev is not None and raw["rev"] == prev["rev"] and raw["sig"] == prev["sig"]:
+        if prev is not None and raw["rev"] == prev["rev"] and raw["esig"] == prev["esig"]:
             self.cfg_error = ""
             return "mesmo"
         last = self.st["revs"]
-        if raw["ts"] < last.get("ts", 0) or (raw["rev"] <= last.get("rev", 0) and raw["ts"] <= last.get("ts", 0)):
-            # repetição de um documento antigo; rev menor com ts novo = svc_config apagado e recriado (aceito)
+        if raw["ts"] <= last.get("ts", 0):
+            # repetição: I-2 ts estritamente maior (o mesmo documento já saiu como "mesmo"); rev menor com ts novo =
+            # svc_config apagado e recriado (aceito)
             self.cfg_error = "rev_antiga"
             return "ignorado"
-        self.st["cfg"] = {k: raw[k] for k in ("rev", "ts", "by_uid", "maquina", "alvos", "sig") if k in raw}
+        self.st["cfg"] = {k: raw[k] for k in ("rev", "ts", "by_uid", "maquina", "alvos", "esig") if k in raw}
         self.st["revs"] = {"rev": max(raw["rev"], last.get("rev", 0)), "ts": max(raw["ts"], last.get("ts", 0))}
         self.cfg_error = ""
         self.save()
@@ -25914,13 +26842,15 @@ class ServiceKeeper:
             if not self.enabled():
                 raise SvcError("acao_negada", "controle de serviços desligado neste servidor (sync.service_control)")
             if key is None:
-                raise SvcError("chave_ausente", "sem a chave do catálogo (server_monitor.catkey)")
+                raise SvcError("chave_ausente", "agente sem chave de ordens embutida (ORDER_KEYS)")
+            if isinstance(d, dict) and "esig" not in d and "sig" in d:
+                raise SvcError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
             if not svc_request_valid(d):
                 raise SvcError("assinatura", "pedido fora do formato")
             if abs(self.live.server_now() * 1000 - d["at"]) > SVC_SKEW * 1000:
                 raise SvcError("vencido", "pedido fora do prazo (±%d s do Autorizo)" % SVC_SKEW)
-            if not hmac.compare_digest(mesh_sig(key, svc_action_canon(self.sid, aid, d)), d["sig"]):
-                raise SvcError("assinatura", "assinatura do pedido não confere")
+            if not esig_verify(svc_action_canon(self.sid, aid, d), d["esig"]):
+                raise SvcError("assinatura", "assinatura (esig) do pedido não confere")
         except SvcError as e:
             self.refuse(aid, d, e)
             return
@@ -26281,4 +27211,4 @@ def svc_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.28.0:20261129T002042Z:9xouCbSo6VCZfjrxFsW7TV647U8/+LX5Hd9VRzjF0Fzh2FAaNjWxLyRVtWzGAFOk9f1l+9HSd7m64SqESQW8WA==
+# c2sig:v1:c2rel-2026a:2.29.0:20261129T212953Z:gMRHnx3Z5aGuVC7ebPERVD5v12qLVz4M1F115PS6uwpD6oTbk8ob5SWPwwR0hHUuHFyrCYHAr47/1vk2nxAUZw==
