@@ -48,6 +48,7 @@ except ImportError:
 import datetime
 import decimal
 import email.utils
+import errno
 try:
     import fcntl                   # só Linux/Mac; no Windows a trava é msvcrt.locking (lock_file)
 except ImportError:
@@ -106,7 +107,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.27.0"
+VERSION = "2.28.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -490,6 +491,503 @@ def sample_line(s, disks, ncpu):
     return o
 
 
+# ---- 2.28 c2 ----
+# Diagnóstico remoto, ops de sistema operacional do Linux (docs/DIAGNOSTICO.md §4.2): processos, memoria,
+# desempenho, parametros. Sem assinatura e sem banco; só leitura de PROC/SYS (nada de processo externo).
+# Funções no formato fn(ctx, args, emit) -> extra; o despacho (frente B) junta todos os globais DIAG_OPS_*.
+DIAG_OS_MIN_S = 10.0                  # mínimo entre chamadas da mesma op de SO no agente (senão C2027)
+DIAG_OS_LAST = {}                     # op -> diag_mono() da última chamada aceita
+DIAG_OS_LOCK = threading.Lock()
+DIAG_CMDLINE_MAX = 200
+DIAG_PROC_COLS = ["pid", "nome", "usuario", "cpu_pct", "rss_mb", "swap_mb", "leitura_kbs", "escrita_kbs",
+                  "estado", "inicio", "cmdline", "qtd"]
+DIAG_MEM_COLS = ["chave", "valor", "unidade"]
+DIAG_PERF_COLS = ["ts", "recurso", "chave", "valor"]
+DIAG_PARAM_COLS = ["chave", "valor"]
+DIAG_SYSCTL_FIXED = ("kernel.shmmax", "kernel.shmall", "kernel.shmmni", "kernel.shm_rmid_forced", "kernel.sem",
+                     "fs.file-max", "fs.file-nr", "net.core.somaxconn")
+DIAG_THP = ("enabled", "defrag")
+DIAG_CG_UNLIMITED = 1 << 60           # cgroup v1 sem limite grava ~2^63 (página arredondada)
+
+
+def diag_mono():
+    return time.monotonic()
+
+
+def diag_os_gate(op, now=None):
+    """Uma chamada da mesma op de SO a cada DIAG_OS_MIN_S no agente; antes disso = C2027."""
+    now = diag_mono() if now is None else now
+    with DIAG_OS_LOCK:
+        last = DIAG_OS_LAST.get(op)
+        if last is not None and now - last < DIAG_OS_MIN_S:
+            raise diag_erro("C2027", "aguarde %d s entre chamadas de %s" % (int(DIAG_OS_MIN_S - (now - last)) + 1, op))
+        DIAG_OS_LAST[op] = now
+
+
+def diag_arg_int(args, key, lo, hi, default):
+    v = args.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise diag_erro("C2021", "%s: inteiro de %d a %d" % (key, lo, hi))
+    return v
+
+
+def diag_arg_choice(args, key, choices, default):
+    v = args.get(key)
+    if v is None:
+        return default
+    if v not in choices:
+        raise diag_erro("C2021", "%s: um de %s" % (key, "|".join(choices)))
+    return v
+
+
+def diag_arg_text(args, key, maxlen=200):
+    v = args.get(key)
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str) or len(v) > maxlen:
+        raise diag_erro("C2021", "%s: texto de até %d caracteres" % (key, maxlen))
+    return v
+
+
+def diag_wait(ctx, seconds):
+    """Espera entre fotos; False se a execução foi cancelada no meio."""
+    end = diag_mono() + seconds
+    while True:
+        if diag_cancelled(ctx):
+            return False
+        left = end - diag_mono()
+        if left <= 0:
+            return True
+        time.sleep(min(0.2, left))
+
+
+def diag_cancelled(ctx):
+    f = getattr(ctx, "cancelado", None)
+    return bool(f()) if callable(f) else False
+
+
+def diag_clk_tck():
+    try:
+        return int(os.sysconf("SC_CLK_TCK")) or 100
+    except (AttributeError, ValueError, OSError):
+        return 100
+
+
+def diag_btime():
+    for line in read_file(PROC + "/stat").splitlines():
+        if line.startswith("btime "):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+class DiagUsers(dict):
+    """uid → nome: pwd.getpwuid (vale para LDAP/sssd, que não estão no /etc/passwd) com cache; o /etc/passwd lido do
+    ROOTFS fica de reserva (uid que o pwd não conhece, máquina sem pwd e os testes com ROOTFS)."""
+
+    def __init__(self, passwd, use_pwd):
+        dict.__init__(self)
+        self.passwd, self.use_pwd = passwd, use_pwd
+
+    def get(self, uid, default=None):
+        if uid is None:
+            return default
+        if uid not in self:
+            name = None
+            if self.use_pwd:
+                with contextlib.suppress(KeyError, OverflowError, TypeError):
+                    name = pwd.getpwuid(uid).pw_name
+            self[uid] = name or self.passwd.get(uid)
+        return self[uid] if self[uid] is not None else default
+
+
+def diag_users():
+    out = {}
+    for line in read_text(ROOTFS + "/etc/passwd", 1 << 20).splitlines():
+        p = line.split(":")
+        if len(p) >= 3 and p[2].isdigit():
+            out.setdefault(int(p[2]), p[0])
+    return DiagUsers(out, pwd is not None and not ROOTFS)
+
+
+def diag_proc_stat(pid):
+    """(comm, estado, ppid, ticks utime+stime, starttime) de /proc/<pid>/stat, ou None."""
+    raw = read_text("%s/%s/stat" % (PROC, pid), 4096)
+    i, j = raw.find("("), raw.rfind(")")
+    if i < 0 or j < i:
+        return None
+    f = raw[j + 1:].split()
+    try:
+        return raw[i + 1:j], f[0], int(f[1]), int(f[11]) + int(f[12]), int(f[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def diag_proc_io(pid):
+    """(read_bytes, write_bytes) de /proc/<pid>/io; None sem permissão (processo de outro usuário sem root)."""
+    try:
+        with open("%s/%s/io" % (PROC, pid)) as f:
+            raw = f.read()
+    except OSError:
+        return None
+    v = {}
+    for line in raw.splitlines():
+        k, _, x = line.partition(":")
+        if x.strip().isdigit():
+            v[k.strip()] = int(x.strip())
+    if "read_bytes" not in v or "write_bytes" not in v:
+        return None
+    return v["read_bytes"], v["write_bytes"]
+
+
+def diag_proc_pids():
+    try:
+        return sorted(int(n) for n in os.listdir(PROC) if n.isdigit())
+    except OSError:
+        return []
+
+
+def diag_proc_photo(pids):
+    """Primeira foto: ticks de CPU e bytes de E/S por pid."""
+    out = {}
+    for pid in pids:
+        st = diag_proc_stat(pid)
+        if st is not None:
+            out[pid] = (st[3], diag_proc_io(pid), diag_mono())
+    return out
+
+
+def diag_pg_state(cmdline):
+    """'postgres: <estado>' de um processo do PostgreSQL pela linha de comando (backend: o que vem depois do
+    endereço do cliente, ex. 'idle in transaction'; auxiliar: 'checkpointer', 'autovacuum worker'...);
+    None se não for um filho do postmaster."""
+    if not cmdline.startswith("postgres: "):
+        return None
+    rest = cmdline[10:].strip()
+    m = re.search(r"(?:\(\d+\)|\[local\])\s+(.*)$", rest)
+    if m:
+        est = m.group(1).strip()
+    else:
+        rest = re.sub(r"^[\w./-]+/[\w.-]+:\s+", "", rest)          # nome do cluster (Debian: '9.6/main: ')
+        est = re.split(r"\s+process\b", rest, maxsplit=1)[0].strip()
+    return "postgres: " + (est or "?")
+
+
+def diag_processos_read(prev, users, tck, btime):
+    rows, partial = [], False
+    for pid in diag_proc_pids():
+        st = diag_proc_stat(pid)
+        if st is None:
+            continue
+        comm, state, _ppid, ticks, start = st
+        status = {}
+        for line in read_text("%s/%d/status" % (PROC, pid), 16384).splitlines():
+            k, _, v = line.partition(":")
+            status[k] = v.strip()
+        uid = (status.get("Uid", "").split() or [None])[0]
+        uid = int(uid) if uid is not None and uid.isdigit() else None
+
+        def kb(k):
+            v = status.get(k, "").split()
+            return int(v[0]) if v and v[0].isdigit() else 0
+
+        io = diag_proc_io(pid)
+        p = prev.get(pid)
+        now = diag_mono()
+        if p is not None:
+            dt = max(now - p[2], 1e-3)
+            cpu = max(0, ticks - p[0]) * 100.0 / tck / dt
+            if io is not None and p[1] is not None:
+                rd, wr = max(0, io[0] - p[1][0]) / 1024.0 / dt, max(0, io[1] - p[1][1]) / 1024.0 / dt
+            else:
+                rd = wr = None
+        else:                        # nasceu entre as fotos
+            cpu = 0.0
+            rd = wr = 0.0 if io is not None else None
+        if io is None:
+            partial = True
+        raw = read_text("%s/%d/cmdline" % (PROC, pid), 8192).replace("\0", " ").strip()
+        cmd = diag_clip(raw if raw else "[%s]" % comm, DIAG_CMDLINE_MAX)   # leitura livre: sem máscara
+        ini = None
+        if btime is not None:
+            ini = datetime.datetime.fromtimestamp(btime + start / float(tck)).astimezone().isoformat(timespec="seconds")
+        rows.append({"pid": pid, "nome": comm, "usuario": users.get(uid, str(uid) if uid is not None else None),
+                     "cpu_pct": cpu, "rss_mb": kb("VmRSS") / 1024.0, "swap_mb": kb("VmSwap") / 1024.0,
+                     "leitura_kbs": rd, "escrita_kbs": wr, "estado": state, "inicio": ini, "cmdline": cmd,
+                     "qtd": 1, "pg": diag_pg_state(raw) if comm in ("postgres", "postmaster") else None})
+    return rows, partial
+
+
+def diag_clip(s, n):
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def diag_proc_group(rows):
+    """Agrupa por nome (postgres por 'postgres: <estado>'): soma CPU/memória/E/S; pid, usuário, estado, início e
+    linha de comando do que mais usa CPU no grupo."""
+    groups = collections.OrderedDict()
+    for r in rows:
+        groups.setdefault(r["pg"] or r["nome"], []).append(r)
+    out = []
+    for name, rs in groups.items():
+        top = max(rs, key=lambda r: (r["cpu_pct"], r["rss_mb"]))
+        g = dict(top)
+        g["nome"], g["qtd"] = name, len(rs)
+        for k in ("cpu_pct", "rss_mb", "swap_mb"):
+            g[k] = sum(r[k] for r in rs)
+        for k in ("leitura_kbs", "escrita_kbs"):
+            vals = [r[k] for r in rs if r[k] is not None]
+            g[k] = sum(vals) if vals else None
+        out.append(g)
+    return out
+
+
+DIAG_PROC_SORT = {"cpu": lambda r: r["cpu_pct"], "mem": lambda r: r["rss_mb"], "swap": lambda r: r["swap_mb"],
+                  "io": lambda r: (r["leitura_kbs"] or 0) + (r["escrita_kbs"] or 0)}
+
+
+def diag_op_processos(ctx, args, emit):
+    ordenar = diag_arg_choice(args, "ordenar", ("cpu", "mem", "io", "swap"), "cpu")
+    limite = diag_arg_int(args, "limite", 1, 100, 30)
+    intervalo = diag_arg_int(args, "intervalo_s", 1, 5, 2)
+    agrupar = args.get("agrupar")
+    if agrupar is not None and not isinstance(agrupar, bool):
+        raise diag_erro("C2021", "agrupar: verdadeiro ou falso")
+    filtro = diag_arg_text(args, "filtro")
+    diag_os_gate("processos")
+    tck, btime, users = diag_clk_tck(), diag_btime(), diag_users()
+    prev = diag_proc_photo(diag_proc_pids())
+    if not diag_wait(ctx, intervalo):
+        return {}
+    rows, partial = diag_processos_read(prev, users, tck, btime)
+    total = len(rows)
+    if filtro:
+        f = filtro.lower()
+        rows = [r for r in rows if f in r["nome"].lower() or f in r["cmdline"].lower() or f in (r["pg"] or "").lower()]
+    if agrupar:
+        rows = diag_proc_group(rows)
+    rows.sort(key=lambda r: (-DIAG_PROC_SORT[ordenar](r), r["pid"]))
+    for r in rows[:limite]:
+        line = [r["pid"], r["nome"], r["usuario"], round(r["cpu_pct"], 1), round(r["rss_mb"], 1),
+                round(r["swap_mb"], 1), None if r["leitura_kbs"] is None else round(r["leitura_kbs"], 1),
+                None if r["escrita_kbs"] is None else round(r["escrita_kbs"], 1), r["estado"], r["inicio"],
+                r["cmdline"], r["qtd"]]
+        if emit(line) is False:
+            break
+    extra = {"total_processos": total, "cpus": cpu_count()}
+    if partial:
+        extra["io_parcial"] = True          # sem root: E/S de processos de outros usuários = null
+    return extra
+
+
+def diag_cgroup_mem():
+    """Limite de memória do cgroup do próprio agente: [(chave, valor, unidade)]; v2 (unificado) ou v1."""
+    out = []
+    v1 = v2 = None
+    for line in read_file(PROC + "/self/cgroup").splitlines():
+        p = line.split(":", 2)
+        if len(p) != 3:
+            continue
+        if p[0] == "0" and p[1] == "":
+            v2 = p[2]
+        elif "memory" in p[1].split(","):
+            v1 = p[2]
+
+    def val(path):
+        t = read_file(path).strip()
+        if not t:
+            return None
+        if t.isdigit():
+            n = int(t)
+            return "max" if n >= DIAG_CG_UNLIMITED else n
+        return t
+
+    def first(base, rel, names):
+        for d in (rel, "/"):
+            got = [(n, val("%s%s/%s" % (base, d.rstrip("/"), n))) for n in names]
+            if any(v is not None for _, v in got):
+                return d, got
+        return None, []
+
+    if v1 is not None:
+        base = SYS + "/fs/cgroup/memory"
+        d, got = first(base, v1, ("memory.limit_in_bytes", "memory.usage_in_bytes", "memory.memsw.limit_in_bytes",
+                                  "memory.soft_limit_in_bytes"))
+        if d is not None:
+            out.append(("cgroup.versao", 1, ""))
+            out.append(("cgroup.caminho", d, ""))
+            out += [("cgroup." + n, v, "B" if isinstance(v, int) else "") for n, v in got if v is not None]
+            return out
+    if v2 is not None:
+        d, got = first(SYS + "/fs/cgroup", v2, ("memory.max", "memory.high", "memory.current", "memory.swap.max",
+                                                "memory.swap.current"))
+        if d is not None:
+            out.append(("cgroup.versao", 2, ""))
+            out.append(("cgroup.caminho", d, ""))
+            out += [("cgroup." + n, v, "B" if isinstance(v, int) else "") for n, v in got if v is not None]
+    return out
+
+
+def diag_op_memoria(ctx, args, emit):
+    diag_os_gate("memoria")
+    rows = []
+    for line in read_file(PROC + "/meminfo").splitlines():
+        k, _, v = line.partition(":")
+        p = v.split()
+        if k and p:
+            try:
+                rows.append((k.strip(), int(p[0]), p[1] if len(p) > 1 else ""))
+            except ValueError:
+                rows.append((k.strip(), v.strip(), ""))
+    nsw = 0
+    for line in read_file(PROC + "/swaps").splitlines()[1:]:
+        p = line.split()
+        if len(p) < 5:
+            continue
+        nsw += 1
+        name = "swap " + p[0]
+        rows.append((name + " tipo", p[1], ""))
+        for i, (k, u) in ((2, ("tamanho", "kB")), (3, ("usado", "kB")), (4, ("prioridade", ""))):
+            try:
+                rows.append(("%s %s" % (name, k), int(p[i]), u))
+            except ValueError:
+                rows.append(("%s %s" % (name, k), p[i], u))
+    rows.append(("swaps", nsw, ""))
+    rows += diag_cgroup_mem()
+    for r in rows:
+        if emit(list(r)) is False:
+            break
+    return {}
+
+
+DIAG_PERF_DISK = (("r_s", ".ri"), ("w_s", ".wi"), ("rMB_s", ".r"), ("wMB_s", ".w"), ("r_await", ".raw"),
+                  ("w_await", ".waw"), ("await", ".aw"), ("aqu_sz", ".qd"), ("util_pct", ".u"))
+
+
+def diag_vm_faults():
+    out = {}
+    for line in read_file(PROC + "/vmstat").splitlines():
+        p = line.split()
+        if len(p) == 2 and p[0] in ("pgfault", "pgmajfault") and p[1].isdigit():
+            out[p[0]] = int(p[1])
+    return out
+
+
+def diag_op_desempenho(ctx, args, emit):
+    n = diag_arg_int(args, "amostras", 1, 10, 3)
+    intervalo = diag_arg_int(args, "intervalo_s", 1, 5, 1)
+    diag_os_gate("desempenho")
+    disks = detect_disks()
+    prev, pf = snap(disks), diag_vm_faults()
+    sent = 0
+    for _ in range(n):
+        if not diag_wait(ctx, intervalo):
+            break
+        cur, cf = snap(disks), diag_vm_faults()
+        s, x = compute_sample(prev, cur, disks)
+        ts = iso_now()
+        out = [("cpu", "uso_pct", s["cpu"]), ("cpu", "iowait_pct", s["iow"]), ("cpu", "steal_pct", s["st"]),
+               ("cpu", "mais_quente_pct", s["hot"]), ("cpu", "fila", s["rq"])]
+        for i, k in enumerate(("load1", "load5", "load15")):
+            try:
+                out.append(("cpu", k, float(x["load"][i])))
+            except (IndexError, ValueError):
+                pass
+        out += [("mem", "uso_pct", s["mem"]), ("mem", "swap_pct", s["swp"]), ("mem", "swap_in_pag_s", s["swin"]),
+                ("mem", "swap_out_pag_s", s["swout"]), ("mem", "faltas_maiores_s", s["majf"])]
+        if "pgfault" in cf and "pgfault" in pf:
+            out.append(("mem", "faltas_s", rnd(max(0, cf["pgfault"] - pf["pgfault"]) / ((cur["t"] - prev["t"]) or 1.0), 1)))
+        for k, key in (("cpu_some", "pc"), ("mem_some", "pms"), ("mem_full", "pmf"), ("io_some", "pis"),
+                       ("io_full", "pif")):
+            if s[key] is not None:
+                out.append(("psi", k + "_pct", s[key]))
+        for d in disks:
+            out += [("disco", "%s.%s" % (d, k), s[d + suf]) for k, suf in DIAG_PERF_DISK]
+        for rec, k, v in out:
+            if emit([ts, rec, k, v]) is False:
+                return {"amostras": sent}
+        sent += 1
+        prev, pf = cur, cf
+    return {"amostras": sent, "discos": disks}
+
+
+def diag_sysctl(name):
+    raw = read_text("%s/sys/%s" % (PROC, name.replace(".", "/")), 4096)
+    if raw == "":
+        return None
+    v = " ".join(raw.split())
+    return int(v) if re.match(r"^-?\d+$", v) else v
+
+
+def diag_postmasters():
+    """pids dos postmasters: processo postgres cujo pai não é postgres."""
+    comm = {}
+    for pid in diag_proc_pids():
+        st = diag_proc_stat(pid)
+        if st is not None:
+            comm[pid] = st
+    return [pid for pid, st in sorted(comm.items())
+            if st[0] in ("postgres", "postmaster") and comm.get(st[2], ("",))[0] not in ("postgres", "postmaster")]
+
+
+def diag_limits(pid):
+    """[(nome, 'soft / hard unidade')] de /proc/<pid>/limits (colunas de largura fixa do kernel)."""
+    out = []
+    for line in read_text("%s/%d/limits" % (PROC, pid), 16384).splitlines()[1:]:
+        m = re.match(r"^(.+?)\s{2,}(\S+)\s+(\S+)\s*(\S*)\s*$", line)
+        if m:
+            out.append((m.group(1).strip(), "%s / %s%s" % (m.group(2), m.group(3),
+                                                           " " + m.group(4) if m.group(4) else "")))
+    return out
+
+
+def diag_op_parametros(ctx, args, emit):
+    prefixo = diag_arg_text(args, "prefixo", 100)
+    diag_os_gate("parametros")
+    rows = []
+    try:
+        names = sorted(os.listdir(PROC + "/sys/vm"))
+    except OSError:
+        names = []
+    for n in names:
+        if os.path.isfile("%s/sys/vm/%s" % (PROC, n)):
+            v = diag_sysctl("vm." + n)
+            if v is not None:
+                rows.append(("vm." + n, v))
+    rows += [(k, diag_sysctl(k)) for k in DIAG_SYSCTL_FIXED]
+    for k in DIAG_THP:
+        v = read_text("%s/kernel/mm/transparent_hugepage/%s" % (SYS, k), 4096).strip()
+        rows.append(("transparent_hugepage." + k, v or None))
+    for pid in diag_postmasters():
+        lim = diag_limits(pid)
+        if lim:
+            rows.append(("postmaster.pid", pid))
+            rows += [("postmaster.%d.%s" % (pid, n), v) for n, v in lim]
+    if prefixo:
+        rows = [r for r in rows if r[0].startswith(prefixo)]
+    for r in rows:
+        if emit(list(r)) is False:
+            break
+    return {}
+
+
+DIAG_OPS_SO_LINUX = {
+    "processos": (diag_op_processos, {"assina": False, "banco": False, "plataformas": ("linux",),
+                                      "colunas": DIAG_PROC_COLS}),
+    "memoria": (diag_op_memoria, {"assina": False, "banco": False, "plataformas": ("linux",),
+                                  "colunas": DIAG_MEM_COLS}),
+    "desempenho": (diag_op_desempenho, {"assina": False, "banco": False, "plataformas": ("linux",),
+                                        "colunas": DIAG_PERF_COLS}),
+    "parametros": (diag_op_parametros, {"assina": False, "banco": False, "plataformas": ("linux",),
+                                        "colunas": DIAG_PARAM_COLS}),
+}
+# ---- fim 2.28 c2 ----
+
+
 # --------------------------------------------------------------------------
 # Camada de plataforma: de onde vêm as amostras (Linux: /proc; Windows: APIs do sistema)
 # --------------------------------------------------------------------------
@@ -836,6 +1334,501 @@ class WindowsSource:
         return out
 
 
+# ---- 2.28 c3 ----
+# Ops de sistema operacional do canal diag no Windows (docs/DIAGNOSTICO.md §4.2): processos, memoria, desempenho e
+# parametros. Só ctypes/winreg (Windows 7 / 2008 R2 ou mais novo), sem OpenProcess, WMI nem processo externo; nada
+# altera o servidor. Cada op é funcao(ctx, args, emit) e devolve o dict "extra" do fim.
+SystemProcessInformation = 5
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+PDH_MORE_DATA = 0x800007D2
+WIN_PSIZE = ctypes.sizeof(ctypes.c_void_p) if ctypes is not None else 8   # 4 = Python 32 bits (WOW64 converte)
+WIN_PROC_BUF = 512 * 1024                     # 1ª tentativa; cresce pelo ReturnLength até WIN_PROC_BUF_MAX
+WIN_PROC_BUF_MAX = 64 * 1024 * 1024
+WIN_PROC_MAX = 100000                         # entradas lidas no máximo (protege contra lista corrompida)
+WIN_EPOCH_100NS = 116444736000000000          # 1601-01-01 -> 1970-01-01 em unidades de 100 ns (FILETIME)
+WIN_DIAG_ERR = "58000"                        # API do Windows falhou (system_error do SQLSTATE)
+WIN_DIAG_COLS = {
+    "processos": ["pid", "nome", "usuario", "cpu_pct", "rss_mb", "swap_mb", "leitura_kbs", "escrita_kbs", "estado",
+                  "inicio", "cmdline", "qtd"],
+    "memoria": ["chave", "valor", "unidade"],
+    "desempenho": ["ts", "recurso", "chave", "valor"],
+    "parametros": ["chave", "valor"],
+}
+# (recurso, chave, contador em inglês, multiplicador, soma): valor = soma + multiplicador * contador
+WIN_DIAG_PDH = (
+    ("cpu", "uso_pct", "\\Processor(_Total)\\% Processor Time", 1, 0),
+    ("cpu", "privilegiado_pct", "\\Processor(_Total)\\% Privileged Time", 1, 0),
+    ("cpu", "interrupcoes_s", "\\Processor(_Total)\\Interrupts/sec", 1, 0),
+    ("cpu", "fila", "\\System\\Processor Queue Length", 1, 0),
+    ("cpu", "trocas_contexto_s", "\\System\\Context Switches/sec", 1, 0),
+    ("memoria", "disponivel_mb", "\\Memory\\Available MBytes", 1, 0),
+    ("memoria", "commit_pct", "\\Memory\\% Committed Bytes In Use", 1, 0),
+    ("memoria", "paginas_s", "\\Memory\\Pages/sec", 1, 0),
+    ("memoria", "leituras_pagina_s", "\\Memory\\Page Reads/sec", 1, 0),
+    ("memoria", "faltas_s", "\\Memory\\Page Faults/sec", 1, 0),
+    ("paginacao", "uso_pct", "\\Paging File(_Total)\\% Usage", 1, 0),
+    ("disco", "util_pct", "\\PhysicalDisk(*)\\% Idle Time", -1, 100),
+    ("disco", "fila", "\\PhysicalDisk(*)\\Current Disk Queue Length", 1, 0),
+    ("disco", "fila_media", "\\PhysicalDisk(*)\\Avg. Disk Queue Length", 1, 0),
+    ("disco", "r_await_ms", "\\PhysicalDisk(*)\\Avg. Disk sec/Read", 1000, 0),
+    ("disco", "w_await_ms", "\\PhysicalDisk(*)\\Avg. Disk sec/Write", 1000, 0),
+    ("disco", "riops", "\\PhysicalDisk(*)\\Disk Reads/sec", 1, 0),
+    ("disco", "wiops", "\\PhysicalDisk(*)\\Disk Writes/sec", 1, 0),
+    ("disco", "r_kbs", "\\PhysicalDisk(*)\\Disk Read Bytes/sec", 1 / 1024.0, 0),
+    ("disco", "w_kbs", "\\PhysicalDisk(*)\\Disk Write Bytes/sec", 1 / 1024.0, 0),
+)
+WIN_MM_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
+WIN_POWER_KEY = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes"
+WIN_POWER_PLANS = {"381b4222-f694-41f0-9685-ff5bb260df2e": "Equilibrado",
+                   "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": "Alto desempenho",
+                   "e9a42b02-d5df-448d-aa00-03f14749eb61": "Desempenho máximo"}
+# (chave, caminho no HKLM, valor); o arquivo de paginação e o plano de energia têm tratamento próprio
+WIN_DIAG_REG = (
+    ("memoria.disable_paging_executive", WIN_MM_KEY, "DisablePagingExecutive"),
+    ("memoria.large_system_cache", WIN_MM_KEY, "LargeSystemCache"),
+    ("pagefile.limpar_ao_desligar", WIN_MM_KEY, "ClearPageFileAtShutdown"),
+    ("prioridade.win32_priority_separation", "SYSTEM\\CurrentControlSet\\Control\\PriorityControl",
+     "Win32PrioritySeparation"),
+    ("tcp.max_user_port", "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "MaxUserPort"),
+    ("tcp.tcp_timed_wait_delay", "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "TcpTimedWaitDelay"),
+)
+
+
+def win_diag_gate(op):
+    """Limite de 10 s entre chamadas da mesma op de SO (C2027), pelo diag_os_gate comum."""
+    diag_os_gate(op)
+
+
+def win_diag_int(args, key, lo, hi, default):
+    v = args.get(key)
+    if v is None:
+        return default
+    if type(v) is not int or not lo <= v <= hi:
+        raise diag_erro("C2021", "%s: inteiro de %d a %d" % (key, lo, hi))
+    return v
+
+
+def win_diag_text(args, key, n=200):
+    v = args.get(key)
+    if v is None or v == "":
+        return ""
+    if not isinstance(v, str) or len(v) > n:
+        raise diag_erro("C2021", "%s: texto de até %d caracteres" % (key, n))
+    return v
+
+
+def win_diag_source():
+    s = source()
+    if not isinstance(s, WindowsSource) or not s.available():
+        raise diag_erro("C2020", "op do Windows fora do Windows")
+    return s
+
+
+def win_diag_wait(ctx, secs):
+    """Espera secs em fatias de 0,2 s; False se a execução foi cancelada no meio."""
+    left = float(secs)
+    while left > 0:
+        if win_diag_cancelled(ctx):
+            return False
+        step = min(0.2, left)
+        time.sleep(step)
+        left -= step
+    return not win_diag_cancelled(ctx)
+
+
+def win_diag_cancelled(ctx):
+    f = getattr(ctx, "cancelado", None)
+    return bool(f()) if callable(f) else False
+
+
+def win_filetime_iso(ft):
+    """FILETIME (100 ns desde 1601, UTC) -> ISO-8601 com o fuso local; None para 0 (processos do sistema)."""
+    if ft <= WIN_EPOCH_100NS:
+        return None
+    t = (ft - WIN_EPOCH_100NS) / 1e7
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def win_proc_struct(psize=None):
+    """SYSTEM_PROCESS_INFORMATION (winternl.h + campos documentados no ntddk): 184 bytes no Windows 32 bits, 256 no
+    64 bits. UNICODE_STRING ImageName aberto em três campos (mesmo alinhamento). Ponteiros/SIZE_T no tamanho de psize."""
+    P = ctypes.c_uint64 if (psize or WIN_PSIZE) == 8 else ctypes.c_uint32
+    u32, i64 = ctypes.c_uint32, ctypes.c_int64
+
+    class SPI(ctypes.Structure):
+        _fields_ = [("NextEntryOffset", u32), ("NumberOfThreads", u32), ("WorkingSetPrivateSize", i64),
+                    ("HardFaultCount", u32), ("NumberOfThreadsHighWatermark", u32), ("CycleTime", ctypes.c_uint64),
+                    ("CreateTime", i64), ("UserTime", i64), ("KernelTime", i64),
+                    ("NameLength", ctypes.c_uint16), ("NameMaximumLength", ctypes.c_uint16), ("NameBuffer", P),
+                    ("BasePriority", ctypes.c_int32), ("UniqueProcessId", P), ("InheritedFromUniqueProcessId", P),
+                    ("HandleCount", u32), ("SessionId", u32), ("UniqueProcessKey", P),
+                    ("PeakVirtualSize", P), ("VirtualSize", P), ("PageFaultCount", u32), ("PeakWorkingSetSize", P),
+                    ("WorkingSetSize", P), ("QuotaPeakPagedPoolUsage", P), ("QuotaPagedPoolUsage", P),
+                    ("QuotaPeakNonPagedPoolUsage", P), ("QuotaNonPagedPoolUsage", P), ("PagefileUsage", P),
+                    ("PeakPagefileUsage", P), ("PrivatePageCount", P)] + [
+            (k, i64) for k in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                               "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+    return SPI
+
+
+def win_proc_parse(raw, base, psize=None):
+    """Lista de processos do buffer do NtQuerySystemInformation(5). base = endereço do buffer: o nome
+    (ImageName.Buffer) aponta para dentro dele e é lido do próprio buffer, nunca de um ponteiro solto."""
+    S = win_proc_struct(psize)
+    sz, mask = ctypes.sizeof(S), (1 << (8 * (psize or WIN_PSIZE))) - 1
+    out, off = [], 0
+    while off + sz <= len(raw) and len(out) < WIN_PROC_MAX:
+        e = S.from_buffer_copy(raw, off)
+        pid, name = int(e.UniqueProcessId), ""
+        o, n = (e.NameBuffer - base) & mask, e.NameLength
+        if e.NameBuffer and n and o + n <= len(raw):
+            name = raw[o:o + n].decode("utf-16-le", "replace")
+        out.append({"pid": pid, "ppid": int(e.InheritedFromUniqueProcessId),
+                    "name": name or ("Idle" if pid == 0 else "System" if pid == 4 else "?"),
+                    "create": e.CreateTime, "cpu": e.UserTime + e.KernelTime, "ws": e.WorkingSetSize,
+                    "pf": e.PagefileUsage, "rb": e.ReadTransferCount, "wb": e.WriteTransferCount,
+                    "threads": e.NumberOfThreads, "handles": e.HandleCount, "session": e.SessionId})
+        if e.NextEntryOffset < sz:                 # 0 = última; menor que a estrutura = buffer inconsistente
+            break
+        off += e.NextEntryOffset
+    return out
+
+
+def win_procs(src, psize=None):
+    """Foto de todos os processos numa chamada só (tempos, working set, pagefile, E/S e nome; sem OpenProcess,
+    então vale também para processos de outros usuários e do sistema) ou None (motivo em src.errors['procs'])."""
+    if src.ntdll is None:
+        src.errors["procs"] = "ntdll.dll indisponível"
+        return None
+    size = WIN_PROC_BUF
+    for _ in range(8):
+        buf = ctypes.create_string_buffer(size)
+        ret = ctypes.c_uint32()
+        rc = src.ntdll.NtQuerySystemInformation(SystemProcessInformation, buf, size, ctypes.byref(ret))
+        if rc == 0:
+            n = ret.value if 0 < ret.value <= size else size
+            return win_proc_parse(buf.raw[:n], ctypes.addressof(buf), psize)
+        if rc & 0xFFFFFFFF != STATUS_INFO_LENGTH_MISMATCH or size >= WIN_PROC_BUF_MAX:
+            break
+        size = min(WIN_PROC_BUF_MAX, max(size * 2, ret.value + 65536))
+    src.errors["procs"] = "NtQuerySystemInformation(5): " + hex32(rc)
+    return None
+
+
+def win_proc_rows(p1, p2, den, dt, ncpu, order="cpu", limit=30, group=False, filt=""):
+    """Linhas do processos a partir de duas fotos. den = tempo de CPU disponível no intervalo (100 ns, todas as
+    CPUs) -> cpu_pct na escala da máquina (100 = todas as CPUs, como o Gerenciador de Tarefas); dt em segundos."""
+    before = {(p["pid"], p["create"]): p for p in p1}
+    f, rows = filt.lower(), []
+    for p in p2:
+        if p["pid"] == 0 or (f and f not in p["name"].lower()):
+            continue                                   # Idle = CPU livre, já aparece no desempenho
+        q = before.get((p["pid"], p["create"])) or {"cpu": 0, "rb": 0, "wb": 0}   # novo: tudo foi no intervalo
+        rows.append({"pid": p["pid"], "nome": p["name"], "create": p["create"],
+                     "cpu": 100.0 * max(0, p["cpu"] - q["cpu"]) / den if den > 0 else 0.0,
+                     "rss": p["ws"] / 1048576.0, "swap": p["pf"] / 1048576.0,
+                     "rk": max(0, p["rb"] - q["rb"]) / dt / 1024.0 if dt > 0 else 0.0,
+                     "wk": max(0, p["wb"] - q["wb"]) / dt / 1024.0 if dt > 0 else 0.0, "qtd": 1})
+    if group:
+        g = collections.OrderedDict()
+        for r in rows:
+            k = r["nome"].lower()
+            if k not in g:
+                g[k] = dict(r)
+                continue
+            a = g[k]
+            for c in ("cpu", "rss", "swap", "rk", "wk", "qtd"):
+                a[c] += r[c]
+            a["pid"] = None
+            cs = [x for x in (a["create"], r["create"]) if x > WIN_EPOCH_100NS]
+            a["create"] = min(cs) if cs else 0
+        rows = list(g.values())
+    key = {"cpu": lambda r: r["cpu"], "mem": lambda r: r["rss"], "io": lambda r: r["rk"] + r["wk"],
+           "swap": lambda r: r["swap"]}[order]
+    rows.sort(key=lambda r: (-key(r), r["nome"].lower(), r["pid"] if r["pid"] is not None else -1))
+    return [[r["pid"], r["nome"], None, rnd(r["cpu"], 1), rnd(r["rss"], 1), rnd(r["swap"], 1), rnd(r["rk"], 1),
+             rnd(r["wk"], 1), None, win_filetime_iso(r["create"]), None, r["qtd"]] for r in rows[:limit]]
+
+
+def diag_win_processos(ctx, args, emit):
+    """Processos por duas fotos do NtQuerySystemInformation(5). usuario/estado/cmdline = null (exigiriam OpenProcess
+    em cada processo); rss_mb = working set, swap_mb = PagefileUsage (commit privado)."""
+    order = args.get("ordenar") or "cpu"
+    if order not in ("cpu", "mem", "io", "swap"):
+        raise diag_erro("C2021", "ordenar: cpu, mem, io ou swap")
+    limit = win_diag_int(args, "limite", 1, 100, 30)
+    secs = win_diag_int(args, "intervalo_s", 1, 5, 2)
+    group = args.get("agrupar", False)
+    if group is None:
+        group = False
+    if not isinstance(group, bool):
+        raise diag_erro("C2021", "agrupar: verdadeiro ou falso")
+    filt = win_diag_text(args, "filtro")
+    src = win_diag_source()
+    win_diag_gate("processos")
+    t1, p1, m1 = src.cpu_times(), win_procs(src), time.monotonic()
+    if p1 is None:
+        raise diag_erro(WIN_DIAG_ERR, src.errors.get("procs", "processos indisponíveis"))
+    if not win_diag_wait(ctx, secs):
+        return {"cancelado": True}
+    t2, p2, m2 = src.cpu_times(), win_procs(src), time.monotonic()
+    if p2 is None:
+        raise diag_erro(WIN_DIAG_ERR, src.errors.get("procs", "processos indisponíveis"))
+    ncpu = src.ncpu
+    if t1 and t2 and (t2[1] + t2[2]) > (t1[1] + t1[2]):
+        den = (t2[1] + t2[2]) - (t1[1] + t1[2])          # kernel inclui o ocioso: soma = tempo de todas as CPUs
+        dt = den / 1e7 / ncpu
+    else:
+        dt = max(m2 - m1, float(secs))
+        den = dt * 1e7 * ncpu
+    for row in win_proc_rows(p1, p2, den, dt, ncpu, order, limit, group, filt):
+        if emit(row) is False:
+            break
+    return {"total_processos": sum(1 for p in p2 if p["pid"] != 0), "cpus": ncpu, "cpu_escala": "maquina"}
+
+
+class WinPdhQuery:
+    """Consulta PDH temporária só da op (não mexe na consulta da coleta): contadores em inglês, com instância
+    curinga (*) lida por PdhGetFormattedCounterArrayW. Fechar com close()."""
+
+    def __init__(self, pdh):
+        self.pdh, self.q, self.items, self.errors = pdh, None, [], []
+        if pdh is None:
+            self.errors.append("pdh.dll indisponível")
+            return
+        q = ctypes.c_void_p()
+        rc = pdh.PdhOpenQueryW(None, ctypes.c_size_t(0), ctypes.byref(q))
+        if rc != 0:
+            self.errors.append("PdhOpenQueryW: " + hex32(rc))
+            return
+        self.q = q
+        _, _, V = win_structs()
+
+        class ITEM(ctypes.Structure):          # PDH_FMT_COUNTERVALUE_ITEM_W (24 bytes em 32 e 64 bits)
+            _fields_ = [("szName", ctypes.c_void_p), ("FmtValue", V)]
+        self.V, self.ITEM = V, ITEM
+
+    def add(self, path, tag):
+        if self.q is None:
+            return False
+        add = getattr(self.pdh, "PdhAddEnglishCounterW", None) or self.pdh.PdhAddCounterW
+        h = ctypes.c_void_p()
+        rc = add(self.q, path, ctypes.c_size_t(0), ctypes.byref(h))
+        if rc != 0:
+            self.errors.append("%s: %s" % (path, hex32(rc)))
+            return False
+        self.items.append((h, path, tag))
+        return True
+
+    def collect(self):
+        if self.q is None:
+            return False
+        rc = self.pdh.PdhCollectQueryData(self.q)
+        if rc != 0:
+            self.errors.append("PdhCollectQueryData: " + hex32(rc))
+            return False
+        return True
+
+    def array(self, h):
+        """[(instância, valor)] de um contador com curinga."""
+        size, cnt = ctypes.c_uint32(0), ctypes.c_uint32(0)
+        f = self.pdh.PdhGetFormattedCounterArrayW
+        rc = f(h, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(cnt), None)
+        if rc & 0xFFFFFFFF != PDH_MORE_DATA or not size.value:
+            return None if rc else []
+        buf = ctypes.create_string_buffer(size.value)
+        rc = f(h, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(cnt), buf)
+        if rc != 0:
+            return None
+        n = min(cnt.value, size.value // ctypes.sizeof(self.ITEM))
+        arr = (self.ITEM * n).from_buffer(buf)
+        return [(ctypes.wstring_at(it.szName) if it.szName else "", it.FmtValue.doubleValue)
+                for it in arr if it.FmtValue.CStatus in (0, 1)]
+
+    def values(self):
+        """[(tag, instância ou None, valor)] da última coleta; contador sem dado válido fica de fora."""
+        out = []
+        for h, path, tag in self.items:
+            if "*" in path:
+                vals = self.array(h)
+                if vals is None:
+                    self.errors.append("%s: sem dados" % path)
+                    continue
+                out.extend((tag, inst, v) for inst, v in vals)
+                continue
+            v = self.V()
+            rc = self.pdh.PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, None, ctypes.byref(v))
+            if rc == 0 and v.CStatus in (0, 1):
+                out.append((tag, None, v.doubleValue))
+        return out
+
+    def close(self):
+        if self.q is not None:
+            with contextlib.suppress(Exception):
+                self.pdh.PdhCloseQuery(self.q)
+            self.q = None
+
+
+def win_meminfo_rows(src):
+    """Linhas (chave, valor, unidade) do GlobalMemoryStatusEx, K32GetPerformanceInfo e PDH do arquivo de paginação."""
+    rows, kb = [], lambda b: int(b) // 1024
+    m = src.S[0]()
+    m.dwLength = ctypes.sizeof(m)
+    ok = bool(src.k32.GlobalMemoryStatusEx(ctypes.byref(m)))
+    for k, v, u in (("ram.carga_pct", m.dwMemoryLoad, "%"), ("ram.total", kb(m.ullTotalPhys), "kB"),
+                    ("ram.disponivel", kb(m.ullAvailPhys), "kB"),
+                    ("ram.em_uso", kb(m.ullTotalPhys - m.ullAvailPhys), "kB"),
+                    ("commit.limite", kb(m.ullTotalPageFile), "kB"),
+                    ("commit.disponivel", kb(m.ullAvailPageFile), "kB")):
+        rows.append([k, v if ok else None, u])
+
+    class PERF(ctypes.Structure):                  # PERFORMANCE_INFORMATION (psapi.h), valores em páginas
+        _fields_ = [("cb", ctypes.c_uint32)] + [(k, ctypes.c_size_t) for k in (
+            "CommitTotal", "CommitLimit", "CommitPeak", "PhysicalTotal", "PhysicalAvailable", "SystemCache",
+            "KernelTotal", "KernelPaged", "KernelNonpaged", "PageSize")] + [
+            (k, ctypes.c_uint32) for k in ("HandleCount", "ProcessCount", "ThreadCount")]
+    pi = PERF()
+    pi.cb = ctypes.sizeof(pi)
+    f = getattr(src.k32, "K32GetPerformanceInfo", None)
+    ok = bool(f(ctypes.byref(pi), pi.cb)) if f is not None else False
+    ps = pi.PageSize if ok else 0
+    for k, v, u in (("commit.total", pi.CommitTotal * ps // 1024, "kB"), ("commit.pico", pi.CommitPeak * ps // 1024, "kB"),
+                    ("cache.sistema", pi.SystemCache * ps // 1024, "kB"),
+                    ("kernel.total", pi.KernelTotal * ps // 1024, "kB"),
+                    ("kernel.paginado", pi.KernelPaged * ps // 1024, "kB"),
+                    ("kernel.nao_paginado", pi.KernelNonpaged * ps // 1024, "kB"),
+                    ("pagina.tamanho", ps, "B"), ("sistema.handles", pi.HandleCount, ""),
+                    ("sistema.processos", pi.ProcessCount, ""), ("sistema.threads", pi.ThreadCount, ""),
+                    ("pagefile.tamanho_estimado", max(0, pi.CommitLimit - pi.PhysicalTotal) * ps // 1024, "kB")):
+        rows.append([k, v if ok else None, u])
+    q = WinPdhQuery(src.pdh)
+    try:
+        q.add("\\Paging File(*)\\% Usage", "uso_pct")
+        q.add("\\Paging File(*)\\% Usage Peak", "pico_pct")
+        vals = q.values() if q.collect() else []
+    finally:
+        q.close()
+    for tag, inst, v in vals:
+        rows.append(["pagefile.%s.%s" % (inst or "_Total", tag), rnd(v, 2), "%"])
+    return rows
+
+
+def diag_win_memoria(ctx, args, emit):
+    src = win_diag_source()
+    win_diag_gate("memoria")
+    for row in win_meminfo_rows(src):
+        if emit(row) is False:
+            break
+    return {}
+
+
+def diag_win_desempenho(ctx, args, emit):
+    """Amostras PDH sob demanda: CPU, fila do processador, memória/paginação e \\PhysicalDisk(*) (estilo iostat -x).
+    Uma coleta de base + uma por amostra (contadores de taxa precisam de duas)."""
+    n = win_diag_int(args, "amostras", 1, 10, 3)
+    secs = win_diag_int(args, "intervalo_s", 1, 5, 1)
+    src = win_diag_source()
+    win_diag_gate("desempenho")
+    q = WinPdhQuery(src.pdh)
+    sent, cancelled = 0, False
+    try:
+        conv = {}
+        for res, key, path, mul, add in WIN_DIAG_PDH:
+            if q.add(path, (res, key)):
+                conv[(res, key)] = (mul, add)
+        if not q.items:
+            raise diag_erro(WIN_DIAG_ERR, "; ".join(q.errors)[:300] or "PDH indisponível")
+        q.collect()
+        for _ in range(n):
+            if not win_diag_wait(ctx, secs):
+                cancelled = True
+                break
+            if not q.collect():
+                continue
+            ts = iso_now()
+            for (res, key), inst, v in q.values():
+                mul, add = conv[(res, key)]
+                val = add + mul * v
+                if add:
+                    val = max(0.0, val)
+                if emit([ts, res, "%s.%s" % (inst, key) if inst is not None else key, rnd(val, 3)]) is False:
+                    cancelled = True
+                    break
+                sent += 1
+            if cancelled:
+                break
+    finally:
+        q.close()
+    extra = {"amostras": n, "intervalo_s": secs}
+    if q.errors:
+        extra["erros"] = [clip(e, 200) for e in q.errors[:20]]
+    if cancelled:
+        extra["cancelado"] = True
+    return extra
+
+
+def win_reg_raw(path, name):
+    """Valor bruto de HKLM\\path (lista no REG_MULTI_SZ) ou None se ausente/fora do Windows."""
+    if winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0,
+                            winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return None
+
+
+def win_power_name(guid):
+    """Nome do plano: FriendlyName ('@%SystemRoot%\\system32\\powrprof.dll,-12,Equilibrado' -> último campo) ou o
+    nome conhecido do GUID; None se não achar."""
+    fn = win_reg_raw(WIN_POWER_KEY + "\\" + guid, "FriendlyName")
+    if isinstance(fn, str) and fn.strip():
+        name = fn.rsplit(",", 1)[-1].strip() if fn.startswith("@") else fn.strip()
+        if name and not name.startswith("@"):
+            return name
+    return WIN_POWER_PLANS.get(guid.lower())
+
+
+def win_param_rows():
+    """(chave, valor) do arquivo de paginação, plano de energia e alguns parâmetros de memória/TCP; ausente = None."""
+    pf = win_reg_raw(WIN_MM_KEY, "PagingFiles")
+    if isinstance(pf, str):
+        pf = [pf]
+    files = [" ".join(str(x).split()) for x in pf or [] if str(x).strip()]
+    ex = win_reg_raw(WIN_MM_KEY, "ExistingPageFiles")
+    if isinstance(ex, str):
+        ex = [ex]
+    rows = [["pagefile.arquivos", "; ".join(files) if pf is not None else None],
+            ["pagefile.automatico", any(x.startswith("?:") for x in files) if pf is not None else None],
+            ["pagefile.existentes", "; ".join(str(x) for x in ex if str(x).strip()) if ex is not None else None]]
+    guid = win_reg_raw(WIN_POWER_KEY, "ActivePowerScheme")
+    guid = guid.strip() if isinstance(guid, str) and guid.strip() else None
+    rows += [["energia.plano_guid", guid], ["energia.plano", win_power_name(guid) if guid else None]]
+    for key, path, name in WIN_DIAG_REG:
+        v = win_reg_raw(path, name)
+        rows.append([key, v if v is None or isinstance(v, (int, str)) else str(v)])
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def diag_win_parametros(ctx, args, emit):
+    prefix = win_diag_text(args, "prefixo")
+    win_diag_source()
+    win_diag_gate("parametros")
+    for row in win_param_rows():
+        if row[0].startswith(prefix) and emit(row) is False:
+            break
+    return {}
+
+
+DIAG_OPS_SO_WINDOWS = {
+    op: (fn, {"assina": False, "banco": False, "plataformas": ("windows",), "colunas": WIN_DIAG_COLS[op]})
+    for op, fn in (("processos", diag_win_processos), ("memoria", diag_win_memoria),
+                   ("desempenho", diag_win_desempenho), ("parametros", diag_win_parametros))}
+# ---- fim 2.28 c3 ----
+
+
 # --------------------------------------------------------------------------
 # Sistema operacional (v2.9): info/<sid>/os, dados estáticos enviados na partida e quando mudam
 # --------------------------------------------------------------------------
@@ -1180,10 +2173,11 @@ def machine_id():
 # --------------------------------------------------------------------------
 # Agregação de uma janela -> linha DATA (+ resumo legível)
 # --------------------------------------------------------------------------
-def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, queue=None):
+def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, queue=None, dbconn=None):
     """Linha DATA da janela e resumo legível. fs = filesystems() medidos no fim da janela
     (None = não medidos: a linha sai sem os campos fs_*, como até a v2.2). queue = última leitura das filas ERP
-    (QueueReader.take; None = sem leitura: a linha sai sem os campos queue_*, como até a v2.17)."""
+    (QueueReader.take; None = sem leitura: a linha sai sem os campos queue_*, como até a v2.17). dbconn = conexões ao
+    banco na janela (QueueReader.take_conns, 2.28; None = sem banco: sem os campos db_*)."""
     V = {}
     for s in samples:
         for k, v in s.items():
@@ -1271,6 +2265,7 @@ def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, q
                     F(avg(d + ".aw"), "%.1f"), F(avg(d + ".qd"), "%.1f")))
     fl = ",".join(flags) if flags else "none"
     line = o + " flags=" + fl + extra + (fs_fields(fs) if fs is not None else "") + (queue_fields(queue) if queue else "")
+    line += db_fields(dbconn) if dbconn is not None else ""          # 2.28 e: conexões ao banco
 
     txt = "\n===== %s | janela %.0f s | %d amostras =====\n" % (hms(), win, n)
     txt += " CPU   méd %s%%  p95 %s%%  máx %s%% | >=%d%%: %d amostras | núcleo mais quente máx %s%% | iowait %s%% steal %s%%\n" % (
@@ -1287,6 +2282,8 @@ def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, q
     if queue:
         txt += " FILAS  %s\n" % queue_message(QUEUE_STATES.index(queue["state"]), queue.get("lv"), queue_parse(
             data_kv("DATA" + queue_fields(queue))), lambda f, *a: f % a)
+    if dbconn is not None:
+        txt += db_conn_text(dbconn)
     txt += " >>> %s" % ("OK - nenhum recurso no teto nesta janela" if fl == "none" else "NO TETO: " + fl)
     return line, txt
 
@@ -1373,6 +2370,18 @@ LEGEND = """\
 #  queue_done    registros processados hoje (zera à meia-noite; não gera nível)
 #  queue_wait    s de espera do registro mais antigo entre as filas
 #  queue_n       nº de filas com registros
+# Acrescentados na 2.28 (no fim da linha; só com acesso ao banco: pg_stat_activity
+# amostrado a cada 10 s pela conexão das filas; NA = sem amostra na janela):
+#  db_n          nº de amostras das conexões na janela
+#  db_tot_avg / db_tot_max   conexões ao banco (média / pico), sem a do monitor
+#  db_act_max / db_idle_max  pico de sessões active / idle
+#  db_iit_max    pico de sessões idle in transaction (transação aberta parada)
+#  db_lockw_max  pico de sessões esperando lock
+#  db_lockw_s_max / db_iit_s_max   maior espera de lock / maior idle in transaction (s)
+#  db_maxconn    max_connections do servidor; db_pct_max = pico em % dele
+#  db_app_n      nº de aplicações (application_name) vistas na janela
+#  dbapp<i>.name / dbapp<i>.max   as 5 aplicações de maior pico (nome com os
+#                escapes de fs<i>.mount; (vazio) = sem application_name)
 # Windows (v2.8, monitoramento básico): SESSION termina com platform=windows
 #  monitoring=basico; sem discos (nenhum campo <disco>.*) e NA no que o Windows
 #  não tem: iow, st, load, psi_*, swin/swout/majf. rq = threads esperando CPU
@@ -1707,6 +2716,7 @@ class Monitor:
         self.ostats = None              # OrderStats (estatísticas de pedidos, v2.26), junto com o DbAgent
         self.files = None               # FileReceiver (arquivos enviados pela central, v2.19)
         self.mesh = None                # MeshKeeper (acesso remoto pelo MeshCentral, v2.24)
+        self.svc = None                 # ServiceKeeper (controle de serviços com Autorizo, v2.28)
 
     def say(self, s):
         if self.out:
@@ -2033,8 +3043,10 @@ class Monitor:
             return
         # filas ERP: só a última leitura da thread 'filas' (mais velha que a janela = sem dado)
         q = self.queues.take(len(self.samples) * self.a.sample + QUEUE_LEAD + 5) if self.queues is not None else None
+        dc = self.queues.take_conns() if hasattr(self.queues, "take_conns") else None   # 2.28 e
         line, txt = aggregate(self.samples, self.disks, self.capv, self.ncpu, self.a.cpu_hi, self.a.mem_hi,
-                              self.a.disk_hi, iso_now(), self.src.loadavg(), fs=self.src.filesystems(), queue=q)
+                              self.a.disk_hi, iso_now(), self.src.loadavg(), fs=self.src.filesystems(), queue=q,
+                              dbconn=dc)
         self.write(line)
         if self.verbose:
             self.say(txt)
@@ -2090,6 +3102,8 @@ class Monitor:
             self.files.stop()
         if self.mesh is not None:
             self.mesh.stop()
+        if self.svc is not None:
+            self.svc.stop()
         if self.sql is not None:
             self.sql.stop()
         if self.db is not None:
@@ -2809,18 +3823,85 @@ def write_private(path, text, durable=False):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".tmp-",
                                suffix="-" + os.path.basename(path))
     try:
-        if hasattr(os, "fchmod"):            # Windows: quem protege é a permissão da pasta (instalador)
+        if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(text)
             if durable:
                 f.flush()
                 os.fsync(f.fileno())
+        if IS_WINDOWS:                       # 2.28: ACL só SYSTEM + Administradores antes da troca (vai junto no rename)
+            win_private_acl(tmp)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+# ---- 2.28 segredos do monitor ----
+# Os segredos do agente (server_monitor.catkey/.token/.live, server_monitor_sql.key e SYNC_DIR) só podem ser lidos
+# pelo próprio agente: com eles se assinariam pedidos e se pularia o Autorizo (leitura livre de todo o resto, inclusive
+# por pg_read_file do PostgreSQL). Linux: 600/700 e dono = usuário do agente. Windows: ACL protegida (sem herança)
+# só SYSTEM + Administradores, por ctypes (advapi32), sem processo externo.
+WIN_PRIVATE_SDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"               # arquivo
+WIN_PRIVATE_SDDL_DIR = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"   # pasta: o que for criado dentro herda o mesmo
+WIN_SE_FILE_OBJECT = 1
+WIN_DACL_PROTECTED = 0x00000004 | 0x80000000    # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+
+
+def win_private_acl(path, directory=False, advapi=None, k32=None):
+    """Troca a DACL de path pela restrita (sem herança). True = aplicada; False = falhou (segue: melhor esforço)."""
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    k32 = k32 if k32 is not None else win_dll("kernel32")
+    if advapi is None:
+        return False
+    psd, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+    present, defaulted = ctypes.c_int(), ctypes.c_int()
+    sddl = WIN_PRIVATE_SDDL_DIR if directory else WIN_PRIVATE_SDDL
+    try:
+        if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(ctypes.c_wchar_p(sddl), 1,
+                                                                          ctypes.byref(psd), None):
+            return False
+        try:
+            if not advapi.GetSecurityDescriptorDacl(psd, ctypes.byref(present), ctypes.byref(dacl),
+                                                    ctypes.byref(defaulted)):
+                return False
+            return advapi.SetNamedSecurityInfoW(ctypes.c_wchar_p(os.path.abspath(path)), WIN_SE_FILE_OBJECT,
+                                                WIN_DACL_PROTECTED, None, None, dacl, None) == 0
+        finally:
+            if k32 is not None:
+                k32.LocalFree(psd)
+    except (AttributeError, OSError, ValueError, TypeError):
+        return False
+
+
+def protect_private(path, directory=False):
+    """Restringe um segredo do monitor já existente: Linux 600 (pasta 700) e, rodando como root, dono = root (um
+    arquivo deixado por outro usuário, ex. postgres, não fica legível por ele); Windows ACL de win_private_acl.
+    Sem o arquivo = nada. Devolve True se ficou restrito."""
+    if not os.path.lexists(path) or os.path.islink(path):
+        return False
+    if IS_WINDOWS:
+        return win_private_acl(path, directory)
+    try:
+        os.chmod(path, 0o700 if directory else 0o600)
+        euid = os.geteuid()
+        if os.stat(path).st_uid != euid and euid == 0:
+            os.chown(path, 0, -1)
+        return True
+    except OSError:
+        return False
+
+
+def secure_secrets(base):
+    """Na partida do coletor: pasta SYNC_DIR e segredos do monitor em base restritos ({nome: bool})."""
+    out = {SYNC_DIR: protect_private(os.path.join(base, SYNC_DIR), directory=True)}
+    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE, SQL_CERT_FILE):
+        p = os.path.join(base, n)
+        if os.path.lexists(p):
+            out[n] = protect_private(p)
+    return out
 
 
 def state_ram_path(log):
@@ -3223,13 +4304,16 @@ SYNC_DEFAULTS = {
     "remote_access": True,       # v2.24: acesso remoto pelo MeshCentral conforme a central (false = não mexe no MeshAgent)
     "signals_stream": True,      # v2.25: escuta em tempo real de signals/<sid> (avisos em ~1 s; false = só após o heartbeat)
     "order_stats": True,         # v2.26: estatísticas de pedidos (esquema c2stat no banco -> stats/<sid>; exige db_access)
+    "diag": True,                # v2.28: diagnóstico pelo canal do editor SQL (modo diag; docs/DIAGNOSTICO.md)
+    "service_control": True,     # v2.28: serviços/reinício com Autorizo da central (só alvos de svc_config assinado)
 }
 HIST_MIN_GAP = 600               # mudança de estado só antecipa o histórico se o último envio tiver > 10 min
 HB_POLL = 5                      # s entre verificações da thread do heartbeat
 HB_BACKOFF, HB_BACKOFF_MAX = 15, 60   # espera após falha do heartbeat: 15 s, 30 s, 60 s, 60 s...
 HB_SUFFIX = ".hb"                 # live_path(log) + HB_SUFFIX, em RAM (/dev/shm): último heartbeat / falhas (para o --view)
 SIGNAL_KEYS = ("release", "config_at", "catalog_at", "agent_config_at", "rename_at",
-               "file_at", "mesh_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11; v2.14; v2.19; v2.24)
+               "file_at", "mesh_at", "svc_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11; v2.14; v2.19; v2.24;
+                                                   # v2.28)
 RENAME_REFRESH = 6 * 3600        # s entre releituras de garantia de rename/<sid> (o aviso signals/<sid>/rename_at antecipa)
 RENAME_RETRY = 300               # s até tentar de novo uma leitura/confirmação de renome que falhou
 NAME_MAX = 80                    # empresa e nome do servidor: até 80 caracteres (--empresa/--nome, renome pela central)
@@ -3639,6 +4723,7 @@ class CloudSync:
         self.live = LiveStatus(ident, self.base)
         self.ncpu = None                  # vCPUs para o heartbeat (lido do /proc/stat na 1ª vez)
         self.status_sent = None           # (sid, {campo: json}, quando foi inteiro) do último status confirmado
+        install_alert_read(self.base)     # 2.28: alerta do instalador (lido na partida; o status relê se mudar)
 
     def hist_on(self):
         return bool(self.ident.repo)
@@ -4210,7 +5295,14 @@ class CloudSync:
             doc["service"] = SERVICE["mode"]
             if SERVICE["note"]:
                 doc["service_note"] = clip(SERVICE["note"], 256)
-        if fs is not None:                       # schema 2: ocupação de cada filesystem real
+        if UPDATE_STATE["refused"]:              # 2.28 (opcionais): atualização recusada / origem fora da padrão
+            doc["update_refused"] = dict(UPDATE_STATE["refused"])
+        if UPDATE_STATE["origin"]:
+            doc["update_origin"] = UPDATE_STATE["origin"]
+        ia = install_alert_read(self.base)       # 2.28 (opcional): instalador publicado recusado pelo instalador
+        if ia:
+            doc["install_alert"] = dict(ia)
+        if fs is not None:                      # schema 2: ocupação de cada filesystem real
             doc["filesystems"] = [{k: f[k] for k in ("mount", "device", "fstype", "total_bytes", "free_bytes", "used_pct")}
                                   for f in fs[:FS_MAX]]
         q = self.queue_doc(row, dg, t, float(kv.get("win") or 0))
@@ -4401,7 +5493,7 @@ def compact_row(row, kv, disks):
         v = row.get(k)                          # v2.18 (opcionais): filas ERP (nível e totais)
         if v is not None and v == v:
             d[short] = int(v)
-    return d
+    return db_recent(kv, d)                     # 2.28 e: conexões ao banco (opcionais)
 
 
 ROLL_AVG = ("cpu_avg", "rq_avg", "psi_cpu", "st_avg", "mem_avg", "swio", "psi_mem", "psi_io")
@@ -4443,6 +5535,7 @@ def bucket_add(b, start, row, kv, disks):
         v = row.get(k)                          # filas ERP (v2.18): pior nível e picos do bloco
         if v is not None and v == v and (b.get(short) is None or v > b[short]):
             b[short] = int(v)
+    db_bucket_add(b, kv, w)                     # 2.28 e: conexões ao banco
     return b
 
 
@@ -4459,7 +5552,7 @@ def bucket_doc(b):
     for k in ("fsm", "ls", "lq", "qim", "qnm", "qwm"):
         if b.get(k) is not None:
             d[k] = b[k]
-    return d
+    return db_bucket_doc(b, d)                  # 2.28 e
 
 
 # --------------------------------------------------------------------------
@@ -4480,7 +5573,11 @@ AGENT_CFG_INTS = {("biz", "heartbeat_s"): (30, 3600), ("biz", "status_s"): (60, 
                   # arquivos enviados pela central (v2.19): limite de banda do download em kbit/s (0 = sem limite)
                   ("files", "max_kbps"): (0, 10 ** 6),
                   # estatísticas de pedidos (v2.26): intervalo do envio de stats/<sid> (padrão ORDER_STATS_SEND)
-                  ("stats", "send_s"): (300, 86400)}
+                  ("stats", "send_s"): (300, 86400),
+                  # diagnóstico (v2.28): só reduz o orçamento por chamada (teto = DIAG_MAX_BYTES / DIAG_MAX_S)
+                  ("diag", "max_bytes"): (1, 256 << 20), ("diag", "max_s"): (1, 30),
+                  # conexões ao banco (2.28): intervalo entre amostras de pg_stat_activity (padrão DBCONN_SAMPLE)
+                  ("dbconn", "sample_s"): (5, 300)}
 AGENT_CFG_STRS = (("schedule", "days"), ("schedule", "hours"), ("collect", "biz_hours"), ("update", "window"))
 HOURS_RE = re.compile(r"^([0-9]|1[0-9]|2[0-3])-([0-9]|1[0-9]|2[0-4])$")
 
@@ -4694,6 +5791,7 @@ class SyncManager:
         self.updater = self.db = None                 # avisados por signals/<sid> (ligados pelo main)
         self.files = None                             # FileReceiver (v2.19): signals/<sid>/file_at
         self.mesh = None                              # MeshKeeper (v2.24): signals/<sid>/mesh_at
+        self.svc = None                               # ServiceKeeper (v2.28): signals/<sid>/svc_at
         self.signals_seen, self.signals_at = None, 0.0   # últimos valores lidos (None = ainda não leu) e quando
         self.signals_lock = threading.Lock()          # a escuta (thread 'avisos') e o heartbeat aplicam os avisos
         self.signals_listener = None                  # v2.25: escuta SSE de signals/<sid> (sync.signals_stream)
@@ -4921,6 +6019,9 @@ class SyncManager:
         if cur["mesh_at"] != prev["mesh_at"] and self.mesh is not None:
             self.mesh.wake()
             woke.append("mesh")
+        if cur["svc_at"] != prev["svc_at"] and self.svc is not None:
+            self.svc.wake()
+            woke.append("svc")
         return woke
 
     def check_rename(self):
@@ -5135,7 +6236,7 @@ DBPARAMS_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
 
 
 def dbparams_paths(base):
-    """Onde procurar o DBParams.ini: ao lado da pasta do agente (C:\C2Tecnologia\ServerMonitor → ..\Modulos) e na
+    """Onde procurar o DBParams.ini: ao lado da pasta do agente (C:\\C2Tecnologia\\ServerMonitor → ..\\Modulos) e na
     pasta padrão do disco do sistema. Fora do Windows, nenhum (o banco do Linux é local)."""
     if DBPARAMS_PATHS is not None:
         return list(DBPARAMS_PATHS)
@@ -5214,7 +6315,6 @@ DB_MAX_COLS = 100
 DB_MAX_MSG = 16 << 20           # mensagem do Postgres acima disso = resposta grande demais (fecha a conexão)
 DB_TEXT_MAX = 2000              # tamanho padrão de um parâmetro texto (limite das regras de db_requests)
 DB_RESP_KEEP = 86400            # respostas apagadas depois de 24 h
-DB_AUDIT_KEEP = 180 * 86400     # auditoria no Firebase: 180 dias
 DB_PRUNE_EVERY = 86400
 DB_PRUNE_FIRST = 300            # s depois da partida até a 1ª poda
 DB_CAT_FORCE = 30               # s mínimos entre releituras do catálogo pedidas por operação desconhecida
@@ -5466,6 +6566,8 @@ class PgConn:
     md5 e SCRAM-SHA-256 (sem channel binding), TLS conforme sslmode e protocolo estendido com parâmetros em
     texto (nunca concatenados no SQL). A senha só é usada na autenticação: nunca aparece em mensagens."""
 
+    tainted, quiet = None, False         # padrões de classe (sec-ensaio3; instâncias montadas sem __init__ nos testes)
+
     def __init__(self, host, port, dbname, user, password, sslmode="prefer", timeout=15, app="usage_monitor"):
         self.host, self.port, self.dbname, self.user = host or "127.0.0.1", int(port or 5432), dbname, user
         self.password, self.sslmode, self.timeout = password or "", sslmode or "prefer", timeout
@@ -5473,6 +6575,8 @@ class PgConn:
         self.scram = None
         self.app = app
         self.backend = None              # (pid, chave secreta) do BackendKeyData: CancelRequest (editor SQL, v2.12)
+        self.tainted = None              # sec-ensaio3: client_encoding fora de UTF8 / standard_conforming_strings off
+        self.quiet = True                # anunciados fora do agente (fixo); quiet = startup/simple (não conta)
         self.connect()
 
     server_version = property(lambda self: self.params.get("server_version", ""))
@@ -5560,7 +6664,33 @@ class PgConn:
         n = struct.unpack("!i", head[1:])[0] - 4
         if n < 0 or n > DB_MAX_MSG:
             raise DbError("resposta_grande", "resposta do PostgreSQL grande demais", broken=True)
-        return head[:1], self.recv(n)
+        t, p = head[:1], self.recv(n)
+        if t == b"S":
+            self.param(p)
+        return t, p
+
+    def param(self, p):
+        """ParameterStatus. sec-ensaio3 (2.28): o agente manda tudo em UTF-8; client_encoding anunciado fora de UTF8
+        marca a conexão (tainted, não volta): a resposta em curso termina em DbError C2017 (ready) e o pool a fecha."""
+        k, v = (p.split(b"\0") + [b"", b""])[:2]
+        k, v = k.decode("utf-8", "replace"), v.decode("utf-8", "replace")
+        self.params[k] = v
+        if self.quiet:                   # startup e comandos do próprio agente (simple): DISCARD ALL volta o padrão
+            return
+        if k.lower() == "client_encoding" and v.upper().replace("-", "").replace("_", "") not in ("UTF8", "UNICODE"):
+            self.tainted = "client_encoding = %s" % v
+        elif k.lower() == "standard_conforming_strings" and v.lower() != "on":
+            self.tainted = "standard_conforming_strings = %s" % v
+
+    def ready(self, p):
+        """ReadyForQuery: guarda o estado da transação; conexão com client_encoding trocado = DbError C2017."""
+        self.tx = p[:1]
+        if self.tainted is not None:
+            e = DbError("sql", "o texto mudou a leitura da conexão (%s): execução abortada e conexão descartada"
+                        % clip(self.tainted, 80), broken=True)
+            e.sqlstate = "C2017"
+            e.pgmsg = str(e)
+            raise e
 
     def error(self, p, startup=False):
         f = {}
@@ -5599,13 +6729,11 @@ class PgConn:
                 self.auth(p)
             elif t == b"K" and len(p) >= 8:
                 self.backend = struct.unpack("!ii", p[:8])
-            elif t == b"S":
-                k, v = p.split(b"\0")[:2]
-                self.params[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
             elif t == b"E":
                 raise self.error(p, startup=True)
             elif t == b"Z":
-                self.tx = p[:1]
+                self.quiet = False
+                self.ready(p)
                 return
 
     def auth(self, p):
@@ -5657,16 +6785,21 @@ class PgConn:
             raise DbError("autenticacao", "método de autenticação do PostgreSQL não suportado (%d)" % code)
 
     def simple(self, sql):
-        """Comando de controle (BEGIN, SET LOCAL, COMMIT, ROLLBACK) pelo protocolo simples."""
+        """Comando de controle (BEGIN, SET LOCAL, COMMIT, ROLLBACK) pelo protocolo simples. Só texto do agente:
+        ParameterStatus aqui não marca a conexão (DISCARD ALL volta o standard_conforming_strings do servidor)."""
         self.send(_pg_msg(b"Q", _cstr(sql)))
         err = None
-        while True:
-            t, p = self.read_msg()
-            if t == b"E":
-                err = err or self.error(p)
-            elif t == b"Z":
-                self.tx = p[:1]
-                break
+        self.quiet = True
+        try:
+            while True:
+                t, p = self.read_msg()
+                if t == b"E":
+                    err = err or self.error(p)
+                elif t == b"Z":
+                    self.tx = p[:1]
+                    break
+        finally:
+            self.quiet = False
         if err:
             raise err
 
@@ -5715,7 +6848,7 @@ class PgConn:
             elif t == b"E":
                 err = err or self.error(p)
             elif t == b"Z":
-                self.tx = p[:1]
+                self.ready(p)
                 break
         if err:
             raise err
@@ -5759,7 +6892,7 @@ class PgConn:
                 while True:
                     t, p = self.read_msg()
                     if t == b"Z":
-                        self.tx = p[:1]
+                        self.ready(p)
                         break
                 raise err
 
@@ -5804,6 +6937,8 @@ class PgConn:
                         suspended = True
                     elif t == 0x45:
                         err = err or self.error(p)
+                    elif t == 0x53:                              # ParameterStatus
+                        self.param(p)
                     elif t == 0x5A:                              # ReadyForQuery
                         self.tx = p[:1]
                         i += n
@@ -5816,9 +6951,18 @@ class PgConn:
             if ready:
                 break
             self.more()
+        self.ready(self.tx)
         if err:
             raise err
         return parts, rows, tag, suspended
+
+    def extended(self, sql):
+        """sec-ensaio3 (2.28): uma instrução pelo protocolo estendido (Parse/Bind/Execute sem nome + Sync), respostas
+        lidas por script_read. O PostgreSQL recusa várias instruções num Parse ("cannot insert multiple commands into a
+        prepared statement"): o que o léxico do agente separou não vira várias instruções no servidor."""
+        self.send(_pg_msg(b"P", b"\0" + _cstr(sql) + struct.pack("!h", 0))
+                  + _pg_msg(b"B", b"\0\0" + struct.pack("!hhh", 0, 0, 0))
+                  + _pg_msg(b"E", b"\0" + struct.pack("!i", 0)) + _pg_msg(b"S", b""))
 
     def script(self, sql, tags_max=1000):
         """Texto com várias instruções numa Query só (protocolo simples; editor SQL, v2.23): uma etiqueta por
@@ -5844,7 +6988,7 @@ class PgConn:
             elif t == b"E":
                 err = err or self.error(p)
             elif t == b"Z":
-                self.tx = p[:1]
+                self.ready(p)
                 return tags, ntags, rows, err
 
     def cancel(self):
@@ -6423,8 +7567,8 @@ class DbAgent(SseListen):
         limit = max(1, min(DB_MAX_ROWS, op.get("max_linhas", DB_MAX_ROWS)))
         pg.sock.settimeout(DB_TIMEOUT_MS / 1000.0 + 5)
         try:
-            pg.simple("BEGIN TRANSACTION %s; SET LOCAL statement_timeout = %d" % (
-                "READ ONLY" if query else "READ WRITE", DB_TIMEOUT_MS))
+            pg.simple("BEGIN TRANSACTION %s; SET LOCAL statement_timeout = %d%s" % (
+                "READ ONLY" if query else "READ WRITE", DB_TIMEOUT_MS, SQL_RO_SNAPSHOT if query else ""))
             if op["tipo"] == "lista_dinamica":
                 # 1º o SQL guardado no banco (com os parâmetros), depois o modelo com ele, sem parâmetros
                 ocols, _, orows, _, omore = pg.query(op["sql_origem"], values, 2)
@@ -6623,7 +7767,8 @@ class DbAgent(SseListen):
         self.next_prune = time.time() + DB_PRUNE_EVERY
         now_ms = int(self.live.server_now() * 1000)
         try:
-            for node, keep in (("db_responses", DB_RESP_KEEP), ("db_audit", DB_AUDIT_KEEP)):
+            # db_audit é só acréscimo (SNT-SMON-0014): a retenção é do tools/audit_retention (uid audit-retention)
+            for node, keep in (("db_responses", DB_RESP_KEEP),):
                 cut = '"%013d"' % (now_ms - keep * 1000)
                 for _ in range(20):
                     old = self.live.get("%s/%s" % (node, self.sid), {"orderBy": '"$key"', "endAt": cut,
@@ -6657,6 +7802,9 @@ class DbAgent(SseListen):
             code, msg = "sem_chave", "falta a chave do catálogo no servidor (--catalogo-chave)"
         elif self.catalog is None:
             code, msg = "catalogo_invalido", "catálogo de operações inválido: " + self.cat_error
+        mc = getattr(self, "max_conn", None)              # 2.28 e: lido pela thread 'filas' (QueueReader)
+        if self.enabled and is_int(mc) and 1 <= mc <= 100000:
+            doc["max_connections"] = mc
         doc["ok"] = not code
         if code:
             doc.update(error_code=code, error=clip(msg, 500))
@@ -6678,7 +7826,8 @@ class DbAgent(SseListen):
         except DbError:
             return None
         try:
-            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d" % DB_VERS_TIMEOUT_MS)
+            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d%s" % (DB_VERS_TIMEOUT_MS,
+                                                                                         SQL_RO_SNAPSHOT))
             parms = {r[0]: r[1] for r in pg.query(DB_VERS_Q_PARMS, [], 10)[2] if r[1] is not None}
             for k, f in (("VERSAO_DATASERVER", "dataserver"), ("VERSAO_SOCKET_SERVER", "socket_server")):
                 if parms.get(k, "").strip():
@@ -6845,7 +7994,6 @@ SQL_AUDIT_SQL = 10000              # caracteres do SQL na auditoria do Firebase 
 SQL_AUDIT_BATCH = 50               # auditorias por PATCH
 SQL_AUDIT_QUEUE = 1000             # auditorias guardadas sem Firebase (as mais antigas saem)
 SQL_RESP_KEEP = 86400              # sql_responses: 24 h
-SQL_AUDIT_KEEP = 180 * 86400       # sql_audit: 180 dias
 SQL_PRUNE_FIRST = 420              # s depois da partida até a 1ª poda (depois, 1x por dia)
 SQL_CERT_RETRY = 600               # s até tentar de novo gerar/ler o certificado
 SQL_RECENT = 500                   # execuções lembradas (estado e exec_id repetido)
@@ -6860,6 +8008,20 @@ SQL_WRITES_SEEN_FILE = "sql_writes_seen.json"   # SYNC_DIR: exec_id de escrita j
 SQL_WRITES_SEEN_KEEP = 3600        # s que um exec_id de escrita fica lembrado (contrato: >= 15 min; at vale 300 s)
 SQL_WRITE_TAGS = 1000              # etiquetas no fim (as outras só contadas: tags_total)
 SQL_AUDIT_TAGS = 2000              # caracteres das etiquetas na auditoria do Firebase
+SQL_ORIGEM_TIPOS = ("tela", "mcp")  # 2.28: exec.origem.tipo aceito (EDITOR_SQL.md §5.3); auditoria também
+                                    # "desconhecida" (sem origem: central antiga) e "invalida" (formato errado)
+SQL_ORIGEM_CLIENTE = 100           # caracteres de exec.origem.cliente (nome do cliente MCP aprovado)
+# rt8 (RT-SMC-0006-r4): depois do BEGIN ... READ ONLY e dos SET LOCAL, uma consulta tira o 1º snapshot; a partir daí
+# o PostgreSQL recusa (25001) SET TRANSACTION READ WRITE / transaction_read_only = off (check_transaction_read_only)
+SQL_RO_SNAPSHOT = "; SELECT 1"
+# sec-ensaio3 (2.28): marca da transação: início (now()) e os xid da própria conexão, pelas travas ExclusiveLock de
+# transactionid do pg_locks (calculado a cada consulta, desde o 9.x; txid_current_if_assigned só existe no 10+ e o
+# pg_stat_activity fica em cache na transação). Ensaio: nenhum xid e o mesmo now() depois de cada instrução (gravou
+# ou trocou de transação = para, ROLLBACK e C2014). Escrita: txid_current() no início; antes do COMMIT o mesmo now()
+# e o xid do início entre os da conexão (subtransações de blocos EXCEPTION também aparecem).
+SQL_TX_MARK = ("SELECT now()::text, (SELECT string_agg(transactionid::text, ',') FROM pg_locks WHERE pid = "
+               "pg_backend_pid() AND locktype = 'transactionid' AND mode = 'ExclusiveLock' AND granted)")
+SQL_TX_XID = "SELECT txid_current()"
 SQL_TX_WORDS = ("BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE")
 SQL_ERROR_CODES = ("desligado", "expirado", "sessoes_demais", "pedido_invalido", "relay_nao_permitido",
                    "sem_certificado", "nivel_recusado", "parando", "relay_indisponivel", "relay_recusou", "sem_par",
@@ -7528,6 +8690,8 @@ def sql_cert(cert, key, sid=""):
         os.umask(old)
     for f in (tk, tc):
         os.chmod(f, 0o600)
+        if IS_WINDOWS:
+            win_private_acl(f)               # 2.28: chave do editor SQL só para SYSTEM + Administradores
     os.replace(tk, key)
     os.replace(tc, cert)
     return load()
@@ -7583,52 +8747,61 @@ def sql_ident_char(c):
     return c.isalnum() or c in "_$" or ord(c) > 127
 
 
-def sql_statements(sql):
-    """Separa o texto em instruções do nível de cima, como o psql: fora de '...', E'...' (com \\), "...",
-    $tag$...$tag$, -- e /* */ aninhados; ';' só termina a instrução fora de parênteses e de BEGIN ATOMIC ... END
-    (corpo SQL padrão de CREATE FUNCTION/PROCEDURE, PG 14+). Devolve [(início, fim, [até 2 primeiras palavras em
-    maiúsculas])] das instruções não vazias (fim = posição do ';' ou o fim do texto)."""
-    out, n, i = [], len(sql), 0
-    start, words, paren, depth = None, [], 0, 0
+# rt7 (D1, RT-SMC-0006-r3): o léxico segue o scan.l do PostgreSQL. `--` vai até o 1º \n OU \r (non_newline =
+# [^\n\r]: `SELECT --c<CR> pg_read_file(...)` lia arquivo como superusuário); espaço é só {space} = [ \t\n\r\f\v]
+# (caractere acima de 127 é parte de identificador, como no PG); número não emenda com a palavra seguinte. Além disso
+# o texto com caractere de controle fora de literal/identificador entre aspas (\r, \v, \f, U+0085, U+2028, U+2029...)
+# ou com NUL em qualquer lugar é recusado (C2017) em todos os modos, antes de qualquer análise (sql_text_error).
+SQL_PG_SPACE = " \t\n\r\f\v"
+SQL_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
 
-    def close(end):
-        if start is not None:
-            out.append((start, end, words[:2]))
 
+def sql_scan(sql, i=0):
+    """Trechos do texto como o scan.l do PostgreSQL os separa, a partir de i: (tipo, início, fim, valor). Tipos: 'c'
+    comentário (-- sem o fim de linha, /* */ aninhado), 'b' espaços, 's' literal de texto ('...', E'...' com \\)
+    valor = conteúdo), 'q' "identificador" (valor = conteúdo), 'u' U&"..." (valor = conteúdo cru), 'd' corpo
+    $tag$...$tag$ (valor = corpo), 'n' número, 'w' palavra, 'p' pontuação/outro caractere."""
+    n = len(sql)
     while i < n:
         c, nx = sql[i], sql[i + 1:i + 2]
         if c == "-" and nx == "-":
-            j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
+            j = i + 2
+            while j < n and sql[j] not in "\r\n":
+                j += 1
+            yield "c", i, j, None
+            i = j
             continue
         if c == "/" and nx == "*":
-            lvl, i = 1, i + 2
-            while i < n and lvl:
-                if sql.startswith("/*", i):
-                    lvl, i = lvl + 1, i + 2
-                elif sql.startswith("*/", i):
-                    lvl, i = lvl - 1, i + 2
+            lvl, j = 1, i + 2
+            while j < n and lvl:
+                if sql.startswith("/*", j):
+                    lvl, j = lvl + 1, j + 2
+                elif sql.startswith("*/", j):
+                    lvl, j = lvl - 1, j + 2
                 else:
-                    i += 1
+                    j += 1
+            yield "c", i, j, None
+            i = j
             continue
-        if c.isspace():
-            i += 1
-            continue
-        if c == ";" and paren == 0 and depth == 0:
-            close(i)
-            start, words, i = None, [], i + 1
-            continue
-        if start is None:
-            start = i
-        if c in "'\"":
+        if c in SQL_PG_SPACE:
             j = i + 1
+            while j < n and sql[j] in SQL_PG_SPACE:
+                j += 1
+            yield "b", i, j, None
+            i = j
+            continue
+        if c in "'\"":
+            j, buf = i + 1, []
             while j < n:
                 if sql[j] == c:
                     if sql[j + 1:j + 2] == c:            # '' ou "" = a própria aspa
+                        buf.append(c)
                         j += 2
                         continue
                     break
+                buf.append(sql[j])
                 j += 1
+            yield ("s" if c == "'" else "q"), i, min(j + 1, n), "".join(buf)
             i = j + 1
             continue
         if c == "$" and nx and (nx.isalpha() or nx in "_$" or ord(nx) > 127):
@@ -7638,29 +8811,153 @@ def sql_statements(sql):
             if j < n and sql[j] == "$":                    # $tag$ ... $tag$
                 tag = sql[i:j + 1]
                 k = sql.find(tag, j + 1)
-                i = n if k < 0 else k + len(tag)
+                end = n if k < 0 else k + len(tag)
+                yield "d", i, end, sql[j + 1:n if k < 0 else k]
+                i = end
                 continue
+            yield "p", i, i + 1, c
             i += 1
+            continue
+        if c in "0123456789":                              # número: 1pg_read_file = 1 + pg_read_file, como no PG
+            j = i + 1
+            while j < n and sql[j] in "0123456789.":
+                j += 1
+            yield "n", i, j, sql[i:j]
+            i = j
             continue
         if sql_ident_char(c) and c != "$":
             j = i + 1
             while j < n and sql_ident_char(sql[j]):
                 j += 1
-            w = sql[i:j].upper()
-            if w == "E" and sql[j:j + 1] == "'":          # E'...': \ escapa (inclusive \')
-                k = j + 1
+            w = sql[i:j]
+            if w in ("E", "e") and sql[j:j + 1] == "'":          # E'...': \ escapa (inclusive \')
+                k, buf = j + 1, []
                 while k < n:
                     if sql[k] == "\\":
+                        buf.append(sql[k:k + 2])                 # com a barra: sql_e_unescape decodifica no fim
                         k += 2
                         continue
                     if sql[k] == "'":
                         if sql[k + 1:k + 2] == "'":
+                            buf.append("'")
                             k += 2
                             continue
                         break
+                    buf.append(sql[k])
                     k += 1
+                yield "s", i, min(k + 1, n), sql_e_unescape("".join(buf))
                 i = k + 1
                 continue
+            if w in ("U", "u") and sql[j:j + 2] == '&"':           # U&"\0070g_read_file"
+                k, buf = j + 2, []
+                while k < n:
+                    if sql[k] == '"':
+                        if sql[k + 1:k + 2] == '"':
+                            buf.append('"')
+                            k += 2
+                            continue
+                        break
+                    buf.append(sql[k])
+                    k += 1
+                yield "u", i, min(k + 1, n), "".join(buf)
+                i = k + 1
+                continue
+            yield "w", i, j, w
+            i = j
+            continue
+        yield "p", i, i + 1, c
+        i += 1
+
+
+SQL_E_SIMPLE = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def sql_e_unescape(raw):
+    """I-3 (RT-FINAL2): conteúdo de E'...' decodificado como o PostgreSQL (scan.l, xe*): \\b \\f \\n \\r \\t, \\ooo
+    (octal, 1-3), \\xH[H] (hex, 1-2), \\uXXXX e \\UXXXXXXXX (com par substituto), qualquer outro = o próprio caractere;
+    os bytes de \\ooo/\\xHH formam UTF-8 (a codificação fixa da conexão). Forma que o PG recusaria (byte zero, escape
+    Unicode inválido, UTF-8 inválido) = None: quem compara (set_config) recusa."""
+    out, i, n = bytearray(), 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c != "\\":
+            out += c.encode("utf-8", "surrogatepass")
+            i += 1
+            continue
+        if i + 1 >= n:                                    # E'a\ sem fim (texto truncado): a barra solta some
+            break
+        d = raw[i + 1]
+        m = re.match(r"[0-7]{1,3}", raw[i + 1:i + 4]) if d in "01234567" else (
+            re.match(r"x([0-9A-Fa-f]{1,2})", raw[i + 1:i + 4]) if d == "x" else None)
+        if m:
+            v = int(m.group(0), 8) if d != "x" else int(m.group(1), 16)
+            if v & 0xFF == 0:
+                return None
+            out.append(v & 0xFF)
+            i += 1 + len(m.group(0))
+            continue
+        if d in "uU":
+            size = 4 if d == "u" else 8
+            h = raw[i + 2:i + 2 + size]
+            if len(h) != size or not re.match(r"[0-9A-Fa-f]+$", h):
+                return None
+            v, i = int(h, 16), i + 2 + size
+            if 0xD800 <= v <= 0xDBFF:                     # par substituto: \uD83D\uDE00
+                m = re.match(r"\\u([dD][c-fC-F][0-9A-Fa-f]{2})", raw[i:i + 6])
+                if not m:
+                    return None
+                v, i = 0x10000 + ((v - 0xD800) << 10) + (int(m.group(1), 16) - 0xDC00), i + 6
+            if v == 0 or v > 0x10FFFF or 0xD800 <= v <= 0xDFFF:
+                return None
+            out += chr(v).encode("utf-8")
+            continue
+        out += SQL_E_SIMPLE.get(d, d).encode("utf-8", "surrogatepass")
+        i += 2
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def sql_text_error(sql):
+    """SqlExecError C2017 se o texto tem NUL (em qualquer lugar) ou caractere de controle/fim de linha que não seja
+    \\t ou \\n fora de '...', E'...', "...", U&"..." e $tag$...$tag$ (inclusive em comentários e no CR do CRLF):
+    o PostgreSQL e o nosso léxico poderiam ler o texto de jeitos diferentes. None se livre."""
+    pos = sql.find("\x00")
+    if pos < 0:
+        for t, a, b, _ in sql_scan(sql):
+            if t in "cbpwn":
+                m = SQL_CTRL_RE.search(sql, a, b)
+                if m:
+                    pos = m.start()
+                    break
+    if pos < 0:
+        return None
+    return SqlExecError("C2017", "texto recusado: caractere de controle U+%04X na posição %d fora de literal (só "
+                                 "espaço, tabulação e quebra de linha \\n; troque CRLF por LF)" % (ord(sql[pos]), pos + 1))
+
+
+def sql_statements(sql):
+    """Separa o texto em instruções do nível de cima, como o psql: fora de '...', E'...' (com \\), "...",
+    $tag$...$tag$, -- e /* */ aninhados; ';' só termina a instrução fora de parênteses e de BEGIN ATOMIC ... END
+    (corpo SQL padrão de CREATE FUNCTION/PROCEDURE, PG 14+). Devolve [(início, fim, [até 2 primeiras palavras em
+    maiúsculas])] das instruções não vazias (fim = posição do ';' ou o fim do texto)."""
+    out, n = [], len(sql)
+    start, words, paren, depth = None, [], 0, 0
+    for t, a, _, v in sql_scan(sql):
+        if t in "cb":
+            continue
+        if t == "p" and v == ";" and paren == 0 and depth == 0:
+            if start is not None:
+                out.append((start, a, words[:2]))
+            start, words = None, []
+            continue
+        if start is None:
+            start = a
+        if t == "n":
+            words.append(v)
+        elif t == "w":
+            w = v.upper()
             words.append(w)
             routine = words[0] == "CREATE" and (words[1:2] in (["FUNCTION"], ["PROCEDURE"]) or words[1:4] in (
                 ["OR", "REPLACE", "FUNCTION"], ["OR", "REPLACE", "PROCEDURE"]))
@@ -7671,14 +8968,12 @@ def sql_statements(sql):
                     depth += 1
                 elif w == "END" and depth:
                     depth -= 1
-            i = j
-            continue
-        if c == "(":
+        elif t == "p" and v == "(":
             paren += 1
-        elif c == ")":
+        elif t == "p" and v == ")":
             paren = max(0, paren - 1)
-        i += 1
-    close(n)
+    if start is not None:
+        out.append((start, n, words[:2]))
     return out
 
 
@@ -7690,6 +8985,339 @@ def sql_tx_control(sql):
         if w[:2] == ["PREPARE", "TRANSACTION"]:
             return "PREPARE TRANSACTION"
     return ""
+
+
+# I-1/I-2 (RT-FINAL2): na leitura, no ensaio e no analisar, instrução de manutenção/sessão no nível de cima = C2017.
+# O READ ONLY + ROLLBACK não as desfaz: ANALYZE grava pg_class/pg_statistic no lugar (fica depois do "tudo foi
+# desfeito"), CLUSTER/REINDEX reescrevem com ACCESS EXCLUSIVE até o ROLLBACK, VACUUM/CHECKPOINT agem fora da
+# transação, LOCK segura trava (DoS curto), LOAD lê biblioteca do disco do servidor, LISTEN/NOTIFY/UNLISTEN e DISCARD
+# mexem no estado da sessão do agente e SECURITY LABEL grava catálogo. Nenhuma serve para ensaiar DML nem para ler;
+# manutenção de verdade vai pelo modo comando (assinado + "Autorizo"). EXPLAIN ANALYZE (1ª palavra EXPLAIN) segue.
+SQL_UTILITY_WORDS = frozenset(("ANALYZE", "ANALYSE", "CLUSTER", "REINDEX", "VACUUM", "CHECKPOINT", "LOAD", "LOCK",
+                               "LISTEN", "NOTIFY", "UNLISTEN", "DISCARD"))
+
+
+def sql_utility(sql):
+    """1ª palavra de instrução do nível de cima em SQL_UTILITY_WORDS (ou SECURITY LABEL): a forma ou ''."""
+    for _, _, w in sql_statements(sql):
+        if w[:1] and w[0] in SQL_UTILITY_WORDS:
+            return w[0]
+        if w[:2] == ["SECURITY", "LABEL"]:
+            return "SECURITY LABEL"
+    return ""
+
+
+def sql_utility_error(sql):
+    """SqlExecError C2017 se o texto (leitura/ensaio/analisar) tem instrução de manutenção/sessão; None se livre."""
+    bad = sql_utility(sql)
+    if not bad:
+        return None
+    return SqlExecError("C2017", "%s não é permitido na leitura, no ensaio nem no analisar: deixa efeito fora da "
+                                 "transação (estatística, trava, arquivo ou estado da sessão) que o ROLLBACK não "
+                                 "desfaz; manutenção vai pelo modo comando, com autorização" % bad)
+
+
+# ---- 2.28 rt6: SQL da central sem leitura de arquivo do servidor (SNT-SMC-0006 D1) ----
+# Decisão do usuário 2026-11-27: a IA lê arquivos só pelo canal diag (que bloqueia os segredos de acesso). Pelo SQL
+# (leitura, ensaio, analisar), o PostgreSQL leria qualquer arquivo que o usuário dele alcança, inclusive o .msh/.db do
+# MeshAgent: o agente recusa (C2017) as funções de arquivo, COPY de/para arquivo ou PROGRAM, DO e o SQL vindo de texto
+# (query_to_xml, ts_stat, dblink) — pelo léxico do PostgreSQL: comentários, '...'/E'...', $tag$...$tag$ (corpo
+# relido), "identificador" e U&"\\0070..." decodificados, sem diferenciar maiúsculas, com ou sem esquema (pg_catalog.).
+# Wrapper criado no banco do cliente não é visto por texto: a barreira de verdade é a conexão com papel sem
+# superuser e sem pg_read_server_files (docs/EDITOR_SQL.md §15).
+# rt2b (D1): também toda função que executa SQL vindo de texto (o texto é um literal que o léxico não relê; o nome
+# pode ser montado com 'pg_'||'read_file'): ts_rewrite (2 argumentos), ts_stat, a família *_to_xml* (query/cursor/
+# table/schema/database), crosstab* e connectby (tablefunc), xpath_table (xml2), dblink*, pg_background*. Varredura
+# e por que não é lista de permissão: docs/EDITOR_SQL.md §14.
+SQL_FILE_FUNCS = frozenset((
+    "pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_ls_dir", "pg_logdir_ls", "lo_import",
+    "lo_export", "ts_stat", "ts_rewrite", "connectby", "xpath_table"))
+SQL_FILE_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "query_to_xml", "cursor_to_xml", "table_to_xml",
+                     "schema_to_xml", "database_to_xml", "crosstab", "pg_background")
+# rt7 (D1b): funções com efeito fora da transação que o READ ONLY não barra — mesma lista de _blockedFunctions da
+# central (sql_guard.dart): matar/cancelar sessão, recarregar configuração, girar log, mudar parâmetro, sequências,
+# travas consultivas, large objects que gravam/criam/abrem, WAL e replicação, adminpack, xid. Só como chamada (nome
+# seguido de "("): pg_replication_slots etc. são visões e seguem livres. lo_get e pg_sleep passam.
+SQL_SIDE_FUNCS = frozenset((
+    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "lo_create", "lo_creat", "lo_unlink", "lo_put",
+    "lo_from_bytea", "lo_open", "lowrite", "set_config", "nextval", "setval", "pg_promote",
+    "pg_import_system_collations", "txid_current", "pg_current_xact_id",
+    # rt8 (RT-SMC-0006-r4 §3.2): backup exclusivo (9.6 grava backup_label), estatísticas, log, índices, réplica
+    "pg_start_backup", "pg_stop_backup", "pg_stat_statements_reset", "pg_log_backend_memory_contexts",
+    "gin_clean_pending_list", "brin_desummarize_range"))
+SQL_SIDE_PREFIXES = ("pg_rotate_logfile", "lo_truncate", "pg_advisory", "pg_try_advisory", "pg_switch_",
+                     "pg_create_", "pg_drop_", "pg_logical_", "pg_replication_", "pg_backup_", "pg_stat_reset",
+                     "brin_summarize", "brin_desummarize", "pg_wal_replay_", "pg_xlog_replay_")
+SQL_LEX_DEPTH = 4                                          # corpos $$...$$ dentro de corpos: até 4 níveis
+
+
+def sql_unicode_ident(body):
+    """Conteúdo de U&"..." (escape padrão \\): \\XXXX, \\+XXXXXX e \\\\. Inválido = None."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        if body[i + 1:i + 2] == "\\":
+            out.append("\\")
+            i += 2
+            continue
+        m = re.match(r"\+([0-9A-Fa-f]{6})|([0-9A-Fa-f]{4})", body[i + 1:i + 8])
+        if not m:
+            return None
+        try:
+            out.append(chr(int(m.group(1) or m.group(2), 16)))
+        except (ValueError, OverflowError):
+            return None
+        i += 1 + len(m.group(0))
+    return "".join(out)
+
+
+def sql_skip_blank(sql, i):
+    """Índice do 1º caractere depois de espaços e comentários (--...⏎, /* */ aninhado), como o {whitespace} do PG."""
+    for t, a, _, _ in sql_scan(sql, i):
+        if t not in "cb":
+            return a
+    return len(sql)
+
+
+def sql_lex(sql):
+    """Tokens do texto como o PostgreSQL os vê (sql_scan): [(tipo, valor)], tipo 'w' palavra/identificador
+    (minúsculas, aspas tiradas), 's' literal de texto, 'd' corpo $tag$...$tag$, 'n' número, 'p' pontuação (';' separa
+    instruções), 'x' forma que não sabemos ler com segurança (U&"..." UESCAPE, U&"..." inválido)."""
+    out = []
+    for t, _, b, v in sql_scan(sql):
+        if t in "cb":
+            continue
+        if t == "q":
+            out.append(("w", v.lower()))
+        elif t == "u":
+            name = sql_unicode_ident(v)
+            rest = sql[sql_skip_blank(sql, b):]           # rt2b (D1): UESCAPE também depois de --⏎ e /* */
+            if name is None or rest[:7].upper() == "UESCAPE":
+                out.append(("x", 'U&"..."'))
+            else:
+                out.append(("w", name.lower()))
+        elif t == "w":
+            out.append(("w", v.lower()))
+        else:
+            out.append((t, v))
+    return out
+
+
+def sql_file_access(sql, depth=0):
+    """Leitura/escrita de arquivo do servidor ou SQL vindo de texto no SQL da central (C2017): o nome que denuncia
+    ou ''. Funções (SQL_FILE_FUNCS, SQL_FILE_PREFIXES) em qualquer posição, com ou sem esquema e aspas; DO; COPY com
+    FROM/TO que não seja STDIN/STDOUT (arquivo ou PROGRAM); corpos $tag$...$tag$ relidos (até SQL_LEX_DEPTH)."""
+    toks = sql_lex(sql)
+    first = True
+    for k, (t, v) in enumerate(toks):
+        if t == "x":
+            return v
+        if t == "d" and depth < SQL_LEX_DEPTH:
+            bad = sql_file_access(v, depth + 1)
+            if bad:
+                return bad
+        if t == "p" and v == ";":
+            first = True
+            continue
+        if t != "w":
+            if t != "p" or v != "(":
+                first = False
+            continue
+        if v in SQL_FILE_FUNCS or v.startswith(SQL_FILE_PREFIXES):
+            return v
+        if (v in SQL_SIDE_FUNCS or v.startswith(SQL_SIDE_PREFIXES)) and toks[k + 1:k + 2] == [("p", "(")]:
+            return v
+        if v == "uescape":                                # rt2b (D1): UESCAPE solto = forma que não lemos
+            return 'U&"..." UESCAPE'
+        if first and v == "do":
+            return "DO"
+        if first and v == "copy":                         # COPY ... FROM/TO <arquivo|PROGRAM>: só STDIN/STDOUT passam
+            lvl, kw = 0, None
+            for j in range(k + 1, len(toks)):
+                t2, v2 = toks[j]
+                if t2 == "p":
+                    lvl += 1 if v2 == "(" else -1 if v2 == ")" else 0
+                    if v2 == ";" and lvl <= 0:
+                        break
+                elif t2 == "w" and lvl <= 0 and v2 in ("from", "to"):
+                    kw = j
+                    break
+            nxt = toks[kw + 1] if kw is not None and kw + 1 < len(toks) else None
+            if not (nxt and nxt[0] == "w" and nxt[1] in ("stdin", "stdout")):
+                return "COPY"
+        first = False
+    return ""
+
+
+# rt8 (RT-SMC-0006-r4 §3.1): o texto da central não muda a característica da transação (nenhum modo precisa: o
+# agente abre READ ONLY ou READ WRITE conforme o modo). SET [LOCAL|SESSION] TRANSACTION, SET SESSION CHARACTERISTICS,
+# SET/RESET destes parâmetros (inclusive em ALTER ... SET/RESET e em corpos $tag$) e set_config com um deles ou com
+# nome que não seja literal simples = C2017, em todos os modos.
+SQL_TX_GUCS = frozenset(("transaction_read_only", "default_transaction_read_only", "transaction_isolation",
+                         "default_transaction_isolation", "transaction_deferrable", "default_transaction_deferrable"))
+# sec-ensaio3 (2.28): a codificação da conexão também não muda pelo texto. O agente abre com client_encoding = UTF8
+# e manda o texto em UTF-8; com SJIS/BIG5/GBK/GB18030/UHC o 2º byte de um caractere pode ser '\' ou "'" e o PG
+# fecharia o literal noutro lugar que o léxico (SELECT E'Ł\'; COMMIT; ...). SET/RESET client_encoding, SET NAMES,
+# set_config('client_encoding', ...), UPDATE pg_settings e \encoding (do psql) = C2017 em todos os modos. 2ª variante
+# do auditor: standard_conforming_strings = off na 1ª instrução muda a leitura de '\' na 2ª; backslash_quote e
+# escape_string_warning também mexem no léxico. Os que o servidor anuncia (ParameterStatus) o PgConn confere.
+SQL_ENC_GUCS = frozenset(("client_encoding", "standard_conforming_strings", "backslash_quote", "escape_string_warning"))
+# Leitura, ensaio e analisar: SET/RESET só destes parâmetros (lista de PERMISSÃO; o resto = C2017). O mínimo útil
+# para consultar e comparar planos: caminho de busca, memória/tempo, formato de data/hora/número e o planejador.
+SQL_SET_ALLOWED = frozenset((
+    "search_path", "work_mem", "statement_timeout", "lock_timeout", "datestyle", "timezone", "intervalstyle",
+    "extra_float_digits", "bytea_output", "lc_monetary", "lc_numeric", "lc_time", "random_page_cost",
+    "seq_page_cost", "cpu_tuple_cost", "cpu_index_tuple_cost", "cpu_operator_cost", "effective_cache_size",
+    "join_collapse_limit", "from_collapse_limit", "geqo", "geqo_threshold", "constraint_exclusion",
+    "max_parallel_workers_per_gather", "parallel_setup_cost", "parallel_tuple_cost", "jit",
+    "default_statistics_target", "cursor_tuple_fraction", "plan_cache_mode"))
+SQL_SET_ALLOWED_PREFIX = ("enable_",)              # enable_seqscan, enable_hashjoin, ... (planejador)
+
+
+def sql_tx_mode(sql, depth=0):
+    """Mudança da característica da transação no texto (rt8): a forma que denuncia ou ''.
+    D-A1 (2.28): num banco de 1 byte com locale turco o PG faz tolower() byte a byte nos nomes sem aspas e
+    `SET transactİon_read_only = off` vira transaction_read_only: nome de parâmetro sem aspas com caractere fora do
+    ASCII depois de SET/RESET (em qualquer lugar, inclusive em ALTER ... SET, CREATE FUNCTION ... SET e corpos
+    $tag$; só o SET do UPDATE (até 9 trechos depois do UPDATE) segue livre para coluna acentuada) e 1º argumento de
+    set_config com caractere fora do ASCII também são recusados."""
+    toks = sql_lex(sql)
+    raw = [t == "w" and any(ord(c) > 127 for c in v) for t, _, _, v in sql_scan(sql) if t not in "cb"]
+    first, upd = True, -99
+    for k, (t, v) in enumerate(toks):
+        if t == "d" and depth < SQL_LEX_DEPTH:
+            bad = sql_tx_mode(v, depth + 1)
+            if bad:
+                return bad
+        if t == "p" and v == ";":
+            first, upd = True, -99
+            continue
+        if t != "w":
+            first = False
+            continue
+        if v == "update":
+            upd = k
+        nxt = [x[1] if x[0] == "w" else None for x in toks[k + 1:k + 4]] + [None, None, None]
+        if v in ("set", "reset"):
+            j = 1 if nxt[0] in ("local", "session") else 0
+            if v == "set" and first and nxt[j] == "transaction":
+                return "SET TRANSACTION"
+            if v == "set" and first and nxt[0] == "session" and nxt[1] == "characteristics":
+                return "SET SESSION CHARACTERISTICS"
+            if nxt[j] in SQL_TX_GUCS or nxt[j] in SQL_ENC_GUCS:
+                return "%s %s" % (v.upper(), nxt[j])
+            if v == "set" and nxt[j] == "names":
+                return "SET NAMES"
+            if v == "reset" and nxt[0] == "all":
+                return "RESET ALL"
+            if k + 1 + j < len(raw) and raw[k + 1 + j] and not (v == "set" and k - upd <= 9):
+                return "%s %s (nome não ASCII sem aspas)" % (v.upper(), nxt[j])
+        if v == "set_config" and toks[k + 1:k + 2] == [("p", "(")]:
+            arg = toks[k + 2:k + 4]
+            # I-3: o nome de E'...' já vem decodificado (sql_e_unescape; None = forma que não lemos); U&'...' (Unicode
+            # com escapes) não é literal simples para o léxico (U, &, '...') e cai no "nome que não é literal" acima
+            if len(arg) < 2 or arg[0][0] != "s" or not isinstance(arg[0][1], str) or arg[1] != ("p", ",") \
+                    or arg[0][1].strip().lower() in SQL_TX_GUCS or any(ord(c) > 127 for c in arg[0][1]):
+                return "set_config"
+            if arg[0][1].strip().lower() in SQL_ENC_GUCS:
+                return "set_config client_encoding"
+        if v == "pg_settings" and upd >= 0 and k - upd <= 4:      # UPDATE [ONLY] [pg_catalog.]pg_settings = set_config
+            return "UPDATE pg_settings"
+        if v == "encoding" and k and toks[k - 1] == ("p", "\\"):
+            return "\\encoding"
+        first = False
+    return ""
+
+
+def sql_set_outside(sql, depth=0):
+    """sec-ensaio3 (2.28): SET/RESET de parâmetro fora da lista de permissão (SQL_SET_ALLOWED) no texto de leitura,
+    ensaio ou analisar: a forma que denuncia ou ''. SET do UPDATE (até 9 trechos depois do UPDATE/DO UPDATE) não é
+    parâmetro; SET TIME ZONE = timezone; corpos $tag$ relidos."""
+    toks = sql_lex(sql)
+    upd = -99
+    for k, (t, v) in enumerate(toks):
+        if t == "d" and depth < SQL_LEX_DEPTH:
+            bad = sql_set_outside(v, depth + 1)
+            if bad:
+                return bad
+        if t == "p" and v == ";":
+            upd = -99
+            continue
+        if t != "w":
+            continue
+        if v == "update":
+            upd = k
+        if v not in ("set", "reset") or (v == "set" and k - upd <= 9):
+            continue
+        nxt = [x[1] if x[0] == "w" else None for x in toks[k + 1:k + 4]] + [None, None, None]
+        j = 1 if nxt[0] in ("local", "session") and nxt[1] not in (None, "authorization", "characteristics") else 0
+        name = nxt[j]
+        if name == "time" and nxt[j + 1] == "zone":
+            name = "timezone"
+        if name is None or not (name in SQL_SET_ALLOWED or name.startswith(SQL_SET_ALLOWED_PREFIX)):
+            return "%s %s" % (v.upper(), name or "?")
+    return ""
+
+
+def sql_set_error(sql):
+    """SqlExecError C2017 se o texto (leitura/ensaio/analisar) muda parâmetro fora da lista de permissão."""
+    bad = sql_set_outside(sql)
+    if not bad:
+        return None
+    return SqlExecError("C2017", "parâmetro fora da lista permitida na leitura, no ensaio e no analisar (%s): só "
+                                 "search_path, work_mem, statement_timeout, lock_timeout, DateStyle, TimeZone, "
+                                 "formatos e parâmetros do planejador (enable_*, *_cost...)" % bad)
+
+
+def sql_tx_mode_error(sql):
+    """SqlExecError C2017 se o texto muda a característica da transação (sql_tx_mode); None se livre."""
+    bad = sql_tx_mode(sql)
+    if not bad:
+        return None
+    if any(w in bad for w in ("encoding", "NAMES", "pg_settings", "conforming", "backslash", "escape_string")):
+        return SqlExecError("C2017", "o texto não pode mudar como a conexão lê o SQL (%s): o agente fixa "
+                                     "client_encoding = UTF8 e standard_conforming_strings = on" % bad)
+    return SqlExecError("C2017", "o texto não pode mudar a característica da transação (%s): o editor já abre a "
+                                 "transação no modo certo (só leitura no ensaio e na leitura)" % bad)
+
+
+def sql_nonascii_call(sql, depth=0):
+    """rt8 (RT-SMC-0006-r4 §2.1): nome sem aspas com caractere fora do ASCII chamado como função (seguido de "(",
+    mesmo com comentário no meio). Num banco de 1 byte com locale turco o PG faz tolower() byte a byte e
+    pg_read_fİle vira pg_read_file. Só chamadas: apelidos e colunas com acento (AS descrição) seguem livres."""
+    toks = [(t, v) for t, _, _, v in sql_scan(sql) if t not in "cb"]
+    for k, (t, v) in enumerate(toks):
+        if t == "d" and depth < SQL_LEX_DEPTH:
+            bad = sql_nonascii_call(v, depth + 1)
+            if bad:
+                return bad
+        if t == "w" and toks[k + 1:k + 2] == [("p", "(")] and any(ord(c) > 127 for c in v):
+            return v
+    return ""
+
+
+def sql_file_error(sql):
+    """SqlExecError C2017 se o texto tem caractere de controle fora de literal (sql_text_error), lê arquivo do
+    servidor, chama função com efeito fora da transação (sql_file_access) ou chama função com nome não ASCII sem
+    aspas (sql_nonascii_call); None se livre."""
+    bad = sql_text_error(sql) or sql_file_access(sql)
+    if not bad:
+        name = sql_nonascii_call(sql)
+        if name:
+            return SqlExecError("C2017", "chamada de função com nome não ASCII sem aspas (%s): escreva o nome entre "
+                                         "aspas duplas" % name)
+        return None
+    if isinstance(bad, SqlExecError):
+        return bad
+    if bad in SQL_SIDE_FUNCS or bad.startswith(SQL_SIDE_PREFIXES):
+        return SqlExecError("C2017", "função com efeito fora da transação não é permitida na leitura, no ensaio nem "
+                                     "no analisar (%s)" % bad)
+    return SqlExecError("C2017", "o SQL da central não lê nem grava arquivos do servidor (%s): para ler arquivos use o "
+                                 "canal de diagnóstico (c2_servidor_arquivos), que protege os segredos de acesso" % bad)
 
 
 def sql_stmt_index(sql, position):
@@ -7724,6 +9352,143 @@ def sql_affected(tags):
     return n
 
 
+# ---- 2.28 b ----
+# Canal de diagnóstico (modo "diag", docs/DIAGNOSTICO.md) e modos comando/analisar (docs/EDITOR_SQL.md §12-§13).
+SQL_WRITE_SIG_HEAD_V2 = "c2-sql-write-v2"
+SQL_WRITE_MODOS = ("escrita", "comando", "analisar")   # modos autorizados (hello_ok.escrita_modos)
+SQL_CMD_TIMEOUT_MAX = 21600        # s: timeout_s máximo do modo comando (VACUUM, CREATE INDEX CONCURRENTLY...)
+SQL_ANALYZE_TIMEOUT_DEFAULT = 60   # s: timeout_s padrão do modo analisar
+SQL_ANALYZE_ROWS = 2000            # linhas do plano no modo analisar
+DIAG_SIG_HEAD = "c2-diag-v1"
+DIAG_ARGS_MAX = 16384              # bytes de args serializado
+DIAG_MAX_BYTES = 256 << 20         # orçamento de leitura por chamada (agent_config.diag.max_bytes só reduz)
+DIAG_MAX_S = 30                    # s por chamada (agent_config.diag.max_s só reduz)
+DIAG_FLUSH_S = 1.0                 # s: linhas acumuladas saem pelo menos nesse intervalo
+DIAG_TEXT_OID = 25                 # colunas do diag: todas text (valores JSON nativos nas linhas)
+DIAG_PLATFORM = "windows" if IS_WINDOWS else "linux"
+CIC_RE = re.compile(r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?'
+                    r'("(?:[^"]|"")+"|[A-Za-z_\x80-￿][A-Za-z0-9_$\x80-￿]*)\s+ON\s+(?:ONLY\s+)?'
+                    r'((?:"(?:[^"]|"")+"|[A-Za-z_\x80-￿][A-Za-z0-9_$\x80-￿]*)'
+                    r'(?:\.(?:"(?:[^"]|"")+"|[A-Za-z_\x80-￿][A-Za-z0-9_$\x80-￿]*))?)', re.I)
+CIC_Q = ("SELECT n.nspname, c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT i.indisvalid AND c.relname = $1 "
+         "AND i.indrelid = $2::regclass")
+
+
+class DiagErro(Exception):
+    """Erro de uma op de diagnóstico (codigo = erro.sqlstate do contrato: C2020-C2028, C2010...)."""
+
+    def __init__(self, codigo, msg=""):
+        super().__init__(codigo, msg)                     # código em args[0] (as ops das outras frentes leem assim)
+        self.codigo, self.msg = codigo, msg
+
+    def __str__(self):
+        return self.msg or self.codigo
+
+
+def sql_write_canon_v2(modo, sid, exec_id, wid, at, timeout_s, lock_timeout_s, by, sql_sha256):
+    """Texto assinado c2-sql-write-v2 (§12.2): como o v1 com o modo na 2ª linha."""
+    return "\n".join((SQL_WRITE_SIG_HEAD_V2, modo, sid, exec_id, wid, "%d" % at, "%d" % timeout_s,
+                      "%d" % lock_timeout_s, by, sql_sha256)).encode("utf-8")
+
+
+def diag_args_canon(args):
+    """JSON canônico dos args (DIAGNOSTICO.md §3): chaves ordenadas, sem espaços, sem escapar não-ASCII."""
+    return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def diag_canon(sid, exec_id, op, at, by, args):
+    h = hashlib.sha256(diag_args_canon(args).encode("utf-8")).hexdigest()
+    return "\n".join((DIAG_SIG_HEAD, sid, exec_id, op, "%d" % at, by, h)).encode("utf-8")
+
+
+def diag_sig(key, sid, exec_id, op, at, by, args):
+    return hmac.new(key, diag_canon(sid, exec_id, op, at, by, args), hashlib.sha256).hexdigest()
+
+
+def diag_value_ok(v, depth=0):
+    """Só textos (sem caracteres de controle), inteiros, booleanos, null, listas e objetos desses."""
+    if depth > 16:
+        return False
+    if v is None or isinstance(v, bool) or is_int(v):
+        return True
+    if isinstance(v, str):
+        return not any(ord(c) < 32 or ord(c) == 127 for c in v)
+    if isinstance(v, list):
+        return all(diag_value_ok(x, depth + 1) for x in v)
+    if isinstance(v, dict):
+        return all(diag_value_ok(k, depth + 1) and diag_value_ok(x, depth + 1) for k, x in v.items())
+    return False                                       # float e o resto
+
+
+def diag_ops():
+    """Registro das ops: junta todos os globais DIAG_OPS_* (um por frente) -> {op: (função, meta)}. meta:
+    assina (c2-diag-v1), banco (precisa do PostgreSQL: C2028 sem ele), plataformas, colunas (lista fixa do quadro
+    colunas). Ocupado (C2027: uma buscar por vez, 10 s entre chamadas de SO) fica nas próprias ops."""
+    out = {}
+    g = globals()
+    for name in sorted(k for k in g if k.startswith("DIAG_OPS_")):
+        reg = g[name]
+        if isinstance(reg, dict):
+            for op, v in reg.items():
+                if isinstance(op, str) and isinstance(v, tuple) and len(v) == 2 and callable(v[0]):
+                    meta = dict(v[1] or {})
+                    if DIAG_PLATFORM in meta.get("plataformas", ("linux", "windows")):   # mesma op por plataforma
+                        out.setdefault(op, (v[0], meta))                                # (SO_LINUX/SO_WINDOWS)
+    return out
+
+
+def diag_ops_here():
+    """Ops oferecidas nesta plataforma (hello_ok.diag_ops), em ordem alfabética."""
+    return sorted(diag_ops())
+
+
+class DiagCtx:
+    """Contexto de uma op (DIAGNOSTICO.md §4): sid, by, exec_id, cancelado(), prazo (monotonic), orcamento_bytes,
+    pacer (Pacer a DIAG_RATE, um por chamada: o DiagBudget soma nele os bytes lidos), espera_disco() (espera a pressão
+    de E/S baixar; False = cancelada/prazo), db_cfg (conexão do DbAgent ou None), banco (o PostgreSQL respondeu na
+    abertura), windows, base (pasta do agente), sync_dir, report (relatório local), db (DbAgent). emit(linha) devolve
+    False = cancelada ou sem crédito (a op deve parar)."""
+
+    def __init__(self, s, e, max_bytes, max_s):
+        ed = s.ed
+        self.sid, self.by, self.exec_id = ed.sid, s.by, e.id
+        self.prazo = time.monotonic() + max_s
+        self.orcamento_bytes, self.max_s = max_bytes, max_s
+        self.db = ed.db
+        self.db_cfg = dict(ed.db.cfg) if getattr(ed.db, "cfg", None) else None
+        self.banco = s.banco_ok
+        self.windows = IS_WINDOWS
+        self.base, self.sync_dir = ed.cloud.base, ed.cloud.dir
+        self.report = getattr(ed.cloud, "log", None)     # caminho do relatório local (ops relatorio/bloqueios)
+        self.pacer = Pacer(DIAG_RATE)                    # 2.28.1: atributo (era método e o DiagBudget chamava .add)
+        self._e = e
+
+    def cancelado(self):
+        return self._e.cancelled
+
+    def espera_disco(self):
+        while (io_pressure() or 0.0) > PSI_BUSY:          # None = sem PSI (kernel antigo, Windows)
+            if self.cancelado() or time.monotonic() >= self.prazo:
+                return False
+            time.sleep(0.5)
+        return not self.cancelado()
+
+
+def sql_qident(name):
+    return name if re.match(r"^[a-z_][a-z0-9_$]*$", name) else '"%s"' % name.replace('"', '""')
+
+
+def sql_cic_target(sql):
+    """CREATE INDEX CONCURRENTLY: (nome do índice sem aspas, tabela como escrita) ou None."""
+    m = CIC_RE.match(sql)
+    if not m:
+        return None
+    n = m.group(1)
+    n = n[1:-1].replace('""', '"') if n.startswith('"') else n.lower()
+    return n, m.group(2)
+
+
 class SqlExec:
     def __init__(self, exec_id, d):
         self.id, self.d = exec_id, d
@@ -7733,7 +9498,30 @@ class SqlExec:
         self.posicao = self.detalhe = self.dica = None                # do ErrorResponse (escrita/ensaio)
         self.rows = self.batches = self.raw = self.sent = 0
         self.thread = None
+        self.efeito = None                # comando (2.28): aplicado | nenhum | parcial | incerto
         self.final = None                 # estado final, já valendo antes do fim/erro sair (estado_resp sem corrida)
+        self.origem = {"tipo": "desconhecida"}   # 2.28: de onde veio o exec (sql_origem), vai na auditoria
+
+
+def sql_origem(v):
+    """exec.origem (2.28, EDITOR_SQL.md §5.3) → o que vai em sql_audit.origem. Ausente = {"tipo": "desconhecida"}
+    (central antiga); fora do formato (não é mapa, tipo fora de SQL_ORIGEM_TIPOS, cliente que não é texto) =
+    {"tipo": "invalida"} — a execução segue, a origem só informa. cliente só com mcp (fora dele é descartado), sem
+    caracteres de controle/formatação, espaços colapsados, até SQL_ORIGEM_CLIENTE; vazio = sem cliente."""
+    if v is None:
+        return {"tipo": "desconhecida"}
+    if not isinstance(v, dict) or v.get("tipo") not in SQL_ORIGEM_TIPOS:
+        return {"tipo": "invalida"}
+    o, c = {"tipo": v["tipo"]}, v.get("cliente")
+    if v["tipo"] != "mcp" or c is None:
+        return o
+    if not isinstance(c, str):
+        return {"tipo": "invalida"}
+    c = clip(" ".join("".join(ch for ch in c if unicodedata.category(ch) not in ("Cc", "Cf")).split()),
+             SQL_ORIGEM_CLIENTE)
+    if c:
+        o["cliente"] = c
+    return o
 
 
 class SqlSession:
@@ -7757,6 +9545,7 @@ class SqlSession:
         self.announced = ""
         self.frames = iter(())
         self.dialing = None               # SqlTcp da tentativa em curso (end() interrompe a espera do 101)
+        self.banco_ok, self.banco_err = True, ""    # 2.28: PostgreSQL fora na abertura = sessão só diagnóstico
 
     # ---- ciclo de vida ----
     def run(self):
@@ -7782,8 +9571,8 @@ class SqlSession:
         if self.tcp is not None:
             self.tcp.finish(2.0)                          # erro/despedida já na fila saem; libera quem espera a fila
         for e in execs:
-            if e.thread is not None:
-                e.thread.join(5 if not e.committing else 60)
+            if e.thread is not None:                      # comando (2.28): segue sozinho até o fim (não espera)
+                e.thread.join(0.2 if e.d.get("modo") == "comando" else 5 if not e.committing else 60)
         with self.mx:
             pool, self.pool = self.pool, []
         for pg in pool:
@@ -7833,7 +9622,7 @@ class SqlSession:
             return
         with self.mx:
             busy = bool(self.execs)
-            writing = any(e.d.get("modo") == "escrita" for e in self.execs.values())
+            writing = any(e.d.get("modo") in SQL_WRITE_MODOS for e in self.execs.values())
         if now - self.last_rx > SQL_DEAD_S:
             self.kill("morto")
         elif not busy and now - self.last_act > SQL_IDLE_S:
@@ -7902,16 +9691,30 @@ class SqlSession:
         if not is_int(proto) or proto < 1:
             self.err(None, "08P01", "versão de protocolo não suportada")
             raise SqlClosed("hello com proto inválido", "sem_hello")
+        diag_on = self.ed.ident.sync_cfg().get("diag", True)
+        version = None
         try:
             pg = self.pg_get()
+            version = pg.server_version
+            self.pg_put(pg)
         except DbError as e:
-            self.err(None, e.sqlstate or "08001", "sem conexão com o PostgreSQL: %s" % e)
-            raise SqlClosed("sem conexão com o PostgreSQL (%s)" % e, "sem_banco")
-        version = pg.server_version
-        self.pg_put(pg)
+            if not (diag_on and h.get("diag") == 1):
+                self.err(None, e.sqlstate or "08001", "sem conexão com o PostgreSQL: %s" % e)
+                raise SqlClosed("sem conexão com o PostgreSQL (%s)" % e, "sem_banco")
+            self.banco_ok, self.banco_err = False, clip("sem conexão com o PostgreSQL: %s" % e, 300)
         key, why = self.ed.write_status()
-        self.send(SQL_A_HELLO_OK, dict({"escrita": 1} if key is not None else {"escrita_motivo": why}, **{
-            "proto": min(proto, SQL_PROTO), "agente": VERSION, "sess": self.sess, "pg_version": clip(version, 128),
+        extra = {"escrita": 1, "escrita_modos": list(SQL_WRITE_MODOS)} if key is not None else {"escrita_motivo": why}
+        if diag_on:                                       # 2.28: canal de diagnóstico (docs/DIAGNOSTICO.md §1)
+            extra.update(diag=1, diag_ops=diag_ops_here(), banco={"ok": True} if self.banco_ok else {
+                "ok": False, "erro": self.banco_err})
+            if read_catkey(self.ed.db.key_path) is not None:
+                extra["diag_assina"] = 1
+        else:
+            extra["diag_motivo"] = "desligado"
+        if version is not None:
+            extra["pg_version"] = clip(version, 128)
+        self.send(SQL_A_HELLO_OK, dict(extra, **{
+            "proto": min(proto, SQL_PROTO), "agente": VERSION, "sess": self.sess,
             "nivel": "leitura", "formatos": ["pg", "json"], "formato": self.fmt, "tls": tls.version(),
             "limites": {"consultas": SQL_MAX_EXECS, "consultas_agente": SQL_MAX_EXECS_AGENT,
                         "sql_bytes": SQL_SQL_MAX, "params": SQL_PARAMS_MAX, "lote_max": SQL_BATCH_MAX,
@@ -8015,19 +9818,30 @@ class SqlSession:
     # ---- execuções ----
     def start_exec(self, d):
         eid = d.get("exec_id")
-        if d.get("modo") in ("ensaio", "escrita"):
+        self.frame_origem = sql_origem(d.get("origem"))   # take_slot copia para a execução (todos os modos)
+        if d.get("modo") == "diag":
+            return self.start_diag(d)
+        if not self.banco_ok:                             # 2.28: sessão só diagnóstico (PostgreSQL fora)
+            return self.err(eid if isinstance(eid, str) else None, "08001", "sem conexão com o PostgreSQL: sessão "
+                            "só de diagnóstico (%s)" % self.banco_err)
+        if d.get("modo") in ("ensaio",) + SQL_WRITE_MODOS:
             return self.start_write(d, d["modo"])
         if not isinstance(eid, str) or not SQL_ID_RE.match(eid):
             return self.err(eid if isinstance(eid, str) else None, "C2003",
                             "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
         try:
             if d.get("modo", "leitura") != "leitura":
-                raise SqlExecError("25006", "modo %r não suportado (leitura, ensaio ou escrita)" % d.get("modo"))
+                raise SqlExecError("25006", "modo %r não suportado (leitura, ensaio, escrita, comando, analisar ou "
+                                            "diag)" % d.get("modo"))
             sql = d.get("sql")
             if not isinstance(sql, str) or not sql.strip():
                 raise SqlExecError("C2003", "sql vazio")
             if len(sql.encode("utf-8")) > SQL_SQL_MAX:
                 raise SqlExecError("54000", "sql maior que %d KB" % (SQL_SQL_MAX // 1024))
+            bad = (sql_file_error(sql) or sql_tx_mode_error(sql) or sql_set_error(sql)   # rt6 / rt8 / sec-ensaio3
+                   or sql_utility_error(sql))                                            # RT-FINAL2 I-1/I-2
+            if bad is not None:
+                raise bad
             params = d.get("params") or []
             if not isinstance(params, list) or len(params) > SQL_PARAMS_MAX or not all(
                     v is None or isinstance(v, str) for v in params):
@@ -8040,9 +9854,11 @@ class SqlSession:
                        "lote": sql_int(d.get("lote_linhas"), 1, SQL_BATCH_MAX, SQL_BATCH_DEFAULT),
                        "credito": min(SQL_CREDIT_MAX, sql_int(d.get("credito_bytes"), 0, 2 ** 53, 1 << 20)),
                        "timeout": sql_int(d.get("timeout_s"), 1, SQL_STMT_MAX, SQL_STMT_DEFAULT),
-                       "max": sql_int(d.get("max_linhas"), 0, 2 ** 31 - 1, 0)}
+                       "max": sql_int(d.get("max_linhas"), 0, 2 ** 31 - 1, 0),
+                       "lock": sql_int(d.get("lock_timeout_s"), 1, SQL_LOCK_MAX, None)}       # 2.28: opcional
             except ValueError:
-                raise SqlExecError("C2003", "zlib, lote_linhas, credito_bytes, timeout_s ou max_linhas fora dos limites")
+                raise SqlExecError("C2003", "zlib, lote_linhas, credito_bytes, timeout_s, max_linhas ou lock_timeout_s "
+                                            "fora dos limites")
             if self.ed.exec_known(eid):
                 raise SqlExecError("C2001", "exec_id já recebido: nada foi reexecutado")
         except SqlExecError as e:
@@ -8061,6 +9877,7 @@ class SqlSession:
                     e = None
                 else:
                     e = self.execs[eid] = SqlExec(eid, d)
+                    e.origem = getattr(self, "frame_origem", None) or e.origem
                     self.nexec += 1
         if e is None:
             self.err(eid, "53400", "execuções simultâneas demais (máximo %d por sessão, %d no agente)" % (
@@ -8080,11 +9897,16 @@ class SqlSession:
     def start_write(self, d, modo):
         """Valida na ordem do contrato (§11.3) antes de tocar no banco: chave/sync.sql_write (C2010), campos
         (C2003), tamanho (54000), at (C2012), hash e assinatura (C2011), exec_id já visto (C2001), controle de
-        transação no texto (C2013). Ensaio: só chave, campos, tamanho, exec_id e controle de transação."""
-        write = modo == "escrita"
+        transação no texto (C2013). Ensaio: só chave, campos, tamanho, exec_id e controle de transação.
+        2.28: comando (§12, C2015 com mais de uma instrução) e analisar (§13, C2016 sem EXPLAIN) exigem o
+        c2-sql-write-v2; a escrita aceita o v1 ou o v2."""
+        write = modo in SQL_WRITE_MODOS                   # autorizado (assinado); ensaio não
+        cmd = modo == "comando"
         eid = d.get("exec_id")
         eid_s = eid if isinstance(eid, str) and SQL_ID_RE.match(eid) else None
         sql, wid = d.get("sql"), d.get("wid")
+        rb = {"rollback": False, "efeito": "nenhum"} if cmd else {"rollback": True}
+        opt = {}
         try:
             key, why = self.ed.write_status()
             if key is None:
@@ -8094,12 +9916,27 @@ class SqlSession:
                 raise SqlExecError("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
             if not isinstance(sql, str) or not sql.strip() or "\0" in sql:
                 raise SqlExecError("C2003", "sql vazio ou com caractere nulo")
+            tmax = SQL_CMD_TIMEOUT_MAX if cmd else SQL_WRITE_TIMEOUT_MAX
             try:
-                timeout = sql_int(d.get("timeout_s"), 1, SQL_WRITE_TIMEOUT_MAX, SQL_STMT_DEFAULT)
+                timeout = sql_int(d.get("timeout_s"), 1, tmax, SQL_ANALYZE_TIMEOUT_DEFAULT if modo == "analisar"
+                                  else SQL_STMT_DEFAULT)
                 lock = sql_int(d.get("lock_timeout_s"), 1, SQL_LOCK_MAX, SQL_LOCK_DEFAULT)
             except ValueError:
                 raise SqlExecError("C2003", "timeout_s (1-%d) ou lock_timeout_s (1-%d) fora dos limites"
-                                   % (SQL_WRITE_TIMEOUT_MAX, SQL_LOCK_MAX))
+                                   % (tmax, SQL_LOCK_MAX))
+            if modo == "analisar":
+                if d.get("params"):
+                    raise SqlExecError("C2003", "analisar não aceita params (o que roda é só o texto assinado)")
+                fmt = d.get("formato", self.fmt)
+                try:
+                    if fmt not in ("pg", "json"):
+                        raise ValueError
+                    opt = {"zlib": sql_int(d.get("zlib"), 0, 9, SQL_ZLIB_DEFAULT),
+                           "lote": sql_int(d.get("lote_linhas"), 1, SQL_BATCH_MAX, SQL_BATCH_DEFAULT),
+                           "credito": min(SQL_CREDIT_MAX, sql_int(d.get("credito_bytes"), 0, 2 ** 53, 1 << 20)),
+                           "max": SQL_ANALYZE_ROWS, "fmt": fmt}
+                except ValueError:
+                    raise SqlExecError("C2003", "formato, zlib, lote_linhas ou credito_bytes fora dos limites")
             at, h, sig = d.get("at"), d.get("sql_sha256"), d.get("sig")
             if write and not (isinstance(wid, str) and SQL_ID_RE.match(wid) and is_int(at) and at > 0
                               and isinstance(h, str) and SQL_HEX64_RE.match(h)
@@ -8112,26 +9949,48 @@ class SqlSession:
                     raise SqlExecError("C2012", "autorização vencida (mais de %d min): autorize de novo"
                                        % (SQL_WRITE_SKEW // 60))
                 real = hashlib.sha256(sql.encode("utf-8")).hexdigest()
-                good = sql_write_sig(key, self.ed.sid, eid, wid, at, timeout, lock, self.by, h)
-                ok_h, ok_s = hmac.compare_digest(real, h), hmac.compare_digest(good, sig)
+                v2 = hmac.new(key, sql_write_canon_v2(modo, self.ed.sid, eid, wid, at, timeout, lock, self.by, h),
+                              hashlib.sha256).hexdigest()
+                ok_s = hmac.compare_digest(v2, sig)
+                if modo == "escrita" and not ok_s:        # a central 1.5 manda v1 na escrita (agentes 2.23-2.27)
+                    ok_s = hmac.compare_digest(sql_write_sig(key, self.ed.sid, eid, wid, at, timeout, lock, self.by,
+                                                             h), sig)
+                ok_h = hmac.compare_digest(real, h)
                 if not (ok_h and ok_s):
                     raise SqlExecError("C2011", "autorização inválida (%s não confere)"
                                        % ("hash do texto" if not ok_h else "assinatura"))
             if self.ed.exec_known(eid) or (write and self.ed.write_seen(eid)):
                 raise SqlExecError("C2001", "exec_id já recebido: nada foi reexecutado")
+            bad = sql_text_error(sql) or sql_tx_mode_error(sql)   # rt7 (D1) / rt8: em todo modo
+            if bad is not None:
+                raise bad
+            if modo in ("ensaio", "analisar"):           # rt6 (D1): leitura/EXPLAIN não tocam arquivo do servidor
+                bad = (sql_file_error(sql) or sql_set_error(sql)   # sec-ensaio3: SET só da lista de permissão
+                       or sql_utility_error(sql))                   # RT-FINAL2 I-1/I-2: ANALYZE, LOCK, VACUUM...
+                if bad is not None:
+                    raise bad
             bad = sql_tx_control(sql)
             if bad:
                 raise SqlExecError("C2013", "retire START TRANSACTION/COMMIT do texto: o editor já executa tudo "
                                             "numa transação (%s encontrado)" % bad)
+            stmts = sql_statements(sql) if modo in ("comando", "analisar") else []
+            if len(stmts) > 1:
+                raise SqlExecError("C2015", "um comando por vez: o texto tem %d instruções" % len(stmts))
+            if modo == "analisar" and (not stmts or stmts[0][2][:1] != ["EXPLAIN"]):
+                raise SqlExecError("C2016", "o modo analisar só executa EXPLAIN (o texto precisa começar por EXPLAIN)")
+            if cmd and not stmts:
+                raise SqlExecError("C2003", "sql sem instrução")
         except SqlExecError as x:
             if write:
                 self.ed.audit_line({"ev": "escrita_recusada", "sess": self.sess, "by": self.by, "exec_id": eid_s,
-                                    "wid": wid if isinstance(wid, str) else None, "sqlstate": x.sqlstate,
-                                    "error": str(x)})
-            return self.err(eid_s, x.sqlstate, str(x), rollback=True)
-        o = {"modo": modo, "sql": sql, "params": [], "timeout": timeout, "lock": lock if write else None,
-             "wid": wid if write else None, "at": at if write else None}
-        e = self.take_slot(eid, o, rollback=True)
+                                    "modo": modo, "wid": wid if isinstance(wid, str) else None,
+                                    "sqlstate": x.sqlstate, "error": str(x)})
+            return self.err(eid_s, x.sqlstate, str(x), **rb)
+        if not write:                                     # ensaio (sem autorização): wid opcional da central
+            wid = wid if isinstance(wid, str) and SQL_ID_RE.match(wid) else eid   # (§11.2); sem ele = o exec_id
+        o = dict(opt, modo=modo, sql=sql, params=[], timeout=timeout, lock=lock if write else None,
+                 wid=wid, at=at if write else None)
+        e = self.take_slot(eid, o, **rb)
         if e is None:
             return
         if write:
@@ -8140,11 +9999,13 @@ class SqlSession:
             except OSError as x:
                 self.drop_slot(e)
                 return self.err(eid, "XX000", "não foi possível registrar a autorização (%s): nada foi executado"
-                                % (x.strerror or x), rollback=True)
+                                % (x.strerror or x), **rb)
             if not fresh:
                 self.drop_slot(e)
-                return self.err(eid, "C2001", "exec_id já recebido: nada foi reexecutado", rollback=True)
-        self.launch(e, self.run_write)
+                return self.err(eid, "C2001", "exec_id já recebido: nada foi reexecutado", **rb)
+        if modo == "analisar":
+            e.credit = o["credito"]
+        self.launch(e, self.run_exec if modo == "analisar" else self.run_command if cmd else self.run_write)
 
     def run_write(self, e):
         """Ensaio: BEGIN READ ONLY → texto (Query) → ROLLBACK sempre. Escrita: BEGIN READ WRITE com
@@ -8159,7 +10020,8 @@ class SqlSession:
             if write and not self.ed.audit_line({
                     "ev": "escrita_inicio", "sess": self.sess, "by": self.by, "exec_id": e.id, "wid": o["wid"],
                     "at_autorizado": o["at"], "timeout_s": o["timeout"], "lock_timeout_s": o["lock"],
-                    "sql_sha256": hashlib.sha256(o["sql"].encode("utf-8")).hexdigest(), "sql": o["sql"]},
+                    "sql_sha256": hashlib.sha256(o["sql"].encode("utf-8")).hexdigest(), "sql": o["sql"],
+                    "origem": e.origem},
                     sync=True):
                 raise SqlExecError("XX000", "sem a auditoria local (%s): nada foi executado" % SQL_AUDIT_FILE)
             if e.cancelled:
@@ -8171,25 +10033,74 @@ class SqlSession:
                 pg.simple("SET standard_conforming_strings = on; BEGIN TRANSACTION READ WRITE; "
                           "SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d" % (ms, o["lock"] * 1000))
             else:                                         # ensaio: só leitura mesmo se o texto fechar a transação
+                # rt8 (RT-SMC-0006-r4): SELECT 1 tira o snapshot antes do texto: SET TRANSACTION READ WRITE /
+                # SET transaction_read_only = off no texto passam a dar 25001 (só valem antes da 1ª consulta)
                 pg.simple("SET standard_conforming_strings = on; SET default_transaction_read_only = on; "
-                          "BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d" % ms)
+                          "BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d%s" % (ms, SQL_RO_SNAPSHOT))
             timer = threading.Timer(o["timeout"] + SQL_WRITE_GRACE, self.expire, args=(e,))
             timer.daemon = True
             timer.start()
             with e.cv:
                 if e.cancelled:
                     raise SqlExecError("57014", "cancelada pelo operador")
-            pg.send(_pg_msg(b"Q", _cstr(o["sql"])))
+            # sec-ensaio3 (2.28): marca da transação antes do texto (ver tx_check)
+            mark = self.tx_mark(pg, write)
+            # D-A2 (2.28): o ensaio manda uma instrução por vez e confere o ReadyForQuery de cada uma: estado I
+            # antes da última = o texto fechou a transação no meio (COMMIT escondido); para ali, sem rodar o resto.
+            # sec-ensaio3: cada instrução pelo protocolo ESTENDIDO (Parse/Bind/Execute + Sync), nunca uma Query com o
+            # texto do usuário: com outro client_encoding o servidor poderia ler várias instruções onde o léxico viu
+            # uma (SELECT E'Ł\'; COMMIT; ... em SJIS) e o Parse recusa mais de uma
+            parts = None if write else ([(a, b) for a, b, _ in sql_statements(o["sql"])] or [(0, len(o["sql"]))])
+            if write:
+                pg.send(_pg_msg(b"Q", _cstr(o["sql"])))
+            else:
+                pg.extended(o["sql"][parts[0][0]:parts[0][1]])
             with contextlib.suppress(SqlClosed):
                 self.send(SQL_A_ACEITO, {"exec_id": e.id})
-            tags, ntags, discarded, err = pg.script_read(SQL_WRITE_TAGS)
-            if err is not None:
-                instr = sql_stmt_index(o["sql"], err.position) or ntags + 1
-                raise err
+            if write:
+                tags, ntags, discarded, err = pg.script_read(SQL_WRITE_TAGS)
+                if err is not None:
+                    instr = sql_stmt_index(o["sql"], err.position) or ntags + 1
+                    raise err
+            else:
+                for k, (a, b) in enumerate(parts):
+                    if k:
+                        with e.cv:
+                            if e.cancelled:
+                                raise SqlExecError("57014", "cancelada pelo operador")
+                        pg.extended(o["sql"][a:b])
+                    t2, n2, r2, err = pg.script_read(max(0, SQL_WRITE_TAGS - len(tags)))
+                    tags, ntags, discarded = tags + t2, ntags + n2, discarded + r2
+                    if err is not None:
+                        instr = k + 1
+                        if isinstance(err.position, str) and err.position.isdigit():
+                            err.position = str(int(err.position) + a)   # posição no texto inteiro
+                        raise err
+                    if pg.tx == b"I" and k + 1 < len(parts):
+                        instr = k + 1
+                        raise SqlExecError("C2014", "o texto encerrou a transação na instrução %d de %d (COMMIT/"
+                                                    "ROLLBACK escondido): o ensaio parou ali, as instruções seguintes "
+                                                    "não foram executadas e nada foi gravado (sessão só leitura)"
+                                           % (k + 1, len(parts)))
+                    if pg.tx == b"T":
+                        bad = self.tx_check(pg, mark, False)
+                        if bad:
+                            instr = k + 1
+                            raise SqlExecError("C2014", "o ensaio parou na instrução %d de %d: %s; as instruções "
+                                                        "seguintes não foram executadas e tudo foi desfeito (ROLLBACK)"
+                                               % (k + 1, len(parts), bad))
+            if pg.tx == b"T" and write:
+                bad = self.tx_check(pg, mark, True)
+                if bad:
+                    rollback = False                      # o que o texto confirmou antes de reabrir não volta
+                    raise SqlExecError("C2014", "%s: nada desta transação foi confirmado (ROLLBACK), mas o que o "
+                                                "texto confirmou antes não pode ser desfeito" % bad)
             if pg.tx == b"I":
-                rollback = False
+                rollback = not write                      # ensaio: só leitura, nada ficou
                 raise SqlExecError("C2014", "o texto encerrou a transação (COMMIT/ROLLBACK escondido): o que ele "
-                                            "confirmou não pode ser desfeito")
+                                            "confirmou não pode ser desfeito" if write else
+                                   "o texto encerrou a transação (COMMIT/ROLLBACK escondido): o ensaio foi "
+                                   "interrompido e nada foi gravado (sessão só leitura)")
             if pg.tx != b"T":
                 raise SqlExecError("XX000", "estado inesperado da transação depois do texto (%r)" % pg.tx)
             if write:
@@ -8232,7 +10143,7 @@ class SqlSession:
             e.pg = None
             if pg is not None:                            # desfaz antes de avisar: o erro diz o que ficou
                 try:
-                    if pg.tx != b"I":
+                    if pg.tx != b"I" or not write:        # ensaio: ROLLBACK sempre (fora de transação = aviso)
                         pg.simple("ROLLBACK")
                     pg.simple("DISCARD ALL")
                     pg.sock.settimeout(pg.timeout)
@@ -8256,6 +10167,30 @@ class SqlSession:
                                False, extra={"tags": tags, "tags_total": ntags, "commit": committed,
                                              "linhas_afetadas": sql_affected(tags), "linhas_descartadas": discarded})
 
+    @staticmethod
+    def tx_mark(pg, write):
+        """sec-ensaio3 (2.28): (now(), xid) da transação recém-aberta (SQL_TX_MARK). Ensaio: ainda sem xid; escrita:
+        txid_current() atribui o xid já no início, para conferir antes do COMMIT."""
+        if write:
+            pg.query(SQL_TX_XID, [])
+        rows = pg.query(SQL_TX_MARK, [])[2]
+        if not rows or len(rows[0]) != 2 or (rows[0][1] is None) == write or (write and "," in rows[0][1]):
+            raise SqlExecError("XX000", "marca da transação inesperada antes do texto: nada foi executado")
+        return tuple(rows[0])
+
+    @staticmethod
+    def tx_check(pg, mark, write):
+        """Mesma transação e, no ensaio, nada gravado: '' se tudo certo; senão o motivo. O now() é o início da
+        transação (outro = o texto encerrou e abriu outra, ex. COMMIT AND CHAIN); xid no ensaio = alguém gravou
+        apesar do READ ONLY; na escrita o xid do início tem de continuar entre os da conexão."""
+        rows = pg.query(SQL_TX_MARK, [])[2]
+        now, xids = tuple(rows[0]) if rows and len(rows[0]) == 2 else (None, None)
+        if now != mark[0] or (write and mark[1] not in (xids or "").split(",")):
+            return "o texto encerrou a transação e abriu outra (COMMIT/ROLLBACK escondido)"
+        if not write and xids is not None:
+            return "o texto gravou no banco (a transação recebeu um xid) apesar do modo só leitura"
+        return ""
+
     def expire(self, e):
         """Prazo total da escrita/ensaio (timeout_s + SQL_WRITE_GRACE), além do statement_timeout de cada instrução."""
         with e.cv:
@@ -8268,6 +10203,9 @@ class SqlSession:
 
     def cancel(self, e, dropped=False):
         with e.cv:
+            if dropped and e.d.get("modo") == "comando":
+                e.dropped = True                          # canal caiu: o comando termina (cancelar um CREATE INDEX
+                return                                    # CONCURRENTLY deixaria o índice inválido), auditoria grava
             e.cancelled = True
             e.dropped = e.dropped or dropped
             committing = e.committing
@@ -8275,6 +10213,285 @@ class SqlSession:
         pg = e.pg
         if pg is not None and not committing:
             pg.cancel()
+
+    # ---- 2.28 b: modo comando (§12) ----
+    def write_start_doc(self, e):
+        o = e.d
+        return {"ev": "escrita_inicio", "modo": o["modo"], "sess": self.sess, "by": self.by, "exec_id": e.id,
+                "wid": o["wid"], "at_autorizado": o["at"], "timeout_s": o["timeout"], "lock_timeout_s": o["lock"],
+                "sql_sha256": hashlib.sha256(o["sql"].encode("utf-8")).hexdigest(), "sql": o["sql"],
+                "origem": e.origem}
+
+    def run_command(self, e):
+        """Fora de transação: SET de sessão (read_only off, statement_timeout, lock_timeout) → a instrução numa Query
+        → fim/erro com o efeito → DISCARD ALL. Sem rollback; canal caído não cancela (cancel ignora); prazo total
+        timeout_s + SQL_WRITE_GRACE cancela. CREATE INDEX CONCURRENTLY que falhou: procura o índice INVALID."""
+        o = e.d
+        t0, started = time.monotonic(), int(self.ed.live.server_now() * 1000)
+        st, sqlstate, msg, pg, timer, tags, ntags, discarded = "erro", None, "", None, None, [], 0, 0
+        e.efeito, sent = "nenhum", False
+        try:
+            if not self.ed.audit_line(self.write_start_doc(e), sync=True):
+                raise SqlExecError("XX000", "sem a auditoria local (%s): nada foi executado" % SQL_AUDIT_FILE)
+            if e.cancelled:
+                raise SqlExecError("57014", "cancelada pelo operador")
+            pg = e.pg = self.pg_get()
+            pg.sock.settimeout(o["timeout"] + 30)
+            pg.simple("SET standard_conforming_strings = on; SET default_transaction_read_only = off; "
+                      "SET statement_timeout = %d; SET lock_timeout = %d" % (o["timeout"] * 1000, o["lock"] * 1000))
+            timer = threading.Timer(o["timeout"] + SQL_WRITE_GRACE, self.expire, args=(e,))
+            timer.daemon = True
+            timer.start()
+            with e.cv:
+                if e.cancelled:
+                    raise SqlExecError("57014", "cancelada pelo operador")
+            pg.send(_pg_msg(b"Q", _cstr(o["sql"])))
+            sent = True
+            with contextlib.suppress(SqlClosed):
+                self.send(SQL_A_ACEITO, {"exec_id": e.id})
+            tags, ntags, discarded, err = pg.script_read(SQL_WRITE_TAGS)
+            if err is not None:
+                raise err
+            st, e.efeito = "concluida", "aplicado"
+            e.final = st
+            with contextlib.suppress(SqlClosed):
+                self.send(SQL_A_FIM, {"exec_id": e.id, "modo": "comando", "tags": tags, "efeito": "aplicado",
+                                      "commit": False, "ms": round((time.monotonic() - t0) * 1000, 1)})
+        except SqlExecError as x:
+            st, sqlstate, msg = "cancelada" if x.sqlstate == "57014" else "erro", x.sqlstate, str(x)
+        except DbError as x:
+            sqlstate = x.sqlstate or {"conexao": "08006", "tempo_esgotado": "57014", "autenticacao": "28000",
+                                      "resposta_grande": "54000"}.get(x.code, "XX000")
+            st = "cancelada" if e.cancelled and not e.timed_out else "erro"
+            msg = x.pgmsg or str(x)
+            if e.timed_out:
+                msg = "tempo esgotado (timeout_s = %d s): o PostgreSQL decide o que ficou" % o["timeout"]
+            e.posicao, e.detalhe, e.dica = x.position, x.detail, x.hint
+            e.efeito = "incerto" if (sent and (e.cancelled or e.timed_out or not x.sqlstate)) else "nenhum"
+            if sent and x.sqlstate and pg is not None:
+                bad = self.cic_invalid(pg, o["sql"])
+                if bad:
+                    e.efeito = "parcial"
+                    e.dica = "ficou o índice INVALID %s: DROP INDEX CONCURRENTLY %s" % (bad, bad)
+        except Exception as x:                            # defeito inesperado: a execução termina, a sessão segue
+            st, sqlstate, msg = "erro", "XX000", "erro interno do agente: %s" % type(x).__name__
+            e.efeito = "incerto" if sent else "nenhum"
+        finally:
+            if timer is not None:
+                timer.cancel()
+            e.pg = None
+            if pg is not None:
+                try:
+                    if pg.tx != b"I":
+                        pg.simple("ROLLBACK")
+                    pg.simple("DISCARD ALL")              # reseta os SET de sessão
+                    pg.sock.settimeout(pg.timeout)
+                    if e.cancelled or e.timed_out:
+                        pg.close()
+                    else:
+                        self.pg_put(pg)
+                except (DbError, OSError):
+                    pg.close()
+            if st != "concluida":
+                e.final = st
+                if not e.dropped:
+                    self.err(e.id, sqlstate or "XX000", msg, rollback=False, efeito=e.efeito, posicao=e.posicao,
+                             detalhe=e.detalhe, dica=e.dica, cancelada=True if st == "cancelada" else None)
+            self.drop_slot(e)
+            self.last_act = time.monotonic()
+            self.ed.remember(e.id, st)
+            self.ed.audit_exec(self, e, st, started, round((time.monotonic() - t0) * 1000, 1), sqlstate, msg,
+                               False, extra={"tags": tags, "tags_total": ntags, "commit": False,
+                                             "linhas_descartadas": discarded})
+
+    def cic_invalid(self, pg, sql):
+        """Nome (qualificado) do índice INVALID deixado por um CREATE INDEX CONCURRENTLY que falhou, ou ''."""
+        tgt = None
+        for a, b, _ in sql_statements(sql)[:1]:
+            tgt = sql_cic_target(sql[a:b])
+        if tgt is None:
+            return ""
+        try:
+            if pg.tx != b"I":
+                pg.simple("ROLLBACK")
+            _, _, rows, _, _ = pg.query(CIC_Q, list(tgt), max_rows=1)
+        except (DbError, OSError):
+            return ""
+        if not rows or rows[0][0] is None:
+            return ""
+        return "%s.%s" % (sql_qident(rows[0][0]), sql_qident(rows[0][1]))
+
+    # ---- 2.28 b: canal de diagnóstico (docs/DIAGNOSTICO.md) ----
+    def start_diag(self, d):
+        """Ordem do §3: sync.diag (C2020) → exec_id (C2003) → op/plataforma (C2020) → args/formato (C2021) →
+        assinatura (C2010/C2012/C2011) → exec_id repetido (C2001) → banco (C2028) → vaga (53400). Ocupado (C2027)
+        e caminho (C2024/C2025) ficam nas ops."""
+        eid = d.get("exec_id")
+        eid_s = eid if isinstance(eid, str) and SQL_ID_RE.match(eid) else None
+        op, args = d.get("op"), d.get("args", {})
+        ed = self.ed
+        try:
+            if not ed.ident.sync_cfg().get("diag", True):
+                raise DiagErro("C2020", "diagnóstico desligado neste servidor (sync.diag)")
+            if eid_s is None:
+                raise DiagErro("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
+            reg = diag_ops().get(op) if isinstance(op, str) else None
+            if reg is None:
+                raise DiagErro("C2020", "op de diagnóstico desconhecida ou não oferecida nesta plataforma: %s"
+                               % clip(str(op), 60))
+            fn, meta = reg
+            if args is None:
+                args = {}
+            if not isinstance(args, dict) or not diag_value_ok(args):
+                raise DiagErro("C2021", "args deve ser um objeto JSON só com textos, inteiros, booleanos, null, "
+                                        "listas e objetos (sem números com fração nem caracteres de controle)")
+            canon = diag_args_canon(args)
+            if len(canon.encode("utf-8")) > DIAG_ARGS_MAX:
+                raise DiagErro("C2021", "args maior que %d KiB" % (DIAG_ARGS_MAX // 1024))
+            if d.get("formato", "json") != "json":
+                raise DiagErro("C2021", "o diagnóstico só responde no formato json")
+            try:
+                opt = {"zlib": sql_int(d.get("zlib"), 0, 9, SQL_ZLIB_DEFAULT),
+                       "lote": sql_int(d.get("lote_linhas"), 1, SQL_BATCH_MAX, SQL_BATCH_DEFAULT),
+                       "credito": min(SQL_CREDIT_MAX, sql_int(d.get("credito_bytes"), 0, 2 ** 53, 1 << 20))}
+            except ValueError:
+                raise DiagErro("C2021", "zlib, lote_linhas ou credito_bytes fora dos limites")
+            signed = bool(meta.get("assina"))
+            if signed:
+                key = read_catkey(ed.db.key_path)
+                if key is None:
+                    raise DiagErro("C2010", "sem a chave do catálogo neste servidor: operação de arquivo indisponível")
+                at, sig = d.get("at"), d.get("sig")
+                if not (is_int(at) and at > 0 and isinstance(sig, str) and SQL_HEX64_RE.match(sig)):
+                    raise DiagErro("C2011", "assinatura ausente ou malformada (at e sig do c2-diag-v1)")
+                if abs(ed.live.server_now() * 1000 - at) > SQL_WRITE_SKEW * 1000:
+                    raise DiagErro("C2012", "assinatura vencida (mais de %d min)" % (SQL_WRITE_SKEW // 60))
+                if not hmac.compare_digest(diag_sig(key, ed.sid, eid, op, at, self.by, args), sig):
+                    raise DiagErro("C2011", "assinatura inválida (c2-diag-v1 não confere)")
+            if ed.exec_known(eid) or (signed and ed.write_seen(eid)):
+                raise DiagErro("C2001", "exec_id já recebido: nada foi reexecutado")
+            if meta.get("banco") and not self.banco_ok:
+                raise DiagErro("C2028", "a op %s precisa do PostgreSQL e ele está fora (%s)" % (op, self.banco_err))
+        except DiagErro as x:
+            return self.err(eid_s, x.codigo, str(x))
+        text = "-- diag %s %s" % (op, clip(canon, 500))
+        e = self.take_slot(eid, dict(opt, modo="diag", op=op, args=args, sql=text, params=[], fn=fn, meta=meta))
+        if e is None:
+            return
+        if signed:
+            try:
+                fresh = ed.write_claim(eid)
+            except OSError as x:
+                self.drop_slot(e)
+                return self.err(eid, "XX000", "não foi possível registrar o pedido (%s)" % (x.strerror or x))
+            if not fresh:
+                self.drop_slot(e)
+                return self.err(eid, "C2001", "exec_id já recebido: nada foi reexecutado")
+        e.credit = opt["credito"]
+        self.launch(e, self.run_diag)
+
+    def diag_cols(self, e, st):
+        cols = [str(c) for c in (e.d["meta"].get("colunas") or [])]
+        self.send(SQL_A_COLUNAS, {"exec_id": e.id, "nomes": cols, "tipos": [DIAG_TEXT_OID] * len(cols),
+                                  "formato": "json"})
+        st["cols_sent"] = True
+
+    def diag_flush(self, e, st):
+        """Manda as linhas acumuladas num quadro linhas, só com crédito. False = cancelada ou sem crédito demais."""
+        if not st["buf"]:
+            return not e.cancelled
+        with e.cv:
+            wait_end = time.monotonic() + SQL_CREDIT_WAIT
+            while e.credit <= 0 and not e.cancelled:
+                left = wait_end - time.monotonic()
+                if left <= 0:
+                    st["sem_credito"] = True
+                    return False
+                e.cv.wait(min(left, 5))
+            if e.cancelled:
+                return False
+        if not st["cols_sent"]:
+            self.diag_cols(e, st)
+        data = "".join(st["buf"]).encode("utf-8")
+        n = len(st["buf"])
+        st["buf"], st["last"] = [], time.monotonic()
+        with e.cv:
+            e.credit -= len(data)                         # crédito em bytes brutos
+        e.raw += len(data)
+        if st["z"] is not None:
+            data = st["z"].compress(data) + st["z"].flush(zlib.Z_SYNC_FLUSH)
+        e.sent += len(data)
+        eid = e.id.encode()
+        self.send(SQL_A_LINHAS, struct.pack("!B", len(eid)) + eid + struct.pack("!II", e.batches, n) + data, bulk=True)
+        e.batches += 1
+        e.rows += n
+        return True
+
+    def run_diag(self, e):
+        """aceito → op(ctx, args, emit) → colunas (antes da 1ª linha, mesmo sem linhas) → linhas json → fim/erro."""
+        o = e.d
+        t0, started = time.monotonic(), int(self.ed.live.server_now() * 1000)
+        state, sqlstate, msg, truncated = "erro", None, "", False
+        st = {"buf": [], "cols_sent": False, "z": zlib.compressobj(o["zlib"]) if o["zlib"] else None,
+              "last": time.monotonic(), "sem_credito": False}
+        ctx = DiagCtx(self, e, *self.ed.diag_limits())
+
+        def emit(row):
+            if e.cancelled or st["sem_credito"]:
+                return False
+            st["buf"].append(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")) + "\n")
+            want = min(o["lote"], SQL_BATCH_FIRST) if not e.batches else o["lote"]
+            if len(st["buf"]) >= want or time.monotonic() - st["last"] >= DIAG_FLUSH_S:
+                return self.diag_flush(e, st)
+            return True
+        try:
+            self.send(SQL_A_ACEITO, {"exec_id": e.id})
+            extra = o["fn"](ctx, o["args"], emit)
+            self.diag_flush(e, st)
+            if e.cancelled:
+                raise SqlExecError("57014", "cancelada pelo operador")
+            if st["sem_credito"]:
+                raise SqlExecError("C2002", "sem crédito da Central há %d min: execução cancelada"
+                                   % (SQL_CREDIT_WAIT // 60))
+            if not st["cols_sent"]:
+                self.diag_cols(e, st)
+            extra = dict(extra) if isinstance(extra, dict) else {}
+            doc = {"exec_id": e.id, "modo": "diag", "op": o["op"], "linhas": e.rows,
+                   "ms": round((time.monotonic() - t0) * 1000, 1)}
+            for k in ("truncado_por", "bytes_lidos"):
+                if extra.get(k) is not None:
+                    doc[k] = extra.pop(k)
+            if extra:
+                doc["extra"] = extra
+            truncated = "truncado_por" in doc
+            state = e.final = "concluida"
+            self.send(SQL_A_FIM, doc)
+        except (SqlExecError, DiagErro) as x:
+            sqlstate = x.sqlstate if isinstance(x, SqlExecError) else x.codigo
+            state = e.final = "cancelada" if sqlstate == "57014" else "erro"
+            msg = str(x)
+            self.err(e.id, sqlstate, msg, cancelada=True if state == "cancelada" else None)
+        except DbError as x:
+            sqlstate, msg = x.sqlstate or "08006", x.pgmsg or str(x)
+            state = e.final = "erro"
+            self.err(e.id, sqlstate, msg)
+        except SqlClosed:
+            state = "interrompida"
+        except Exception as x:                            # falha inesperada na op (API do SO...): C2029, sem traceback
+            why = type(x).__name__
+            if isinstance(x, OSError) and x.strerror:
+                why += ": " + x.strerror
+            state, sqlstate, msg = "erro", "C2029", clip("erro do sistema operacional ao ler (%s)" % why, 300)
+            e.final = state
+            self.err(e.id, sqlstate, msg)
+        finally:
+            if e.dropped and state in ("cancelada", "erro"):
+                state = "interrompida"
+            self.drop_slot(e)
+            self.last_act = time.monotonic()
+            self.ed.remember(e.id, state)
+            self.ed.audit_exec(self, e, state, started, round((time.monotonic() - t0) * 1000, 1), sqlstate, msg,
+                               truncated)
 
     def pg_get(self):
         with self.mx:
@@ -8288,7 +10505,7 @@ class SqlSession:
 
     def pg_put(self, pg):
         with self.mx:
-            keep = self.state != "fechada" and len(self.pool) < SQL_POOL_MAX and pg.tx == b"I"
+            keep = self.state != "fechada" and len(self.pool) < SQL_POOL_MAX and pg.tx == b"I" and pg.tainted is None
             if keep:
                 self.pool.append(pg)
         if not keep:
@@ -8299,12 +10516,27 @@ class SqlSession:
         st, sqlstate, msg, tag, truncated, pg = "erro", None, "", "", False, None
         o = e.d
         try:
+            if o["modo"] == "analisar" and not self.ed.audit_line(self.write_start_doc(e), sync=True):
+                raise SqlExecError("XX000", "sem a auditoria local (%s): nada foi executado" % SQL_AUDIT_FILE)
             self.send(SQL_A_ACEITO, {"exec_id": e.id})
             if e.cancelled:
                 raise SqlExecError("57014", "cancelada pelo operador")
             pg = e.pg = self.pg_get()
             pg.sock.settimeout(o["timeout"] + 30)
-            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d" % (o["timeout"] * 1000))
+            ms = o["timeout"] * 1000
+            # rt2b (D1): standard_conforming_strings = on antes de tudo, como no ensaio/escrita: com off no servidor
+            # o PG leria '\', ' como um literal só e o léxico (sql_file_access) erraria o fim da string
+            if o["modo"] == "analisar":                   # 2.28 (§13): executa de verdade e desfaz sempre
+                begin = "SET standard_conforming_strings = on; BEGIN TRANSACTION READ WRITE; " \
+                        "SET LOCAL statement_timeout = %d" % ms
+            else:
+                begin = "SET standard_conforming_strings = on; BEGIN TRANSACTION READ ONLY; " \
+                        "SET LOCAL statement_timeout = %d" % ms
+            if o.get("lock"):
+                begin += "; SET LOCAL lock_timeout = %d" % (o["lock"] * 1000)
+            if o["modo"] != "analisar":                   # rt8: snapshot antes do texto (READ ONLY não volta atrás)
+                begin += SQL_RO_SNAPSHOT
+            pg.simple(begin)
             cols, oids = pg.portal(o["sql"], o["params"])
             self.send(SQL_A_COLUNAS, {"exec_id": e.id, "nomes": cols, "tipos": oids, "formato": o["fmt"]})
             z = zlib.compressobj(o["zlib"]) if o["zlib"] else None
@@ -8346,19 +10578,22 @@ class SqlSession:
                    "ms": round((time.monotonic() - t0) * 1000, 1)}
             if truncated:
                 doc["truncada"] = True
+            if o["modo"] == "analisar":
+                doc.update(modo="analisar", rollback=True)
             st = e.final = "concluida"
             self.send(SQL_A_FIM, doc)
         except SqlExecError as x:
             st = e.final = "cancelada" if x.sqlstate == "57014" else "erro"
             sqlstate, msg = x.sqlstate, str(x)
-            self.err(e.id, x.sqlstate, msg, cancelada=True if st == "cancelada" else None)
+            self.err(e.id, x.sqlstate, msg, cancelada=True if st == "cancelada" else None,
+                     rollback=True if o["modo"] == "analisar" else None)
         except DbError as x:
             sqlstate = x.sqlstate or {"conexao": "08006", "tempo_esgotado": "57014", "autenticacao": "28000",
                                       "resposta_grande": "54000"}.get(x.code, "XX000")
             st = e.final = "cancelada" if e.cancelled else "erro"
             msg = x.pgmsg or str(x)
             self.err(e.id, sqlstate, msg, posicao=x.position, detalhe=x.detail, dica=x.hint,
-                     cancelada=True if e.cancelled else None)
+                     cancelada=True if e.cancelled else None, rollback=True if o["modo"] == "analisar" else None)
         except SqlClosed:
             st = "interrompida"
             if pg is not None:
@@ -8642,6 +10877,14 @@ class SqlEditor:
         with self.mx:
             return self.recent.get(eid, "desconhecida")
 
+    # ---- 2.28 b: limites do diagnóstico (agent_config.diag só reduz) ----
+    def diag_limits(self):
+        acfg = getattr(self.cloud, "acfg", None)
+        mb = acfg.get("diag", "max_bytes") if acfg is not None else None
+        ms = acfg.get("diag", "max_s") if acfg is not None else None
+        return (min(DIAG_MAX_BYTES, mb) if is_int(mb) and mb > 0 else DIAG_MAX_BYTES,
+                min(DIAG_MAX_S, ms) if is_int(ms) and ms > 0 else DIAG_MAX_S)
+
     # ---- escrita autorizada (v2.23): chave, interruptor e anti-repetição persistente ----
     def write_status(self):
         """(chave do catálogo, '') se a escrita está disponível; senão (None, 'desligada' | 'sem_chave')."""
@@ -8703,7 +10946,8 @@ class SqlEditor:
         self.stats["execucoes"] += 1
         doc = {"sess": s.sess, "by": clip(s.by, 128), "nivel": modo, "sql": clip(sql, SQL_AUDIT_SQL),
                "sql_sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(), "sql_len": len(sql),
-               "started_at": started, "state": st, "rows": e.rows, "bytes": e.raw, "ms": ms}
+               "started_at": started, "state": st, "rows": e.rows, "bytes": e.raw, "ms": ms,
+               "origem": dict(e.origem)}                  # 2.28: tela | mcp (+cliente) | desconhecida | invalida
         if sqlstate and re.match(r"^[0-9A-Z]{5}$", sqlstate):
             doc["sqlstate"] = sqlstate
         if msg:
@@ -8714,10 +10958,16 @@ class SqlEditor:
         if extra is not None:                             # ensaio/escrita (v2.23)
             doc["tags"] = clip("; ".join(extra["tags"]), SQL_AUDIT_TAGS)
             local = dict(extra)
+            if modo == "ensaio":                          # 2.28: ensaio também leva wid (o da central ou o exec_id)
+                doc["wid"] = e.d["wid"]
             if modo == "escrita":
                 doc.update(wid=e.d["wid"], commit=extra["commit"])
+        if modo in ("comando", "analisar"):               # 2.28 (§12-§13): wid obrigatório; nunca confirmado
+            doc.update(wid=e.d["wid"], commit=False)
+            if modo == "comando" and e.efeito:
+                doc["efeito"] = local["efeito"] = e.efeito
         self.audit_line(dict(doc, ev="execucao", exec_id=e.id, sql=sql, params_n=len(e.d["params"]), **local),
-                        sync=modo == "escrita")
+                        sync=modo in SQL_WRITE_MODOS)
         with self.mx:
             self.audits.append((e.id, doc))
             while len(self.audits) > SQL_AUDIT_QUEUE:
@@ -8750,7 +11000,8 @@ class SqlEditor:
         self.next_prune = time.time() + 86400
         now_ms = int(self.live.server_now() * 1000)
         try:
-            for node, keep in (("sql_responses", SQL_RESP_KEEP), ("sql_audit", SQL_AUDIT_KEEP)):
+            # sql_audit é só acréscimo (SNT-SMON-0014): a retenção é do tools/audit_retention (uid audit-retention)
+            for node, keep in (("sql_responses", SQL_RESP_KEEP),):
                 cut = '"%013d"' % (now_ms - keep * 1000)
                 for _ in range(20):
                     old = self.live.get("%s/%s" % (node, self.sid), {"orderBy": '"$key"', "endAt": cut,
@@ -9081,7 +11332,7 @@ class SysEvents:
         pg = self.pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
                               c.get("password") or "", c.get("sslmode"))
         pg.sock.settimeout(DB_TIMEOUT_MS / 1000.0 + 5)
-        pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d" % DB_TIMEOUT_MS)
+        pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d%s" % (DB_TIMEOUT_MS, SQL_RO_SNAPSHOT))
         top = pg.query(SYS_EV_SQL_MAX, [])[2][0][0]
         top = int(top) if top is not None else 0
         st = self.st
@@ -9285,6 +11536,7 @@ class QueueReader:
         self.last = None                  # última leitura: state, totais, queues, at, lv, pct, limits
         self.err = {"state": "erro"}      # último erro (repetido nas janelas enquanto espera para conectar de novo)
         self.fails, self.retry_at = 0, 0.0
+        self.dbc_init()                   # 2.28 e: conexões ao banco e esperas de lock (mesma conexão)
 
     def start(self):
         self.thread = threading.Thread(target=self.loop, name="filas", daemon=True)
@@ -9341,7 +11593,11 @@ class QueueReader:
         while not self.stop_ev.is_set():
             wait = nxt - time.time()
             if wait > 0:
-                self.stop_ev.wait(min(wait, QUEUE_WAIT))
+                cw = self.dbc_next - time.time()          # 2.28 e: amostra das conexões entre as leituras das filas
+                if cw <= 0:
+                    self.dbc_tick()
+                    continue
+                self.stop_ev.wait(min(wait, cw, QUEUE_WAIT))
                 continue
             try:
                 self.step()
@@ -9385,7 +11641,7 @@ class QueueReader:
             self.pg.sock.settimeout(QUEUE_TIMEOUT_MS / 1000.0 + 5)
         pg = self.pg
         pg.simple("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = %d; "
-                  "SET LOCAL lock_timeout = %d" % (QUEUE_TIMEOUT_MS, QUEUE_LOCK_MS))
+                  "SET LOCAL lock_timeout = %d%s" % (QUEUE_TIMEOUT_MS, QUEUE_LOCK_MS, SQL_RO_SNAPSHOT))
         r = {"state": "sem_tabela"}
         if pg.query(QUEUE_SQL_EXISTS, [], 1)[2]:
             tot = pg.query(QUEUE_SQL_TOTALS, [], 1)[2]
@@ -9408,6 +11664,557 @@ class QueueReader:
                     r["queues"]["f%d" % fid] = {k: v for k, v in f.items() if v is not None and v != ""}
         pg.simple("ROLLBACK")
         return r
+
+    # ---- 2.28 e ----: conexões ao banco e esperas de lock (docs/DIAGNOSTICO.md §7), pela mesma conexão das filas
+    def dbc_init(self):
+        self.dbc_lock = threading.Lock()
+        self.dbc_samples = []             # amostras desde a última janela (take_conns)
+        self.dbc_on = False               # banco configurado e acesso ligado (sem isso a janela sai sem os campos db_*)
+        self.dbc_next = 0.0               # time.time() da próxima amostra
+        self.dbc_pg = None                # conexão em que max_connections/versão foram lidos (nova = lê de novo)
+        self.dbc_maxconn, self.dbc_v10 = None, True
+        self.dbc_fails, self.dbc_retry = 0, 0.0
+        self.dbc_error = None             # último erro da amostra (só diagnóstico local)
+        self.dbc_waits = {}               # (pid, início) -> espera de lock em andamento (o que já foi gravado)
+        self.locks_path = None            # SYNC_DIR/db_locks.jsonl (None = não grava as cadeias)
+        self.locks_pruned = 0.0
+
+    def dbc_every(self):
+        v = self.acfg.get("dbconn", "sample_s", DBCONN_SAMPLE) if self.acfg is not None else DBCONN_SAMPLE
+        return v if is_int(v) and v > 0 else DBCONN_SAMPLE
+
+    def take_conns(self):
+        """Agregado das amostras desde a janela anterior (e zera); None = sem banco (a linha sai sem os campos db_*).
+        Com banco e sem amostra (falha) = {'n': 0}: a linha sai com NA."""
+        with self.dbc_lock:
+            xs, self.dbc_samples = self.dbc_samples, []
+            on = self.dbc_on
+        return dbconn_window(xs) if on or xs else None
+
+    def dbc_tick(self):
+        self.dbc_next = time.time() + self.dbc_every()
+        try:
+            self.dbc_sample()
+        except DbError as e:
+            self.close_pg()
+            self.dbc_fails += 1
+            self.dbc_retry = time.time() + min(QUEUE_BACKOFF[1], QUEUE_BACKOFF[0] * 2 ** (self.dbc_fails - 1))
+            self.dbc_error = clip(str(e), 500)
+        except Exception as e:                            # nunca derruba a thread das filas
+            self.close_pg()
+            self.dbc_error = "erro interno: %s" % type(e).__name__
+
+    def dbc_sample(self):
+        """Uma amostra de pg_stat_activity (READ ONLY, statement_timeout 3 s). Só lê pg_blocking_pids com espera."""
+        c = self.db.cfg
+        if not self.ident.sync_cfg()["db_access"] or c is None:
+            with self.dbc_lock:
+                self.dbc_on, self.dbc_samples = False, []
+            self.dbc_waits = {}
+            return None
+        with self.dbc_lock:
+            self.dbc_on = True
+        key = tuple(c.get(k) for k in ("host", "port", "dbname", "user", "password", "sslmode"))
+        if key != self.pg_key:                            # configuração nova (como em step)
+            self.close_pg()
+            self.pg_key, self.fails, self.retry_at = key, 0, 0.0
+            self.dbc_fails, self.dbc_retry = 0, 0.0
+        if self.pg is None and time.time() < max(self.retry_at, self.dbc_retry):
+            return None                                   # esperando para conectar de novo: janela sem a amostra
+        if self.pg is None:
+            self.pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
+                             c.get("password") or "", c.get("sslmode"), timeout=10, app=QUEUE_APP)
+            self.pg.sock.settimeout(QUEUE_TIMEOUT_MS / 1000.0 + 5)
+        pg = self.pg
+        pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d%s"
+                  % (QUEUE_TIMEOUT_MS, QUEUE_LOCK_MS, SQL_RO_SNAPSHOT))
+        if self.dbc_pg is not pg:                         # max_connections só muda com reinício do Postgres
+            rows = pg.query(DBCONN_SQL_SETTINGS, [], 1)[2]
+            self.dbc_maxconn = queue_num(rows[0][0]) if rows else None
+            self.dbc_v10 = pg_major(pg.server_version) >= 10
+            self.dbc_pg = pg
+            if self.dbc_maxconn:
+                self.db.max_conn = self.dbc_maxconn       # db_status.max_connections (DbAgent.status_doc)
+        s = dbconn_sample(pg.query(DBCONN_SQL_GROUP_10 if self.dbc_v10 else DBCONN_SQL_GROUP_96, [], 0)[2])
+        s["maxconn"] = self.dbc_maxconn
+        locks = pg.query(DBCONN_SQL_LOCKS, [], DBCONN_LOCKS_MAX)[2] if s["lockw"] else []
+        pg.simple("ROLLBACK")
+        self.dbc_fails, self.dbc_error = 0, None
+        with self.dbc_lock:
+            self.dbc_samples.append(s)
+            del self.dbc_samples[:-DBCONN_KEEP]           # janela longa (5 min fora do horário): 30 amostras
+        self.dbc_locks(locks)
+        return s
+
+    def dbc_locks(self, rows, now=None):
+        """Cadeias de lock -> SYNC_DIR/db_locks.jsonl: uma linha quando a espera aparece, outra quando os bloqueadores
+        mudam e a última quando ela termina (com a espera final). Sem espera = nada gravado."""
+        now = time.time() if now is None else now
+        seen, out = set(), []
+        for r in rows:
+            w = dbconn_wait(r, now)
+            if w is None:
+                continue
+            k = (w["pid"], w["inicio"])
+            seen.add(k)
+            old = self.dbc_waits.get(k)
+            if old is None or old["bloqueado_por"] != w["bloqueado_por"]:
+                out.append(w)
+                w["_escrito"] = w["espera_s"]
+            else:
+                w["_escrito"] = old["_escrito"]
+            self.dbc_waits[k] = w
+        for k in [k for k in self.dbc_waits if k not in seen]:
+            w = self.dbc_waits.pop(k)
+            if w["espera_s"] > w["_escrito"]:
+                out.append(dict(w, ts=iso_at(now), fim=True))
+        if out and self.locks_path:
+            db_locks_append(self.locks_path, out, now)
+            if now - self.locks_pruned > DB_LOCKS_PRUNE_EVERY:
+                self.locks_pruned = now
+                db_locks_prune(self.locks_path, now)
+        return out
+
+
+
+# --------------------------------------------------------------------------
+# ---- 2.28 e ----
+# Conexões ao banco e esperas de lock (coleta contínua; contrato em docs/DIAGNOSTICO.md §7 e docs/CONTRATO_RTDB.md):
+# a thread 'filas' (QueueReader) amostra pg_stat_activity a cada dbconn.sample_s pela mesma conexão; a janela agrega
+# (campos db_* no fim da linha DATA, recent dc/da/dx/dl/dlw, history dca/dcm/dam/dxm/dlm/dlwm). As cadeias de lock vão
+# só para SYNC_DIR/db_locks.jsonl (local, 30 dias): nunca no relatório (arquivado no GitHub) nem no RTDB. Sem nível
+# nem alerta. Escrita em disco nova só quando há espera de lock (uma linha por espera ao aparecer/mudar/terminar).
+# --------------------------------------------------------------------------
+DBCONN_SAMPLE = 10                 # s entre amostras (agent_config dbconn.sample_s)
+DBCONN_KEEP = 400                  # amostras guardadas no máximo entre duas janelas (janela de 1 h a 10 s = 360)
+DBCONN_APPS = 5                    # aplicações na linha DATA (as de maior pico)
+DBCONN_APP_MAX = 64                # caracteres do nome da aplicação
+DBCONN_LOCKS_MAX = 50              # esperas de lock lidas por amostra
+DBCONN_QUERY_MAX = 200             # caracteres da consulta no db_locks.jsonl (sem máscara: leitura livre)
+DB_LOCKS_FILE = "db_locks.jsonl"   # SYNC_DIR/db_locks.jsonl (600)
+DB_LOCKS_KEEP = 30 * 86400         # retenção das cadeias de lock
+DB_LOCKS_MAX_BYTES = 16 << 20      # teto do arquivo (passou = poda as mais antigas até a metade)
+DB_LOCKS_PRUNE_EVERY = 86400       # s entre podas (na gravação)
+DBCONN_SQL_SETTINGS = "SELECT current_setting('max_connections')"
+# por aplicação, estado e espera de lock: quantidade, maior espera de lock e maior idle in transaction (s)
+_DBCONN_GROUP = ("SELECT coalesce(application_name, ''), coalesce(state, ''), coalesce(wait_event_type = 'Lock', false), "
+                 "count(*), max(CASE WHEN wait_event_type = 'Lock' THEN EXTRACT(EPOCH FROM (now() - state_change)) END), "
+                 "max(CASE WHEN state IN ('idle in transaction', 'idle in transaction (aborted)') "
+                 "THEN EXTRACT(EPOCH FROM (now() - state_change)) END) "
+                 "FROM pg_stat_activity WHERE pid <> pg_backend_pid()")
+DBCONN_SQL_GROUP_96 = _DBCONN_GROUP + " GROUP BY 1, 2, 3"                       # 9.6: só backends de cliente
+DBCONN_SQL_GROUP_10 = _DBCONN_GROUP + " AND backend_type = 'client backend' GROUP BY 1, 2, 3"   # 10+
+DBCONN_SQL_LOCKS = ("SELECT pid, pg_blocking_pids(pid), coalesce(application_name, ''), coalesce(state, ''), "
+                    "EXTRACT(EPOCH FROM (now() - state_change)), EXTRACT(EPOCH FROM state_change), left(query, 4000) "
+                    "FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() "
+                    "ORDER BY state_change LIMIT %d" % DBCONN_LOCKS_MAX)
+# Campos numéricos da linha DATA (nome, chave do agregado, formato)
+DB_FIELDS = (("db_tot_avg", "tot_avg", "%.1f"), ("db_tot_max", "tot_max", "%d"), ("db_act_max", "act_max", "%d"),
+             ("db_idle_max", "idle_max", "%d"), ("db_iit_max", "iit_max", "%d"), ("db_lockw_max", "lockw_max", "%d"),
+             ("db_lockw_s_max", "lockw_s_max", "%.1f"), ("db_iit_s_max", "iit_s_max", "%.1f"),
+             ("db_maxconn", "maxconn", "%d"), ("db_pct_max", "pct_max", "%.1f"))
+DB_IIT_STATES = ("idle in transaction", "idle in transaction (aborted)")
+def pg_major(v):
+    """'9.6.1' -> 9, '12.22 (Ubuntu ...)' -> 12; 0 se ilegível."""
+    m = re.match(r"\s*(\d+)", v or "")
+    return int(m.group(1)) if m else 0
+
+
+def iso_at(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def dbconn_float(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, x) if x == x else None
+
+
+def dbconn_sample(rows):
+    """Linhas da consulta agrupada -> amostra {tot act idle iit unk lockw lockw_s iit_s apps}. Estado nulo (sem
+    pg_read_all_stats, sessões de outros usuários) = desconhecido."""
+    s = {"t": time.time(), "tot": 0, "act": 0, "idle": 0, "iit": 0, "unk": 0, "lockw": 0, "lockw_s": None,
+         "iit_s": None, "apps": {}}
+    for app, st, lw, n, lws, iits in rows:
+        n = queue_num(n) or 0
+        s["tot"] += n
+        k = {"active": "act", "idle": "idle", "": "unk"}.get(st or "")
+        if k is None and st in DB_IIT_STATES:
+            k = "iit"
+        if k:
+            s[k] += n
+        if lw in ("t", "true", True):
+            s["lockw"] += n
+        for key, v in (("lockw_s", lws), ("iit_s", iits)):
+            v = dbconn_float(v)
+            if v is not None and (s[key] is None or v > s[key]):
+                s[key] = v
+        name = clip((app or "").strip(), DBCONN_APP_MAX) or "(vazio)"
+        s["apps"][name] = s["apps"].get(name, 0) + n
+    return s
+
+
+def dbconn_window(xs):
+    """Agregado de uma janela (lista de amostras): n, médias/picos, % de max_connections e top por aplicação."""
+    if not xs:
+        return {"n": 0}
+
+    def mx(k):
+        vals = [x[k] for x in xs if x.get(k) is not None]
+        return max(vals) if vals else None
+    tot = 0.0
+    for x in xs:
+        tot += x["tot"]
+    maxconn = next((x["maxconn"] for x in reversed(xs) if x.get("maxconn")), None)
+    apps = {}
+    for x in xs:
+        for a, n in x["apps"].items():
+            apps[a] = max(apps.get(a, 0), n)
+    r = {"n": len(xs), "tot_avg": tot / len(xs), "tot_max": mx("tot"), "act_max": mx("act"), "idle_max": mx("idle"),
+         "iit_max": mx("iit"), "lockw_max": mx("lockw"), "lockw_s_max": mx("lockw_s") or 0.0,
+         "iit_s_max": mx("iit_s") or 0.0, "maxconn": maxconn,
+         "pct_max": 100.0 * mx("tot") / maxconn if maxconn else None, "app_n": len(apps),
+         "apps": sorted(apps.items(), key=lambda a: (-a[1], a[0]))[:DBCONN_APPS]}
+    return r
+
+
+def db_fields(d):
+    """Campos da linha DATA (2.28, no fim da linha, depois dos queue_*): conexões ao banco na janela. n=0 = NA."""
+    n = d.get("n") or 0
+    o = " db_n=%d" % n
+    for k, f, fmt in DB_FIELDS:
+        o += " %s=%s" % (k, F(d.get(f) if n else None, fmt))
+    apps = (d.get("apps") or []) if n else []
+    o += " db_app_n=%s" % (("%d" % d.get("app_n", len(apps))) if n else "NA")
+    for i, (a, m) in enumerate(apps):
+        o += " dbapp%d.name=%s dbapp%d.max=%d" % (i, mount_escape(a), i, m)
+    return o
+
+
+def db_conn_text(d):
+    """Linha do resumo legível da janela (terminal)."""
+    if not d.get("n"):
+        return " BANCO  conexões: sem amostra nesta janela\n"
+    o = " BANCO  conexões méd %.0f máx %d" % (d["tot_avg"], d["tot_max"])
+    if d.get("maxconn"):
+        o += " (%.0f%% de %d)" % (d["pct_max"], d["maxconn"])
+    o += " | ativas %d | idle in transaction %d" % (d["act_max"], d["iit_max"])
+    if d["lockw_max"]:
+        o += " | esperando lock %d (até %s)" % (d["lockw_max"], fmt_span(d["lockw_s_max"]))
+    return o + "\n"
+
+
+def db_parse(kv):
+    """Campos numéricos db_* de uma linha DATA (sem NA); {} se a linha não tem (anterior à 2.28 ou sem banco)."""
+    out = {}
+    for k in ["db_n", "db_app_n"] + [x[0] for x in DB_FIELDS]:
+        try:
+            out[k] = float(kv[k])
+        except (KeyError, ValueError):
+            pass
+    return out
+
+
+def db_apps(kv):
+    """[(aplicação, pico)] de uma linha DATA (dbapp<i>.name/max)."""
+    out = []
+    for i in range(DBCONN_APPS * 4):
+        p = "dbapp%d." % i
+        if p + "name" not in kv:
+            break
+        try:
+            out.append((mount_unescape(kv[p + "name"]), int(kv[p + "max"])))
+        except (KeyError, ValueError):
+            continue
+    return out
+
+
+def db_recent(kv, d):
+    """recent (2.28, opcionais): dc da dx dl (inteiros) e dlw (s) da linha DATA."""
+    v = db_parse(kv)
+    for k, short in (("db_tot_max", "dc"), ("db_act_max", "da"), ("db_iit_max", "dx"), ("db_lockw_max", "dl")):
+        if k in v:
+            d[short] = int(v[k])
+    if "db_lockw_s_max" in v:
+        d["dlw"] = round(v["db_lockw_s_max"], 1)
+    return d
+
+
+DB_HIST_MAX = (("db_tot_max", "dcm"), ("db_act_max", "dam"), ("db_iit_max", "dxm"), ("db_lockw_max", "dlm"),
+               ("db_lockw_s_max", "dlwm"))
+
+
+def db_bucket_add(b, kv, w):
+    """history (2.28): média ponderada do total (dca) e picos do bloco."""
+    v = db_parse(kv)
+    if "db_tot_avg" in v:
+        b["s"]["dca"] = b["s"].get("dca", 0.0) + v["db_tot_avg"] * w
+        b["s"]["w_dca"] = b["s"].get("w_dca", 0.0) + w
+    for k, short in DB_HIST_MAX:
+        if k in v and (b.get(short) is None or v[k] > b[short]):
+            b[short] = v[k]
+
+
+def db_bucket_doc(b, d):
+    s = b["s"]
+    if s.get("w_dca"):
+        d["dca"] = round(s["dca"] / s["w_dca"], 2)
+    for _, short in DB_HIST_MAX:
+        if b.get(short) is not None:
+            d[short] = round(b[short], 1) if short == "dlwm" else int(b[short])
+    return d
+
+
+def dbconn_wait(r, now):
+    """Linha da consulta de locks -> registro do db_locks.jsonl (None se ilegível)."""
+    pid = queue_num(r[0])
+    if pid is None:
+        return None
+    blk = [int(x) for x in re.findall(r"\d+", r[1] or "")][:50]
+    start = dbconn_float(r[5])
+    q = r[6] or ""
+    return {"ts": iso_at(now), "inicio": iso_at(start) if start else None, "pid": pid, "bloqueado_por": blk,
+            "aplicacao": clip((r[2] or "").strip(), DBCONN_APP_MAX), "estado": r[3] or "desconhecido",
+            "espera_s": round(dbconn_float(r[4]) or 0.0, 1),
+            "consulta_sha256": hashlib.sha256(q.encode("utf-8", "replace")).hexdigest(),
+            "consulta": q[:DBCONN_QUERY_MAX]}
+
+
+def db_locks_append(path, recs, now):
+    """Acrescenta as linhas (600; a pasta 700). Falha de disco: perde só estas linhas."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps({k: v for k, v in r.items() if not k.startswith("_")}, ensure_ascii=False,
+                                   separators=(",", ":"), sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def db_locks_read(path):
+    """Registros do db_locks.jsonl (linhas ilegíveis puladas), com t = epoch do ts."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                t = iso_epoch(r.get("ts")) if isinstance(r, dict) else None
+                if t is not None:
+                    r["t"] = t
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def db_locks_prune(path, now):
+    """Retenção (30 dias) e teto de tamanho; só reescreve quando há o que remover."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            first = f.readline()
+    except OSError:
+        return False
+    try:
+        t0 = iso_epoch(json.loads(first).get("ts"))
+    except (ValueError, AttributeError):
+        t0 = None
+    if t0 is not None and t0 >= now - DB_LOCKS_KEEP and size <= DB_LOCKS_MAX_BYTES:
+        return False
+    lines = [json.dumps({k: v for k, v in r.items() if k != "t"}, ensure_ascii=False, separators=(",", ":"),
+                        sort_keys=True) + "\n" for r in db_locks_read(path) if r["t"] >= now - DB_LOCKS_KEEP]
+    total = sum(len(x.encode("utf-8")) for x in lines)
+    i = 0
+    if total > DB_LOCKS_MAX_BYTES:                                  # passou do teto: ficam as mais novas (metade)
+        while total > DB_LOCKS_MAX_BYTES // 2:
+            total -= len(lines[i].encode("utf-8"))
+            i += 1
+    text = "".join(lines[i:])
+    try:
+        write_private(path, text)
+    except OSError:
+        return False
+    return True
+
+
+# ---- ops do canal diag (docs/DIAGNOSTICO.md §4.3): histórico local, sem assinatura ----
+DIAG_HIST = {"report": None, "sync_dir": None}    # preenchido na partida do coletor (diag_hist_setup)
+DIAG_HIST_DAYS = 31                # período máximo (desde..ate)
+DIAG_HIST_RES = {"1min": 60, "5min": 300, "1h": 3600}
+DIAG_HIST_MAX_ROWS = 200000        # linhas por chamada do relatorio (passou = truncado_por linhas)
+DIAG_HIST_FIELD_RE = re.compile(r"^[A-Za-z0-9_.!-]{1,96}$")
+DIAG_HIST_DEFAULT = ["db_n"] + [x[0] for x in DB_FIELDS] + ["cpu_avg", "cpu_max", "mem_avg", "mem_max"]
+DIAG_LOCKS_LIMIT = (500, 2000)     # padrão / máximo de linhas do bloqueios
+
+
+def diag_hist_setup(report, sync_dir):
+    DIAG_HIST.update(report=report, sync_dir=sync_dir)
+
+
+def diag_hist_period(args):
+    """(desde, ate) em epoch, validados (C2021)."""
+    a, b = iso_epoch(args.get("desde")), iso_epoch(args.get("ate"))
+    if a is None or b is None or b < a or b - a > DIAG_HIST_DAYS * 86400:
+        raise diag_erro("C2021", "desde/ate: ISO-8601, ate >= desde, no máximo %d dias" % DIAG_HIST_DAYS)
+    return a, b
+
+
+def diag_hist_ctx(ctx, k):
+    v = getattr(ctx, k, None)
+    return v if v is not None else DIAG_HIST.get(k)
+
+
+def diag_hist_stop(ctx):
+    """'tempo' (passou do prazo) | 'cancelado' | None."""
+    canc = getattr(ctx, "cancelado", None)
+    if callable(canc) and canc():
+        return "cancelado"
+    prazo = getattr(ctx, "prazo", None)
+    if prazo is not None and time.monotonic() > prazo:
+        return "tempo"
+    return None
+
+
+def op_relatorio(ctx, args, emit):
+    """Lê o relatório local (seek_ts) e agrega por intervalo: linhas [ts, campo, avg, max]. avg ponderada por win.
+    Com os campos padrão (ou 'dbapp' na lista) inclui o top por aplicação como campo 'dbapp:<nome>'."""
+    a, b = diag_hist_period(args)
+    res = DIAG_HIST_RES.get(args.get("resolucao", "5min"))
+    campos = args.get("campos")
+    if res is None or (campos is not None and (not isinstance(campos, list) or not 1 <= len(campos) <= 100 or not all(
+            isinstance(c, str) and DIAG_HIST_FIELD_RE.match(c) for c in campos))):
+        raise diag_erro("C2021", "resolucao: 1min|5min|1h; campos: lista de 1 a 100 chaves da linha DATA")
+    apps = campos is None or "dbapp" in campos
+    campos = [c for c in (campos or DIAG_HIST_DEFAULT) if c != "dbapp"]
+    path = diag_hist_ctx(ctx, "report")
+    if not path or not os.path.isfile(path):
+        raise diag_erro("C2025", "relatório local não encontrado")
+    st = {"rows": 0, "trunc": None, "lines": 0}
+    cur = {"b": None, "acc": {}}
+
+    def flush():
+        if cur["b"] is None:
+            return True
+        ts = iso_at(cur["b"])
+        order = campos + sorted(k for k in cur["acc"] if k not in campos)
+        for k in order:
+            acc = cur["acc"].get(k)
+            if acc is None:
+                continue
+            if st["rows"] >= DIAG_HIST_MAX_ROWS:
+                st["trunc"] = "linhas"
+                return False
+            if emit([ts, k, round(acc[0] / acc[1], 3) if acc[1] else None, acc[2]]) is False:
+                st["trunc"] = "interrompido"
+                return False
+            st["rows"] += 1
+        cur["b"], cur["acc"] = None, {}
+        return True
+
+    def add(k, v, w):
+        acc = cur["acc"].setdefault(k, [0.0, 0.0, None])
+        acc[0] += v * w
+        acc[1] += w
+        acc[2] = v if acc[2] is None or v > acc[2] else acc[2]
+
+    try:
+        f = open(path, "rb")
+    except OSError:
+        raise diag_erro("C2025", "relatório local sem permissão de leitura")
+    with f:
+        f.seek(seek_ts(path, a, os.path.getsize(path)))
+        for raw in f:
+            if not raw.startswith(b"DATA ts="):
+                continue
+            st["lines"] += 1
+            if st["lines"] % 2000 == 0:
+                why = diag_hist_stop(ctx)
+                if why:
+                    st["trunc"] = why
+                    break
+            kv = data_kv(raw.decode("utf-8", "replace"))
+            t = iso_epoch(kv.get("ts"))
+            if t is None or t < a:
+                continue
+            if t > b:
+                break
+            bk = int((t - 1) // res * res)
+            if bk != cur["b"]:
+                if not flush():
+                    break
+                cur["b"] = bk
+            try:
+                w = float(kv.get("win") or 0) or 1.0
+            except ValueError:
+                w = 1.0
+            for k in campos:
+                try:
+                    v = float(kv[k])
+                except (KeyError, ValueError):
+                    continue
+                if v == v:
+                    add(k, v, w)
+            if apps:
+                for name, m in db_apps(kv):
+                    add("dbapp:" + name, float(m), w)
+        if st["trunc"] is None:
+            flush()
+    extra = {"resolucao_s": res, "janelas": st["lines"]}
+    if st["trunc"] in ("linhas", "tempo"):
+        extra["truncado_por"] = st["trunc"]
+    return extra
+
+
+def op_bloqueios(ctx, args, emit):
+    """Esperas de lock do db_locks.jsonl no período, uma linha por espera (pid + início): ts da 1ª vez vista, maior
+    espera, bloqueadores somados, estado e consulta da última linha (texto como está)."""
+    a, b = diag_hist_period(args)
+    lim = args.get("limite", DIAG_LOCKS_LIMIT[0])
+    if not is_int(lim) or not 1 <= lim <= DIAG_LOCKS_LIMIT[1]:
+        raise diag_erro("C2021", "limite: 1 a %d" % DIAG_LOCKS_LIMIT[1])
+    d = diag_hist_ctx(ctx, "sync_dir")
+    merged = {}
+    for r in db_locks_read(os.path.join(d, DB_LOCKS_FILE)) if d else []:
+        if not a <= r["t"] <= b:
+            continue
+        k = (r.get("pid"), r.get("inicio"))
+        m = merged.get(k)
+        if m is None:
+            merged[k] = dict(r, bloqueado_por=list(r.get("bloqueado_por") or []))
+            continue
+        for p in r.get("bloqueado_por") or []:
+            if p not in m["bloqueado_por"]:
+                m["bloqueado_por"].append(p)
+        m["espera_s"] = max(m.get("espera_s") or 0, r.get("espera_s") or 0)
+        m.update({x: r.get(x) for x in ("estado", "consulta", "consulta_sha256") if r.get(x) is not None})
+    rows = sorted(merged.values(), key=lambda r: r["t"])
+    extra = {"total": len(rows)}
+    if len(rows) > lim:
+        rows, extra["truncado_por"] = rows[:lim], "linhas"
+    for r in rows:
+        if emit([r.get("ts"), r.get("pid"), r.get("bloqueado_por"), r.get("aplicacao"), r.get("estado"),
+                 r.get("espera_s"), r.get("consulta_sha256"), str(r.get("consulta") or "")[:DBCONN_QUERY_MAX]]) is False:
+            break
+    return extra
+
+
+DIAG_COLS_HISTORICO = {"relatorio": ["ts", "campo", "avg", "max"],
+                       "bloqueios": ["ts", "pid", "bloqueado_por", "aplicacao", "estado", "espera_s", "consulta_sha256",
+                                     "consulta"]}
+DIAG_OPS_HISTORICO = {
+    "relatorio": (op_relatorio, {"assina": False, "banco": False, "plataformas": ("linux", "windows"),
+                                 "colunas": DIAG_COLS_HISTORICO["relatorio"]}),
+    "bloqueios": (op_bloqueios, {"assina": False, "banco": False, "plataformas": ("linux", "windows"),
+                                 "colunas": DIAG_COLS_HISTORICO["bloqueios"]}),
+}
 
 
 # --------------------------------------------------------------------------
@@ -12042,8 +14849,8 @@ class OrderStats:
         consulta = None (mantém os anteriores; as estatísticas seguem); conexão caída = DbError."""
         pg = self.conn_for(c, ORDER_STATS_READ_MS)
         try:
-            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d"
-                      % (ORDER_STATS_READ_MS, ORDER_STATS_LOCK_MS))
+            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d%s"
+                      % (ORDER_STATS_READ_MS, ORDER_STATS_LOCK_MS, SQL_RO_SNAPSHOT))
             rows = pg.query(C2STAT_Q_EMPRESAS, [], 50, DB_MAX_MSG)[2]
             pg.simple("COMMIT")
         except DbError as e:
@@ -13563,24 +16370,8 @@ class Profiler:
         return d
 
     def log_candidates(self, sets, num):
-        """Arquivos de log do PostgreSQL legíveis pelo agente (só com o banco nesta máquina)."""
-        host = str((self.db.cfg or {}).get("host") or "")
-        if not (host in ("", "127.0.0.1", "localhost", "::1") or host.startswith("/")):
-            return []
-        g = lambda n: sets[n][1] if n in sets and sets[n][1] else ""
-        if g("logging_collector") == "on" and g("log_directory"):
-            base = g("log_directory")
-            if not os.path.isabs(base):
-                if not g("data_directory"):
-                    return []
-                base = os.path.join(g("data_directory"), base)
-            files = glob.glob(os.path.join(base, "*"))
-        else:
-            major = "9.6" if 0 < num < 100000 and num // 100 == 906 else (
-                "%d.%d" % (num // 10000, num // 100 % 100) if num < 100000 else str(num // 10000))
-            files = glob.glob(os.path.join(PROF_PGLOG_DIR, "postgresql-%s-*.log" % major))
-        files = [f for f in files if os.path.isfile(f) and os.access(f, os.R_OK)]
-        return sorted(files, key=lambda f: os.path.getmtime(f))[-5:]
+        """Arquivos de log do PostgreSQL legíveis pelo agente (só com o banco nesta máquina): os 5 mais novos."""
+        return pg_log_files((self.db.cfg or {}).get("host"), sets, num)
 
     @staticmethod
     def notes(d, pgss_err):
@@ -14700,13 +17491,13 @@ def file_url_ok(url, fid, relays):
 
 def file_opener():
     """HTTPS até o depósito: mesma cadeia do relay (raízes ISRG embutidas) e o proxy do ambiente (https_proxy)."""
-    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=sql_relay_ctx()))
+    return https_opener(urllib.request.HTTPSHandler(context=sql_relay_ctx()))      # sem https -> http (N7)
 
 
 # --------------------------------------------------------------------------
 # Receber arquivos dos servidores na central (v2.22, contrato em docs/RECEBER_ARQUIVOS.md): a central navega nas
 # pastas do servidor (listagem assinada, só leitura) e pede um arquivo; o agente sobe para o depósito do relay com um
-# token de uso único (Authorization: C2Up) e a central baixa de lá. Segredos ficam bloqueados (fs_blocked).
+# token de uso único (Authorization: C2Up) e a central baixa de lá. Só os segredos do monitor ficam bloqueados (fs_blocked).
 # --------------------------------------------------------------------------
 FS_INBOX = "fs"                    # db_requests/{sid}/fs/{rid}: listar uma pasta
 PULL_INBOX = "pull"                # db_requests/{sid}/pull/{fid}: trazer um arquivo
@@ -14723,12 +17514,6 @@ PULL_CHUNK = 8 * 1024 * 1024       # bytes por PUT no depósito
 PULL_READ = 1 << 20                # bytes por leitura do arquivo (SHA-256 em streaming)
 PULL_REFUSE = {"pedido_invalido", "url_nao_permitida", "sem_chave", "assinatura", "expirado", "bloqueado", "vazio",
                "tamanho", "nao_e_arquivo"}   # recusas (antes de ler); o resto = erro
-FS_SECRET_DIRS = (".ssh", ".aws", ".gnupg")
-FS_SECRET_NAMES = (".pgpass", ".netrc", ".git-credentials", "pgpass.conf")
-FS_SECRET_KEYS = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
-FS_LINUX_TREES = ("/proc", "/sys", "/dev", "/run/secrets")
-FS_LINUX_PREFIX = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers")
-FS_WIN_TREES = ("\\windows\\system32\\config", "\\windows\\repair")
 
 
 def fs_sig(key, sid, rid, path, ts):
@@ -14760,37 +17545,23 @@ def fs_path_ok(path, windows=None):
 
 
 def fs_blocked(path, agent=(), sync_dir=None, inbox=None, windows=None):
-    """Caminho (absoluto, já com os links resolvidos) que a central não pode listar nem trazer (RECEBER_ARQUIVOS.md
-    §5): segredos do agente (tokens, chave do catálogo, chave do editor SQL, SYNC_DIR), do sistema e de usuários.
-    No Windows a comparação não diferencia maiúsculas. Na dúvida bloqueia (nomes comparados em minúsculas)."""
+    """Caminho (absoluto, já com os links resolvidos) que a central e o diagnóstico não podem listar nem trazer
+    (RECEBER_ARQUIVOS.md §5, decisão do usuário 2026-11-27): só os segredos do próprio monitor, com os quais daria
+    para assinar pedidos e pular a autorização — server_monitor.token/.live/.catkey, server_monitor_sql.key (em
+    `agent`) e o SYNC_DIR inteiro (estado com token/chave). O resto do servidor é leitura livre. `inbox` fica por
+    compatibilidade. No Windows a comparação não diferencia maiúsculas."""
     windows = IS_WINDOWS if windows is None else windows
     pm = ntpath if windows else posixpath
 
     def norm(p):
         return pm.normcase(pm.normpath(p))
-
-    def under(p, d):
-        d = norm(d)
-        return p == d or p.startswith(d.rstrip(pm.sep) + pm.sep)
     p = norm(path)
-    if any(p == norm(a) for a in agent) or (sync_dir and under(p, sync_dir)):
+    if any(p == norm(a) for a in agent):
         return True
-    low = [x.lower() for x in p.split(pm.sep) if x]
-    base = low[-1] if low else ""
-    if any(x in FS_SECRET_DIRS for x in low) or base in FS_SECRET_NAMES:
-        return True
-    if windows:
-        rest = p[2:] if len(p) >= 2 and p[1] == ":" else p
-        if any(rest == d or rest.startswith(d + "\\") for d in FS_WIN_TREES) or base.startswith("ntuser.dat"):
-            return True
-    else:
-        if any(under(p, d) for d in FS_LINUX_TREES) or p.startswith(FS_LINUX_PREFIX):
-            return True
-        if posixpath.dirname(p) == "/etc/ssh" and base.endswith("_key"):
-            return True
-    if base.startswith(FS_SECRET_KEYS) and not base.endswith(".pub"):
-        return True
-    return base.endswith((".key", ".pem")) and not (inbox and under(p, inbox))
+    if sync_dir:
+        d = norm(sync_dir)
+        return p == d or p.startswith(d.rstrip(pm.sep) + pm.sep)
+    return False
 
 
 def fs_name(name):
@@ -15494,33 +18265,18 @@ class FileReceiver:
             e.path = real
             raise e
         try:
-            it = os.scandir(real)
+            total, ents = fs_scan(real, FS_MAX_ENTRIES, self.blocked)
         except OSError as ex:
             e = self.fs_error(ex, real, "pasta")
             e.path = real
             raise e
-        items = []
-        with it:
-            for en in it:
-                try:
-                    link = en.is_symlink()
-                    kind = "l" if link else "d" if en.is_dir(follow_symlinks=False) else (
-                        "f" if en.is_file(follow_symlinks=False) else "o")
-                except OSError:
-                    link, kind = False, "o"
-                items.append((0 if kind == "d" else 1, en.name.lower(), en.name, kind, link, en))
-        total = len(items)
-        keep = heapq.nsmallest(FS_MAX_ENTRIES, items, key=lambda x: x[:3])
         entries = {}
-        for i, (_, _, name, kind, link, en) in enumerate(keep):
-            e = {"n": fs_name(name), "t": kind, "b": False}
-            with contextlib.suppress(OSError, ValueError, OverflowError):
-                st = en.stat(follow_symlinks=False)
-                e["m"] = int(st.st_mtime * 1000)
-                if kind == "f":
-                    e["s"] = int(st.st_size)
-            full = os.path.join(real, name)
-            e["b"] = self.blocked(full) or (link and self.blocked(os.path.realpath(full)))
+        for i, x in enumerate(ents):
+            e = {"n": fs_name(x["name"]), "t": x["kind"], "b": x["blocked"]}
+            if x["mtime_ms"] is not None:
+                e["m"] = x["mtime_ms"]
+            if x["size"] is not None:
+                e["s"] = x["size"]
             entries["%04d" % i] = e
         parent = os.path.dirname(real)
         doc = self.fs_doc("ok", real)
@@ -15807,6 +18563,1419 @@ class FileReceiver:
         with contextlib.suppress(Exception):
             resp.read()
             resp.close()
+
+
+# ---- 2.28 c1 ----
+# Diagnóstico pelo canal do editor SQL, ops de arquivo (docs/DIAGNOSTICO.md §4.1): fontes, listar, ler, buscar. Todas
+# assinadas (c2-diag-v1, conferida pelo despacho do canal) e só leitura. Caminho absoluto, links resolvidos e
+# fs_blocked (o mesmo da tela Arquivos: só os segredos do monitor); o texto volta como está (leitura livre, sem
+# máscara). Orçamento por chamada: DIAG_MAX_BYTES lidos e DIAG_MAX_S, com Pacer e pausa
+# quando a pressão de E/S passa de PSI_BUSY. Funções no formato fn(ctx, args, emit) -> dict:
+#   ctx (montado pelo canal; tudo opcional com getattr): windows, base (pasta do agente), sync_dir, report (relatório),
+#       cancelado() -> bool, prazo (time.monotonic absoluto), orcamento_bytes, pacer (Pacer), db_query(sql) -> linhas
+#       (levanta se falhar) e/ou db_cfg (conexão do DbAgent: host/port/dbname/user/password/sslmode);
+#   emit(linha: list) -> False quando a execução deve parar (cancelada, sem crédito);
+#   retorno: o dict 'extra' do fim; as chaves 'truncado_por' e 'bytes_lidos' (quando presentes) são campos do próprio
+#       quadro 'fim' (o canal as tira do extra).
+DIAG_MAX_BYTES = 256 << 20         # bytes lidos por chamada (agent_config.diag só reduz)
+DIAG_MAX_S = 30                    # s por chamada
+DIAG_BLOCK = 1 << 20               # bloco de leitura da busca
+DIAG_TAIL_BLOCK = 1 << 16          # bloco da leitura da cauda (de trás para frente) e da busca binária
+DIAG_LINE_MAX = 8192               # bytes por linha devolvida (o resto vira "…")
+DIAG_READ_MAX, DIAG_READ_DEFAULT = 1 << 20, 1 << 16
+DIAG_TAIL_MAX, DIAG_TAIL_DEFAULT = 5000, 200
+DIAG_LIST_MAX, DIAG_LIST_DEFAULT = 2000, 500
+DIAG_SOURCES_MAX = 2000
+DIAG_PGLOG_DAYS = 14               # pg_log: arquivos alterados nos últimos 14 dias
+DIAG_PATTERN_MAX, DIAG_REGEX_MAX = 1000, 200
+DIAG_CTX_MAX = 5
+DIAG_HITS_MAX, DIAG_HITS_DEFAULT = 500, 100
+DIAG_RATE = 16 << 20               # B/s máximos de leitura (Pacer)
+DIAG_PSI_PAUSE = 1.0               # s de pausa enquanto a pressão de E/S estiver acima de PSI_BUSY
+DIAG_TREE_DEPTH = 3                # afv_logs: níveis de subpasta percorridos
+DIAG_SOURCES = ("pg_log", "pg_conf", "afv_logs", "afv_apps", "agente", "sistema")
+DIAG_SYSLOGS = ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log")
+DIAG_PG_ETC = "/etc/postgresql"    # sem banco: /etc/postgresql/<versão>/<cluster>/{postgresql,pg_hba}.conf
+DIAG_PG_DATA = "/var/lib/postgresql"   # sem banco: /var/lib/postgresql/<versão>/<cluster>/postgresql.auto.conf
+DIAG_PG_SETTINGS = ("logging_collector", "log_directory", "data_directory", "config_file", "hba_file",
+                    "server_version_num")
+DIAG_Q_SETTINGS = "SELECT name, setting FROM pg_settings WHERE name IN ('%s')" % "', '".join(DIAG_PG_SETTINGS)
+DIAG_Q_AFV = "SELECT valor FROM admin.parm_sist WHERE nome = 'DIR_AFV_LOCAL'"
+# horário no começo da linha: 2026-11-27 08:00:00, 2026/11/27T08:00:00 (logs Java) ou 27/11/2026 08:00:00 (Delphi),
+# com até 10 caracteres de moldura antes ("[", "------- ")
+DIAG_TS_RE = re.compile(rb"[\[\- \t]{0,10}(?:(\d{4})[-/](\d{2})[-/](\d{2})|(\d{2})/(\d{2})/(\d{4}))[ T]"
+                        rb"(\d{2}):(\d{2}):(\d{2})")
+DIAG_TS_LINE_RE = re.compile(rb"(?m)^" + DIAG_TS_RE.pattern)
+DIAG_BUSCA = threading.Lock()      # uma 'buscar' por vez no agente (outra = C2027)
+def diag_erro(codigo, msg=""):
+    """Exceção do canal diag (DiagErro) com o código C20xx."""
+    return DiagErro(codigo, msg)
+
+
+def pg_local(host):
+    """Banco nesta máquina (socket, localhost ou vazio): só então os caminhos do pg_settings valem aqui."""
+    host = str(host or "")
+    return host in ("", "127.0.0.1", "localhost", "::1") or host.startswith("/")
+
+
+def pg_log_files(host, sets, num, keep=5, days=None, now=None):
+    """Arquivos de log do PostgreSQL legíveis pelo agente, do mais antigo ao mais novo (Profiler e diagnóstico).
+    sets = {nome: (_, valor)} do pg_settings; num = server_version_num (0 = desconhecido: qualquer versão em
+    PROF_PGLOG_DIR, sem os .gz); keep = só os N mais novos (None = todos); days = só os alterados nesse período."""
+    if not pg_local(host):
+        return []
+    g = lambda n: sets[n][1] if n in sets and sets[n][1] else ""
+    if g("logging_collector") == "on" and g("log_directory"):
+        base = g("log_directory")
+        if not os.path.isabs(base):
+            if not g("data_directory"):
+                return []
+            base = os.path.join(g("data_directory"), base)
+        files = glob.glob(os.path.join(base, "*"))
+    elif not num:
+        files = [f for f in glob.glob(os.path.join(PROF_PGLOG_DIR, "postgresql-*.log*")) if not f.endswith(".gz")]
+    else:
+        major = "9.6" if 0 < num < 100000 and num // 100 == 906 else (
+            "%d.%d" % (num // 10000, num // 100 % 100) if num < 100000 else str(num // 10000))
+        files = glob.glob(os.path.join(PROF_PGLOG_DIR, "postgresql-%s-*.log" % major))
+    files = [f for f in files if os.path.isfile(f) and os.access(f, os.R_OK)]
+    if days is not None:
+        lim = (time.time() if now is None else now) - days * 86400
+        files = [f for f in files if os.path.getmtime(f) >= lim]
+    files = sorted(files, key=lambda f: os.path.getmtime(f))
+    return files if keep is None else files[-keep:]
+
+
+def fs_scan(real, limit, blocked, pattern=None, nocase=False):
+    """Núcleo da listagem de uma pasta (fs_listing da v2.22 e op 'listar' do diagnóstico): (total, entradas) com as
+    pastas primeiro e depois por nome (sem diferenciar maiúsculas), no máximo `limit`. Entrada: {name, kind
+    (d|f|l|o), link, size (só arquivo; None sem stat), mtime_ms (None sem stat), blocked}. `blocked(caminho)`
+    decide o bloqueio (link: também pelo destino). pattern = glob no nome. Levanta OSError do scandir."""
+    import fnmatch
+    items = []
+    with os.scandir(real) as it:
+        for en in it:
+            if pattern is not None and not (fnmatch.fnmatchcase(en.name.lower(), pattern.lower()) if nocase
+                                            else fnmatch.fnmatchcase(en.name, pattern)):
+                continue
+            try:
+                link = en.is_symlink()
+                kind = "l" if link else "d" if en.is_dir(follow_symlinks=False) else (
+                    "f" if en.is_file(follow_symlinks=False) else "o")
+            except OSError:
+                link, kind = False, "o"
+            items.append((0 if kind == "d" else 1, en.name.lower(), en.name, kind, link, en))
+    out = []
+    for _, _, name, kind, link, en in heapq.nsmallest(limit, items, key=lambda x: x[:3]):
+        e = {"name": name, "kind": kind, "link": link, "size": None, "mtime_ms": None}
+        with contextlib.suppress(OSError, ValueError, OverflowError):
+            st = en.stat(follow_symlinks=False)
+            e["mtime_ms"] = int(st.st_mtime * 1000)
+            if kind == "f":
+                e["size"] = int(st.st_size)
+        full = os.path.join(real, name)
+        e["blocked"] = bool(blocked(full) or (link and blocked(os.path.realpath(full))))
+        out.append(e)
+    return len(items), out
+
+
+# ---- auxiliares do diagnóstico ----
+def diag_windows(ctx):
+    w = getattr(ctx, "windows", None)
+    return IS_WINDOWS if w is None else bool(w)
+
+
+def diag_base(ctx):
+    return getattr(ctx, "base", None) or os.path.dirname(os.path.abspath(__file__))
+
+
+def diag_iso(t):
+    """Epoch → ISO-8601 local com fuso (None se não der)."""
+    try:
+        return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def diag_when(v, name):
+    """Argumento ISO-8601 (com ou sem fuso; 'Z' aceito) → epoch; None se ausente. Inválido = C2021."""
+    if v is None:
+        return None
+    t = iso_epoch(v[:-1] + "+00:00" if isinstance(v, str) and v.endswith("Z") else v) if isinstance(v, str) else None
+    if t is None:
+        raise diag_erro("C2021", "%s inválido (esperado ISO-8601)" % name)
+    return t
+
+
+def diag_int(args, name, lo, hi, default=None):
+    v = args.get(name)
+    if v is None:
+        return default
+    if not is_int(v) or not lo <= v <= hi:
+        raise diag_erro("C2021", "%s deve ser inteiro entre %d e %d" % (name, lo, hi))
+    return v
+
+
+def diag_str(args, name, required=False, maxlen=FS_PATH_MAX):
+    v = args.get(name)
+    if v is None and not required:
+        return None
+    if not isinstance(v, str) or not 1 <= len(v) <= maxlen:
+        raise diag_erro("C2021", "%s deve ser texto de 1 a %d caracteres" % (name, maxlen))
+    return v
+
+
+def diag_bool(args, name):
+    v = args.get(name, False)
+    if v is None:
+        return False
+    if not isinstance(v, bool):
+        raise diag_erro("C2021", "%s deve ser booleano" % name)
+    return v
+
+
+# ---- 2.28 diagsec (rt6: SNT-SMC-0006 D2-D6) ----
+# Segredos de acesso no canal da IA (decisão do usuário 2026-11-27): leitura livre, menos (a) os do monitor — pelo
+# NOME em qualquer pasta (cópia de instalação antiga, temporário .tmp-XXXX-<nome> do write_private, .novo da troca
+# do certificado) e qualquer pasta .server_monitor_sync —, além dos caminhos do agente em execução; (b) os do MeshAgent:
+# .msh/.mshx (servidor + meshid) em QUALQUER pasta, o .db (chave do nó) e o executável (o MeshCentral embute o .msh no
+# fim do MeshAgent.exe/meshagent: exeHandler.js streamExeWithMeshPolicy, lido pelo agente em
+# agentcore.c checkForEmbeddedMSH_ex; o -fullinstall copia o executável inteiro, service-manager.js copyFileSync) em
+# qualquer pasta do MeshAgent: as conhecidas (MeshKeeper, /usr/local/mesh_services/<empresa>/<serviço>/,
+# /usr/local/mesh_daemons/..., /usr/local/mesh, /usr/mesh, %ProgramFiles%\Mesh Agent, %ProgramFiles%\mesh\<serviço>) e
+# qualquer outra que tenha um executável meshagent/MeshAgent.exe ou um .msh/.mshx/.db do MeshAgent ao lado (instalação
+# com companyName/meshServiceName/fileName próprios, ex.: C:\Program Files\C2\Acesso\Acesso.exe). meshagent.* com essas
+# extensões é bloqueado pelo nome em qualquer pasta. A tela Arquivos da central (fs_blocked) segue como antes.
+# Windows (D2): antes de comparar, tira o fluxo (ADS, ':' depois da unidade), ponto/espaço no fim de cada nome e
+# expande nomes 8.3 (GetLongPathNameW); 8.3 que não expandiu = bloqueado. Depois do open (D6): O_NOFOLLOW, arquivo
+# regular, mesma identidade (st_dev/st_ino; no Windows o os.fstat do Python vem do GetFileInformationByHandle: número
+# de série do volume + índice do arquivo) da conferência, fora da identidade dos segredos conhecidos (pega hardlink) e
+# caminho do descritor (/proc/self/fd, F_GETPATH, GetFinalPathNameByHandleW) conferido de novo.
+DIAG_MESH_LINUX_EXTRA = ("/usr/local/mesh", "/usr/local/mesh_daemons", "/usr/mesh")   # raízes (qualquer subpasta)
+DIAG_MESH_EXT_RE = re.compile(r"\.(msh|mshx|db)([.~_-][^\\/]*)?$", re.IGNORECASE)       # x.msh, x.db, x.db.old.1...
+DIAG_MESH_ANY_RE = re.compile(r"\.mshx?([.~_-][^\\/]*)?$", re.IGNORECASE)              # .msh em qualquer pasta
+# rt2b (D3): o radical meshagent com qualquer sufixo sem ponto (meshagent64-C2.exe, "MeshAgent (1).exe",
+# meshagent_x86-64) e os instaladores meshinstall*.sh; meshagent.log segue livre.
+DIAG_MESH_NAME_RE = re.compile(r"^(meshagent[\w ()-]*(\.exe)?((\.(msh|mshx|db)|[.~_-](old|bak|new|tmp|orig|novo|\d+))"
+                               r"[^\\/]*)?|meshinstall[^\\/]*\.sh)$", re.IGNORECASE)    # executável e cópias
+# rt2b (D5): radical server_monitor + extensão de segredo com qualquer coisa antes, no meio e depois de um separador
+# ("server_monitor - Copia.catkey", "copia_server_monitor.catkey", "server_monitor.catkey (1)", .tmp-XXXX-...) e
+# qualquer *.catkey (extensão só nossa); usado com search no nome.
+DIAG_MON_SECRET_RE = re.compile(r"(server_monitor[^\\/]*\.(token|live|catkey)|server_monitor_sql[^\\/]*\.key|"
+                                r"\.catkey)([^a-z0-9][^\\/]*)?$", re.IGNORECASE)
+DIAG_SHORT_RE = re.compile(r"^[^.~]{1,6}~\d+(\.[^.]{0,3})?$")                         # PROGRA~1, SERVER~1.CAT
+DIAG_DIR_TTL = 5.0
+_diag_dir_cache = {}
+
+
+def win_long_path(path):
+    """Nome longo de um caminho do Windows (GetLongPathNameW; inexistente = expande a pasta e mantém o nome). Fora
+    do Windows ou sem a API, o próprio caminho."""
+    if not IS_WINDOWS or ctypes is None or not hasattr(ctypes, "windll"):
+        return path
+    k32 = ctypes.windll.kernel32
+
+    def one(p):
+        n = k32.GetLongPathNameW(p, None, 0)
+        if not n:
+            return None
+        buf = ctypes.create_unicode_buffer(n + 1)
+        m = k32.GetLongPathNameW(p, buf, n + 1)
+        return buf.value if 0 < m <= n else None
+    got = one(path)
+    if got is None:
+        head, tail = ntpath.split(path)
+        h = one(head) if head and head != path else None
+        got = ntpath.join(h, tail) if h else path
+    return got
+
+
+def diag_win_norm(path):
+    """(caminho como o Windows o abre, tinha_fluxo): sem ':fluxo'/'::$DATA', sem ponto/espaço no fim dos nomes,
+    8.3 expandido (win_long_path)."""
+    drive, rest = path[:2], path[2:]
+    parts, ads = [], False
+    for comp in rest.split("\\"):
+        if ":" in comp:
+            ads, comp = True, comp.split(":", 1)[0]
+        comp = comp.rstrip(" .")
+        if comp:
+            parts.append(comp)
+    p = drive + "\\" + "\\".join(parts)
+    with contextlib.suppress(Exception):
+        p = win_long_path(p) or p
+    return p, ads
+
+
+def diag_dir_info(d, windows):
+    """(é pasta do MeshAgent pelo conteúdo, nomes-base dos .msh/.mshx/.db) do 1º nível da pasta; cache curto."""
+    now = time.time()
+    hit = _diag_dir_cache.get(d)
+    if hit and now - hit[0] < DIAG_DIR_TTL:
+        return hit[1]
+    mesh, stems = False, set()
+    with contextlib.suppress(OSError, ValueError):
+        for name in os.listdir(d):
+            low = name.lower()
+            if DIAG_MESH_NAME_RE.match(low) or DIAG_MESH_ANY_RE.search(low):
+                mesh = True
+            m = re.match(r"^(.+?)\.(msh|mshx|db)\b", low)
+            if m:
+                stems.add(m.group(1))
+    if len(_diag_dir_cache) > 256:
+        _diag_dir_cache.clear()
+    _diag_dir_cache[d] = (now, (mesh, stems))
+    return mesh, stems
+
+
+def diag_mesh_dirs(windows):
+    """(pastas, raízes) conhecidas do MeshAgent: pasta = só o 1º nível; raiz = qualquer subpasta."""
+    if windows:
+        dirs, roots = ([MESH_WIN_DIR] if MESH_WIN_DIR else []), []
+        pf = [os.environ[v] for v in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)") if os.environ.get(v)]
+        pf += ["C:\\Program Files", "C:\\Program Files (x86)"]
+        for x in pf:
+            dirs.append(ntpath.join(x, "Mesh Agent"))
+            roots.append(ntpath.join(x, "mesh"))                # companyName nulo: %ProgramFiles%\mesh\<serviço>
+        return dirs, roots
+    dirs = [MESH_LINUX_DIR]
+    roots = [posixpath.dirname(MESH_LINUX_DIR.rstrip("/"))] + list(DIAG_MESH_LINUX_EXTRA)
+    # pasta do MeshAgent apontada por link: vale também o destino real
+    return dirs + [os.path.realpath(d) for d in dirs], roots + [os.path.realpath(r) for r in roots]
+
+
+def diag_mesh_secret(path, windows):
+    """Caminho (absoluto, normalizado) é segredo do MeshAgent? .msh/.mshx e meshagent.<segredo> em qualquer pasta;
+    .db e o executável numa pasta do MeshAgent (conhecida ou com o MeshAgent ao lado). Windows sem maiúsculas."""
+    pm = ntpath if windows else posixpath
+
+    def norm(p):
+        return pm.normcase(pm.normpath(p))
+    if windows == IS_WINDOWS and os.path.isdir(path):     # pasta nunca é segredo (a pasta meshagent se lista)
+        return False
+    name = pm.basename(path).lower()
+    if DIAG_MESH_ANY_RE.search(name) or DIAG_MESH_NAME_RE.match(name):
+        return True
+    parent = pm.dirname(norm(path))
+    dirs, roots = diag_mesh_dirs(windows)
+    known = any(parent == norm(d) for d in dirs) or any(
+        parent == norm(r) or parent.startswith(norm(r).rstrip(pm.sep) + pm.sep) for r in roots)
+    mesh, stems = diag_dir_info(pm.dirname(path), windows) if windows == IS_WINDOWS else (False, set())
+    if not (known or mesh):
+        return False
+    if DIAG_MESH_EXT_RE.search(name):
+        return True
+    stem = name[:-4] if name.endswith(".exe") else name
+    return stem in stems                                      # Acesso.exe ao lado de Acesso.msh/Acesso.db
+
+
+def diag_name_secret(path, windows):
+    """Segredo do monitor pelo nome (qualquer pasta) ou caminho dentro de uma pasta .server_monitor_sync."""
+    pm = ntpath if windows else posixpath
+    parts = [x.lower() for x in pm.normpath(path).split(pm.sep)]
+    return bool(DIAG_MON_SECRET_RE.search(pm.basename(path))) or SYNC_DIR.lower() in parts
+
+
+# ---- 2.28 rt2b: memória do kernel/processos e equivalentes no canal diag (SNT-SMC-0006 D7) ----
+# Como root, ler /proc/<pid>/mem (com o endereço do /proc/<pid>/maps) ou /proc/kcore dá a memória do MeshAgent (chave
+# do nó, meshid) e do próprio monitor (catkey, token): o canal recusa (C2024), por COMPONENTES do caminho FINAL (normpath,
+# realpath e caminho do descritor; nunca prefixo de texto), a memória e o que leva a arquivos sem passar pelo bloqueio
+# por nome: /proc/kcore|kmem|kallsyms|kpage*|sysrq-trigger; /proc/<pid|self|thread-self>[/task/<tid>]/{mem, environ,
+# cmdline, mountinfo, pagemap, map_files, fd, root, cwd, exe} e tudo abaixo deles (root/ e cwd/ levam a outro
+# namespace); /dev/* (mem, kmem, port, disco cru e o tmpfs /dev/shm), /run/user/*, /sys/firmware, /sys/kernel/debug.
+# O resto do /proc e do /sys segue legível (decisão do usuário: leitura livre; status, stat, maps, meminfo, cpuinfo,
+# pressure... são o diagnóstico do dia a dia): bloquear /proc inteiro tiraria isso sem fechar nada além da lista.
+# A op `processos` (SO) continua mostrando a cmdline (decisão do usuário; docs/DIAGNOSTICO.md).
+DIAG_PROC_TOP = frozenset(("kcore", "kmem", "kallsyms", "kpagecount", "kpageflags", "kpagecgroup", "kpageidle",
+                           "sysrq-trigger", "kmsg"))     # rt3 (D7-a): kmsg = ler consome o buffer do journald
+DIAG_PROC_PID = frozenset(("mem", "environ", "cmdline", "mountinfo", "pagemap", "map_files", "fd", "root", "cwd",
+                           "exe"))
+DIAG_PID_RE = re.compile(r"^(\d+|self|thread-self)$")
+
+
+def diag_kernel_blocked(path):
+    """Caminho POSIX (absoluto) cai na lista de memória/equivalentes acima? Pelos componentes do normpath."""
+    parts = [c for c in posixpath.normpath(path).split("/") if c]
+    if len(parts) < 2:
+        return False                                      # /proc, /dev, /sys, /run: a pasta em si se lista
+    top, rest = parts[0], parts[1:]
+    if top == "dev":
+        return True
+    if top == "run":
+        return rest[0] == "user" and len(rest) > 1
+    if top == "sys":
+        return rest[0] == "firmware" or rest[:2] in (["kernel", "debug"], ["kernel", "tracing"], ["fs", "bpf"])
+    if top != "proc":
+        return False
+    if rest[0] in DIAG_PROC_TOP:
+        return True
+    if not DIAG_PID_RE.match(rest[0]):
+        return False
+    sub = rest[1:]
+    if rest[0] != "thread-self" and len(sub) >= 2 and sub[0] == "task" and DIAG_PID_RE.match(sub[1]):
+        sub = sub[2:]                                     # /proc/<pid>/task/<tid>/...
+    return bool(sub) and sub[0] in DIAG_PROC_PID
+
+
+# ---- rt3 (D7-a): sistema de arquivos do KERNEL montado fora das raízes conhecidas ----
+# O bloqueio acima só olha o caminho: um procfs montado em outra pasta (bind de chroot de build/resgate, jaula,
+# `mount -t proc` num namespace) daria /tmp/x/self/mem livre. Depois de resolver (diag_path, os.stat) e de abrir
+# (diag_open, os.fstat), o st_dev é procurado no mountinfo (campo 3 maj:min → tipo depois do " - "): tipo de kernel
+# fora da sua raiz = C2024 em qualquer pasta; dentro da raiz vale a lista por caminho acima. Tipos: proc → /proc;
+# sysfs, debugfs, tracefs, securityfs, bpf, configfs, pstore, efivarfs, cgroup/cgroup2, fusectl, binfmt_misc → /sys
+# (cgroup/binfmt_misc também aparecem dentro do /proc); devtmpfs/devpts/mqueue → /dev (já bloqueado inteiro).
+# Reserva: st_dev igual ao de os.stat("/proc")/("/sys") também recusa fora da raiz (bind de /proc com mountinfo
+# ilegível). mountinfo ilegível e st_dev desconhecido = segue (disco comum, btrfs com st_dev próprio etc.).
+# Só Linux (DIAG_LINUX); Windows/macOS: sem mountinfo, nada muda. Sem cache (RT-FINAL D7-2: um st_dev reaproveitado
+# por um procfs novo dentro do prazo do cache passava): o mountinfo é relido a cada conferência.
+#
+# rt4 (RT-FINAL D7-1/D7-2): o tipo vem do PRÓPRIO descritor aberto, fstatfs(fd).f_type (ctypes, libc), sem cache nem
+# corrida com o st_dev; tipo de kernel (DIAG_KERNEL_MAGIC) só é aceito na montagem CANÔNICA dele (DIAG_KERNEL_MNT,
+# ponto de montagem pelo mnt_id do /proc/self/fdinfo/<fd> → campos 4/5 do mountinfo: ponto = base + raiz), e aí vale a lista por
+# caminho acima. Qualquer outra posição = C2024, inclusive dentro da raiz (bind de /proc em /proc/sys/kernel/random,
+# debugfs em /sys/kernel/config). debugfs/tracefs/bpf/efivarfs/devpts/mqueue: recusados em qualquer lugar (as raízes
+# canônicas deles já são bloqueadas por caminho). Sem como saber a montagem de um descritor de kernel = C2024. Sem
+# fstatfs (ctypes ausente/libc sem a função) = cai no mountinfo/st_dev acima.
+DIAG_LINUX = sys.platform.startswith("linux")
+DIAG_MOUNTINFO = "/proc/self/mountinfo"
+DIAG_FDINFO = "/proc/self/fdinfo/%d"
+DIAG_KERNEL_FS = {"proc": ("/proc",), "sysfs": ("/sys",), "debugfs": ("/sys",), "tracefs": ("/sys",),
+                  "securityfs": ("/sys",), "bpf": ("/sys",), "configfs": ("/sys",), "pstore": ("/sys",),
+                  "efivarfs": ("/sys",), "cgroup": ("/sys",), "cgroup2": ("/sys",), "fusectl": ("/sys",),
+                  "binfmt_misc": ("/proc", "/sys"), "devtmpfs": ("/dev",), "devpts": ("/dev",), "mqueue": ("/dev",)}
+DIAG_KERNEL_MAGIC = {0x9fa0: "proc", 0x62656572: "sysfs", 0x64626720: "debugfs", 0x74726163: "tracefs",
+                     0x73636673: "securityfs", 0xcafe4a11: "bpf", 0x27e0eb: "cgroup", 0x63677270: "cgroup2",
+                     0x62656570: "configfs", 0x6165676c: "pstore", 0xde5e81e4: "efivarfs", 0x42494e4d: "binfmt_misc",
+                     0x65735543: "fusectl", 0x1cd1: "devpts", 0x19800202: "mqueue"}
+DIAG_KERNEL_MNT = {"proc": ("/proc",), "sysfs": ("/sys",), "securityfs": ("/sys/kernel/security",),
+                   "cgroup": ("/sys/fs/cgroup/*",), "cgroup2": ("/sys/fs/cgroup", "/sys/fs/cgroup/unified"),
+                   "configfs": ("/sys/kernel/config",), "pstore": ("/sys/fs/pstore",),
+                   "binfmt_misc": ("/proc/sys/fs/binfmt_misc",), "fusectl": ("/sys/fs/fuse/connections",)}
+DIAG_LIBC = []                                            # [função fstatfs] ou [None] (sem ctypes/libc)
+
+
+def diag_mountinfo():
+    """Linhas do DIAG_MOUNTINFO divididas em campos (sem cache); None se ilegível."""
+    try:
+        with open(DIAG_MOUNTINFO, encoding="utf-8", errors="replace") as fh:
+            return [line.split() for line in fh]
+    except (OSError, ValueError):
+        return None
+
+
+def diag_mnt_unescape(text):
+    """Ponto de montagem do mountinfo com os escapes octais (\\040 espaço, \\012 nova linha...) desfeitos."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def diag_fs_type(dev):
+    """Tipo do sistema de arquivos do st_dev pelo DIAG_MOUNTINFO (relido a cada chamada); None = não achado/ilegível."""
+    want = "%d:%d" % (os.major(dev), os.minor(dev))
+    for f in diag_mountinfo() or ():
+        if len(f) > 2 and f[2] == want and "-" in f[6:]:
+            i = f.index("-", 6)
+            if i + 1 < len(f):
+                return f[i + 1]
+    return None
+
+
+def diag_kernel_fs(dev, paths):
+    """st_dev de um sistema de arquivos do kernel e algum dos caminhos (real/descritor) fora da raiz dele? Só Linux."""
+    if not DIAG_LINUX:
+        return False
+    roots = DIAG_KERNEL_FS.get(diag_fs_type(dev) or "")
+    if roots is None:
+        roots = ()
+        for r in ("/proc", "/sys"):
+            with contextlib.suppress(OSError, ValueError):
+                if os.stat(r).st_dev == dev:
+                    roots = (r,)
+        if not roots:
+            return False
+    for p in paths:
+        if not p:
+            continue
+        n = posixpath.normpath(p)
+        if not any(n == r or n.startswith(r + "/") for r in roots):
+            return True
+    return False
+
+
+def diag_fstatfs_type(fd):
+    """f_type do fstatfs(fd) (ctypes; o 1º campo da struct statfs, um long), sem sinal de 32 bits; None = sem como
+    saber (sem ctypes, libc sem fstatfs ou a chamada falhou). Fora do Linux = None: o offset 0 só é o f_type na struct
+    do Linux (no macOS é o f_bsize; f_type fica no offset 60), e só o Linux usa a função (D-2, RT-FINAL3)."""
+    if not DIAG_LINUX:
+        return None
+    if not DIAG_LIBC:
+        fn = None
+        try:
+            import ctypes as ct
+            fn = ct.CDLL(None, use_errno=True).fstatfs
+            fn.argtypes, fn.restype = [ct.c_int, ct.c_void_p], ct.c_int
+        except (ImportError, OSError, AttributeError, TypeError):
+            fn = None
+        DIAG_LIBC[:] = [fn]
+    fn = DIAG_LIBC[0]
+    if fn is None:
+        return None
+    import ctypes as ct
+    # struct statfs: 120 bytes no Linux x86-64/arm64, mas 2168 no macOS (f_mntonname/f_mntfromname de 1024): com 512
+    # o fstatfs do Mac (só nos testes) escrevia além do buffer e derrubava o processo depois (segfault no teardown)
+    buf = ct.create_string_buffer(4096)
+    try:
+        if fn(fd, buf) != 0:
+            return None
+    except (OSError, ValueError, TypeError, ct.ArgumentError):
+        return None
+    return ct.c_long.from_buffer(buf).value & 0xFFFFFFFF
+
+
+def diag_fd_mount(fd):
+    """(ponto de montagem, raiz dentro do sistema de arquivos, tipo) da montagem do descritor: mnt_id do
+    /proc/self/fdinfo/<fd> → campo 1 do mountinfo. None se não houver como saber."""
+    mnt = None
+    try:
+        with open(DIAG_FDINFO % fd, encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                k, _, v = line.partition(":")
+                if k.strip() == "mnt_id":
+                    mnt = v.strip()
+                    break
+    except (OSError, ValueError):
+        return None
+    if not mnt:
+        return None
+    for f in diag_mountinfo() or ():
+        if len(f) > 6 and f[0] == mnt and "-" in f[6:]:
+            i = f.index("-", 6)
+            if i + 1 < len(f):
+                return diag_mnt_unescape(f[4]), diag_mnt_unescape(f[3]), f[i + 1]
+    return None
+
+
+def diag_kernel_mount_ok(name, mount):
+    """A montagem (ponto, raiz dentro do sistema de arquivos, tipo) põe cada arquivo do tipo de kernel `name` no
+    caminho canônico dele? Ponto = base canônica + raiz (bind de /proc/sys sobre /proc/sys, como nos contêineres, é
+    canônico; bind de /proc em /proc/sys/kernel/random ou de /proc/1 em outro lugar, não). cgroup: a raiz é a do
+    namespace (contêiner), só o ponto conta."""
+    if not mount:
+        return False
+    point, root, fstype = mount
+    if fstype != name:
+        return False
+    point = posixpath.normpath(point)
+    for want in DIAG_KERNEL_MNT.get(name, ()):
+        if want.endswith("/*"):                           # cgroup v1: /sys/fs/cgroup/<controlador>
+            if posixpath.dirname(point) == want[:-2]:
+                return True
+        elif name in ("cgroup", "cgroup2"):
+            if point == want:
+                return True
+        elif point == posixpath.normpath(want + "/" + root.lstrip("/")):
+            return True
+    return False
+
+
+def diag_kernel_fd(fd, paths):
+    """Descritor aberto num sistema de arquivos do kernel fora da montagem canônica (ou de tipo sempre recusado)?
+    Pelo fstatfs(fd).f_type; sem ele, o st_dev no mountinfo (diag_kernel_fs). Só Linux; True = recusar."""
+    if not DIAG_LINUX:
+        return False
+    ft = diag_fstatfs_type(fd)
+    if ft is None:
+        try:
+            return diag_kernel_fs(os.fstat(fd).st_dev, paths)
+        except OSError:
+            return True
+    name = DIAG_KERNEL_MAGIC.get(ft)
+    if name is None:
+        return False
+    if name not in DIAG_KERNEL_MNT:
+        return True                                       # debugfs, tracefs, bpf, efivarfs, devpts, mqueue
+    mount = diag_fd_mount(fd)
+    if not diag_kernel_mount_ok(name, mount):
+        return True
+    point = posixpath.normpath(mount[0])
+    for p in paths:                                       # o caminho tem de estar dentro da própria montagem
+        n = posixpath.normpath(p) if p else None
+        if n and n != point and not n.startswith(point.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def diag_kernel_path(real, folder):
+    """diag_path: abre o caminho conferido (sem seguir o último link, sem travar em FIFO) só para o diag_kernel_fd;
+    sem conseguir abrir, o st_dev do os.stat no mountinfo. True = recusar."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if folder:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(real, flags)
+    except OSError:
+        try:
+            return diag_kernel_fs(os.stat(real).st_dev, [real])
+        except OSError:
+            return False
+    try:
+        return diag_kernel_fd(fd, [real, diag_fd_path(fd)])
+    finally:
+        os.close(fd)
+
+
+def diag_forms(ctx, path):
+    """Formas do caminho a conferir: normalizado, real e, no Windows, as normalizadas (diag_win_norm) de cada uma."""
+    w = diag_windows(ctx)
+    pm = ntpath if w else posixpath
+    forms = [pm.normpath(path)]
+    if w == IS_WINDOWS:                                   # Windows simulado (testes): o realpath daqui não vale
+        with contextlib.suppress(OSError, ValueError):
+            forms.append(os.path.realpath(path))
+    if w:
+        forms += [diag_win_norm(f)[0] for f in list(forms)]
+    return forms
+
+
+def diag_win_short(ctx, path):
+    """Windows: algum nome ainda em 8.3 (PROGRA~1) depois de expandido? Sem como saber o nome longo = bloqueado."""
+    return diag_windows(ctx) and any(DIAG_SHORT_RE.match(c) for c in diag_win_norm(path)[0][3:].split("\\"))
+
+
+def diag_blocked(ctx, path):
+    """fs_blocked para o diagnóstico: os segredos do monitor (caminhos do agente em execução e os nomes em qualquer
+    pasta) e, só aqui, os do MeshAgent (diag_mesh_secret); pelo caminho normalizado, pelo destino real e, no Windows,
+    sem fluxo/ponto/espaço no fim e com o 8.3 expandido (8.3 que não expandiu = bloqueado)."""
+    base = diag_base(ctx)
+    agent = []
+    for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE):
+        p = os.path.join(base, n)
+        agent += [p, os.path.realpath(p)]
+    sync = os.path.realpath(getattr(ctx, "sync_dir", None) or os.path.join(base, SYNC_DIR))
+    inbox, w = os.path.realpath(os.path.join(base, FILE_DIR)), diag_windows(ctx)
+    for p in diag_forms(ctx, path):
+        if fs_blocked(p, agent, sync, inbox, w) or diag_mesh_secret(p, w) or diag_name_secret(p, w):
+            return True
+        if not w and diag_kernel_blocked(p):              # rt2b (D7): memória e equivalentes
+            return True
+    return diag_win_short(ctx, path)
+
+
+def diag_path(ctx, path, folder=False):
+    """Caminho pedido → caminho real (arquivo regular ou pasta legível). C2021 inválido (no Windows também com fluxo
+    ADS), C2024 bloqueado, C2025 inexistente/sem permissão/tipo errado."""
+    w = diag_windows(ctx)
+    if not fs_path_ok(path, w):
+        raise diag_erro("C2021", "caminho inválido para este servidor: %s" % clip(str(path), 200))
+    if diag_blocked(ctx, path):
+        raise diag_erro("C2024", "caminho bloqueado (segredos): %s" % clip(path, 200))
+    if w:
+        path, ads = diag_win_norm(path)
+        if ads:
+            raise diag_erro("C2021", "fluxo alternativo (':' no nome) não é aceito: %s" % clip(path, 200))
+    real = os.path.realpath(os.path.normpath(path))
+    ok = os.path.isdir(real) if folder else os.path.isfile(real)
+    if not ok or not os.access(real, os.R_OK | (os.X_OK if folder and not w else 0)):
+        raise diag_erro("C2025", "%s inexistente, sem permissão ou de outro tipo: %s" % (
+            "pasta" if folder else "arquivo", clip(real, 200)))
+    if not w and DIAG_LINUX and diag_kernel_path(real, folder):   # rt3/rt4 (D7-a, D7-1/D7-2): fstatfs do descritor
+        raise diag_erro("C2024", "sistema de arquivos do kernel fora da montagem canônica: %s" % clip(real, 200))
+    return real
+
+
+def diag_fd_path(fd):
+    """Caminho do arquivo aberto (Linux /proc/self/fd, macOS F_GETPATH, Windows GetFinalPathNameByHandleW); None se
+    não houver como saber."""
+    if IS_WINDOWS:
+        try:
+            h = msvcrt.get_osfhandle(fd)
+            k32 = ctypes.windll.kernel32
+            buf = ctypes.create_unicode_buffer(32768)
+            n = k32.GetFinalPathNameByHandleW(ctypes.c_void_p(h), buf, len(buf), 0)
+        except Exception:
+            return None
+        if not 0 < n < len(buf):
+            return None
+        p = buf.value
+        return "\\\\" + p[8:] if p.startswith("\\\\?\\UNC\\") else p[4:] if p.startswith("\\\\?\\") else p
+    link = "/proc/self/fd/%d" % fd
+    with contextlib.suppress(OSError):
+        if os.path.islink(link):
+            p = os.readlink(link)
+            return p[:-10] if p.endswith(" (deleted)") else p
+    if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+        with contextlib.suppress(OSError, ValueError):
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0])
+    return None
+
+
+def diag_secret_ids(ctx):
+    """Identidades (st_dev, st_ino) dos segredos conhecidos: os do agente, o SYNC_DIR (1º nível) e os do MeshAgent nas
+    pastas conhecidas. Um hardlink para um deles tem a mesma identidade."""
+    base, w = diag_base(ctx), diag_windows(ctx)
+    paths = [os.path.join(base, n) for n in (TOKEN_FILE, LIVE_FILE, CATKEY_FILE, SQL_KEY_FILE)]
+    dirs = [getattr(ctx, "sync_dir", None) or os.path.join(base, SYNC_DIR)]
+    if w == IS_WINDOWS:
+        dirs += diag_mesh_dirs(w)[0]
+    for d in dirs:
+        with contextlib.suppress(OSError, ValueError):
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if d == dirs[0] or diag_mesh_secret(p, w):
+                    paths.append(p)
+    ids = set()
+    for p in paths:
+        with contextlib.suppress(OSError, ValueError):
+            st = os.stat(p)
+            if st.st_ino:
+                ids.add((st.st_dev, st.st_ino))
+    return ids
+
+
+def diag_open(ctx, real):
+    """Abre para leitura o arquivo conferido por diag_path, sem seguir link no último nome (O_NOFOLLOW) nem travar
+    em FIFO (O_NONBLOCK), e confere DEPOIS de abrir: arquivo regular, mesma identidade da conferência, não é um dos
+    segredos conhecidos (hardlink) e o caminho do descritor não é bloqueado. Falha = C2024/C2025; devolve o arquivo."""
+    try:
+        before = os.stat(real)
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+    except OSError as e:
+        if e.errno == errno.ELOOP:                        # virou link depois da conferência
+            raise diag_erro("C2024", "o arquivo virou link depois da conferência: %s" % clip(real, 200))
+        raise diag_erro("C2025", "não consegui abrir o arquivo: %s" % clip(real, 200))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise diag_erro("C2025", "não é um arquivo comum: %s" % clip(real, 200))
+        ident = (st.st_dev, st.st_ino)
+        if not st.st_ino and not diag_fd_path(fd):        # rt2b (D6): st_ino 0 (FAT/rede) = identidade desconhecida
+            raise diag_erro("C2024", "sem como conferir a identidade do arquivo (sistema de arquivos sem índice): %s"
+                            % clip(real, 200))
+        if ident != (before.st_dev, before.st_ino) and st.st_ino:
+            raise diag_erro("C2024", "o arquivo mudou entre a conferência e a abertura: %s" % clip(real, 200))
+        if st.st_ino and ident in diag_secret_ids(ctx):
+            raise diag_erro("C2024", "caminho bloqueado (segredos): %s" % clip(real, 200))
+        if diag_windows(ctx) == IS_WINDOWS:
+            fp = diag_fd_path(fd)
+            if fp and diag_blocked(ctx, fp):
+                raise diag_erro("C2024", "caminho bloqueado (segredos): %s" % clip(real, 200))
+            if not diag_windows(ctx) and diag_kernel_fd(fd, [real, fp]):     # rt3/rt4: f_type do descritor aberto
+                raise diag_erro("C2024", "sistema de arquivos do kernel fora da montagem canônica: %s" % clip(real, 200))
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def diag_db(ctx, sqls):
+    """Resultados (linhas ou None por consulta) pela conexão do agente; None = sem banco. Usa ctx.db_query ou, sem
+    ela, uma conexão curta READ ONLY com ctx.db_cfg."""
+    q = getattr(ctx, "db_query", None)
+    pg = None
+    if not callable(q):
+        c = getattr(ctx, "db_cfg", None)
+        if not c:
+            return None
+        try:
+            pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
+                        c.get("password") or "", c.get("sslmode"), timeout=10, app="c2_diagnostico")
+        except (DbError, OSError):
+            return None
+
+        def q(sql):
+            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = 5000" + SQL_RO_SNAPSHOT)
+            try:
+                return pg.query(sql, [], 1000)[2]
+            finally:
+                pg.simple("ROLLBACK")
+    out = []
+    try:
+        for sql in sqls:
+            try:
+                out.append(q(sql))
+            except Exception:              # tabela ausente, permissão, conexão caída: só esta consulta
+                out.append(None)
+    finally:
+        if pg is not None:
+            with contextlib.suppress(Exception):
+                pg.close()
+    return None if out and out[0] is None else out
+
+
+def diag_glob_files(pattern, ext=None):
+    out = []
+    for f in glob.glob(pattern):
+        if (ext is None or f.lower().endswith(ext)) and os.path.isfile(f):
+            out.append(f)
+    return sorted(out)
+
+
+def diag_tree(d, depth=DIAG_TREE_DEPTH):
+    """Arquivos de uma pasta e de até `depth` níveis de subpastas (sem seguir links de pasta)."""
+    out = []
+    try:
+        with os.scandir(d) as it:
+            ents = list(it)
+    except OSError:
+        return out
+    for en in sorted(ents, key=lambda e: e.name.lower()):
+        with contextlib.suppress(OSError):
+            if en.is_file():
+                out.append(en.path)
+            elif depth > 0 and en.is_dir(follow_symlinks=False):
+                out += diag_tree(en.path, depth - 1)
+    return out
+
+
+def diag_sources(ctx):
+    """(banco_ok, [(fonte, caminho)]) das fontes conhecidas (DIAGNOSTICO.md §4.1), sem repetir arquivo."""
+    win, base = diag_windows(ctx), diag_base(ctx)
+    host = (getattr(ctx, "db_cfg", None) or {}).get("host")
+    res = diag_db(ctx, (DIAG_Q_SETTINGS, DIAG_Q_AFV))
+    banco = res is not None
+    sets = {r[0]: ("", r[1]) for r in (res[0] if banco else []) if len(r) >= 2 and r[1] is not None}
+    num = int(sets["server_version_num"][1]) if str(sets.get("server_version_num", ("", ""))[1]).isdigit() else 0
+    out = []
+    local = diag_pg_local(ctx) if not banco and not win else []   # sem banco: pastas de dados achadas aqui
+    # pg_log
+    if banco or not win:
+        for f in pg_log_files(host if banco else "", sets, num, keep=None, days=DIAG_PGLOG_DAYS):
+            out.append(("pg_log", f))
+    for lsets, lnum, _ in local:
+        if lsets["logging_collector"][1] == "on":
+            out += [("pg_log", f) for f in pg_log_files("", lsets, lnum, keep=None, days=DIAG_PGLOG_DAYS)]
+    # pg_conf
+    if banco and pg_local(host):
+        g = lambda n: sets[n][1] if n in sets and sets[n][1] else ""
+        for p in (g("config_file"), g("hba_file"),
+                  os.path.join(g("data_directory"), "postgresql.auto.conf") if g("data_directory") else ""):
+            if p and os.path.isabs(p):
+                out.append(("pg_conf", p))
+    elif not banco and not win:
+        for n in ("postgresql.conf", "pg_hba.conf"):
+            out += [("pg_conf", f) for f in diag_glob_files(os.path.join(DIAG_PG_ETC, "*", "*", n))]
+        out += [("pg_conf", f) for f in diag_glob_files(os.path.join(DIAG_PG_DATA, "*", "*", "postgresql.auto.conf"))]
+        for _, _, files in local:
+            out += [("pg_conf", f) for f in files]
+    # afv_logs / afv_apps: a partir de DIR_AFV_LOCAL (parm_sist); no Windows também a raiz C2 (pasta acima do agente)
+    dirs = []
+    afv = res[1][0][0] if banco and res[1] and res[1][0] else None
+    if isinstance(afv, str) and afv.strip() and os.path.isabs(afv.strip()):
+        dirs.append(afv.strip())
+    if win:
+        dirs.append(os.path.dirname(os.path.abspath(base)))
+    for d in dirs:
+        apps = os.path.join(d, "Aplicativos")
+        out += [("afv_logs", f) for f in diag_tree(os.path.join(apps, "logs"))]
+        for sub in (apps, os.path.join(apps, "Modulos"), os.path.join(d, "Modulos")):
+            out += [("afv_apps", f) for f in diag_glob_files(os.path.join(sub, "*"), ".log")]
+    # agente: saída do --service e o relatório (a auditoria do editor SQL não)
+    rep = getattr(ctx, "report", None)
+    for p in [os.path.join(base, SERVICE_LOG)] + ([rep] if rep else diag_glob_files(
+            os.path.join(base, "usage_report_*.log"))):
+        if os.path.isfile(p):
+            out.append(("agente", p))
+    if not win:
+        out += [("sistema", p) for p in DIAG_SYSLOGS if os.path.isfile(p)]
+    seen, uniq = set(), []
+    for fonte, p in out:
+        k = os.path.normcase(os.path.realpath(p))
+        if k not in seen:
+            seen.add(k)
+            uniq.append((fonte, p))
+    return banco, uniq
+
+
+DIAG_CONF_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_.]*)\s*(?:=\s*|\s+)('(?:[^']|'')*'|[^\s#']*)")
+
+
+def diag_pg_conf(path, out=None, depth=0):
+    """postgresql.conf (e os include/include_if_exists/include_dir, até 3 níveis) → {nome minúsculo: valor}; o último
+    vence, como no PostgreSQL. Só para achar logs e configurações sem o banco (nunca para decidir segurança)."""
+    out = {} if out is None else out
+    base = os.path.dirname(path)
+    for line in read_text(path, 1 << 20).splitlines():
+        m = DIAG_CONF_RE.match(line)
+        if not m:
+            continue
+        k, v = m.group(1).lower(), m.group(2)
+        if v.startswith("'") and v.endswith("'") and len(v) >= 2:
+            v = v[1:-1].replace("''", "'")
+        if k in ("include", "include_if_exists", "include_dir"):
+            if depth < 3 and v:
+                p = v if os.path.isabs(v) else os.path.join(base, v)
+                for f in (diag_glob_files(os.path.join(p, "*"), ".conf") if k == "include_dir" else [p]):
+                    diag_pg_conf(f, out, depth + 1)
+            continue
+        out[k] = v
+    return out
+
+
+def diag_pg_datas(ctx):
+    """Pastas de dados do PostgreSQL nesta máquina sem perguntar ao banco (cenário Cescom: /opt/postgresql/pg96/data):
+    postmasters rodando (-D), pastas conhecidas do ServiceKeeper (SVC_PG_GLOBS × SVC_PG_DATA) e o último postmaster
+    visto (SYNC_DIR/services.json). Só as que têm PG_VERSION, sem repetir."""
+    found = []
+    for pid in svc_pids():
+        argv = svc_cmdline(pid)
+        if argv and os.path.basename(argv[0]) in ("postgres", "postmaster"):
+            found.append(svc_pm_data(pid, argv))
+    for pat in SVC_PG_GLOBS:
+        for exe in sorted(glob.glob(pat)):
+            root = os.path.dirname(os.path.dirname(exe))
+            ver = os.path.basename(root).replace("pgsql-", "")
+            found += [tpl.format(root=root, ver=ver) for tpl in SVC_PG_DATA]
+    sync = getattr(ctx, "sync_dir", None) or os.path.join(diag_base(ctx), SYNC_DIR)
+    st = read_json(os.path.join(sync, SVC_FILE))
+    v = st.get("visto") if isinstance(st, dict) else None
+    if isinstance(v, dict) and isinstance(v.get("data"), str):
+        found.append(v["data"])
+    out, seen = [], set()
+    for d in found:
+        if d and os.path.isabs(d) and os.path.isfile(os.path.join(d, "PG_VERSION")):
+            k = os.path.realpath(d)
+            if k not in seen:
+                seen.add(k)
+                out.append(d)
+    return out
+
+
+def diag_pg_local(ctx):
+    """Sem banco: [(sets no formato do pg_settings, server_version_num, [arquivos de configuração])] de cada pasta de
+    dados achada por diag_pg_datas, lendo postgresql.conf + postgresql.auto.conf da própria pasta."""
+    out = []
+    for data in diag_pg_datas(ctx):
+        ver = read_text(os.path.join(data, "PG_VERSION"), 64).strip()
+        p = ver.split(".")
+        num = (int(p[0]) * 10000 + (int(p[1]) * 100 if len(p) > 1 and p[1].isdigit() else 0)) if p[0].isdigit() else 0
+        conf, auto = os.path.join(data, "postgresql.conf"), os.path.join(data, "postgresql.auto.conf")
+        c = diag_pg_conf(conf)
+        diag_pg_conf(auto, c)
+        dd = c.get("data_directory") if os.path.isabs(c.get("data_directory") or "") else data
+        logdir = c.get("log_directory") or ("pg_log" if 0 < num < 100000 else "log")
+        on = "on" if c.get("logging_collector", "off").lower() in ("on", "true", "yes", "1") else "off"
+        sets = {"logging_collector": ("", on), "log_directory": ("", logdir), "data_directory": ("", dd)}
+        hba = c.get("hba_file") or os.path.join(dd, "pg_hba.conf")
+        files = [f for f in (conf, hba if os.path.isabs(hba) else os.path.join(dd, hba), auto) if os.path.isfile(f)]
+        out.append((sets, num, files))
+    return out
+
+
+def diag_source_files(ctx, fonte, names=None):
+    """Arquivos de uma fonte (opcionalmente só os nomes pedidos: nome do arquivo ou caminho completo)."""
+    if fonte not in DIAG_SOURCES:
+        raise diag_erro("C2021", "fonte desconhecida: %s" % clip(str(fonte), 40))
+    banco, src = diag_sources(ctx)
+    files = [p for f, p in src if f == fonte]
+    if not files and fonte == "pg_conf" and not banco:
+        raise diag_erro("C2028", "a fonte pg_conf precisa do banco, que está fora")
+    if names is not None:
+        want = set(names)
+        files = [p for p in files if p in want or os.path.basename(p) in want]
+    return files
+
+
+def diag_target(ctx, args):
+    """Arquivo único de 'ler': caminho, ou fonte + arquivo (nome ou caminho de um arquivo da fonte)."""
+    path, fonte = diag_str(args, "caminho"), diag_str(args, "fonte", maxlen=40)
+    if (path is None) == (fonte is None):
+        raise diag_erro("C2021", "informe caminho ou fonte + arquivo")
+    if fonte is not None:
+        files = diag_source_files(ctx, fonte, [diag_str(args, "arquivo", required=True)])
+        if not files:
+            raise diag_erro("C2025", "arquivo não encontrado na fonte %s" % fonte)
+        path = files[0]
+    return diag_path(ctx, path)
+
+
+def diag_text(b):
+    """Bytes de uma linha → texto: corta em DIAG_LINE_MAX (com "…"), UTF-8 e, se falhar, cp1252. Sem mascarar
+    (decisão do usuário: o texto volta como está)."""
+    cut = len(b) > DIAG_LINE_MAX
+    if cut:
+        b = b[:DIAG_LINE_MAX]
+    b = b.rstrip(b"\r")
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError as e:
+        if cut and e.start >= len(b) - 3 and e.reason == "unexpected end of data":
+            s = b[:e.start].decode("utf-8", "replace")         # o corte partiu um caractere no meio
+        else:
+            s = b.decode("cp1252", "replace")
+    return s + ("…" if cut else "")
+
+
+def diag_line_ts(line):
+    """Horário no começo da linha (bytes) → epoch local, ou None."""
+    m = DIAG_TS_RE.match(line)
+    return diag_ts(m) if m else None
+
+
+def diag_ts(m):
+    """Grupos de DIAG_TS_RE/DIAG_TS_LINE_RE → epoch local, ou None (data inválida)."""
+    g = m.groups()
+    y, mo, d = (g[0], g[1], g[2]) if g[0] else (g[5], g[4], g[3])
+    try:
+        t = datetime.datetime(int(y), int(mo), int(d), int(g[6]), int(g[7]), int(g[8]))
+        return time.mktime(t.timetuple())
+    except (ValueError, OverflowError):
+        return None
+
+
+class DiagBudget:
+    """Orçamento de uma chamada: bytes lidos, prazo, cancelamento, Pacer e pausa com E/S alta."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        lim = getattr(ctx, "orcamento_bytes", None)
+        self.max = min(lim, DIAG_MAX_BYTES) if is_int(lim) and lim > 0 else DIAG_MAX_BYTES
+        self.deadline = time.monotonic() + DIAG_MAX_S
+        p = getattr(ctx, "prazo", None)
+        if is_num(p):
+            self.deadline = min(self.deadline, p)
+        self.pacer = getattr(ctx, "pacer", None) or Pacer(DIAG_RATE)
+        self.read = 0
+        self.trunc = None
+        self.stopped = False
+
+    def left(self):
+        return max(0, self.max - self.read)
+
+    def add(self, n):
+        self.read += n
+        self.pacer.add(n)
+
+    def ok(self):
+        """Entre blocos: False = parar (cancelado, prazo ou bytes esgotados; marca truncado_por)."""
+        cancel = getattr(self.ctx, "cancelado", None)
+        while True:
+            if self.stopped or (callable(cancel) and cancel()):
+                self.stopped = True
+                return False
+            if time.monotonic() >= self.deadline:
+                self.trunc = self.trunc or "tempo"
+                return False
+            if self.read >= self.max:
+                self.trunc = self.trunc or "bytes"
+                return False
+            p = io_pressure()
+            if p is None or p <= PSI_BUSY:
+                return True
+            time.sleep(max(0.0, min(DIAG_PSI_PAUSE, self.deadline - time.monotonic())))
+
+    def result(self, extra):
+        if self.trunc:
+            extra["truncado_por"] = self.trunc
+        extra["bytes_lidos"] = self.read
+        return extra
+
+
+def diag_stat(p):
+    try:
+        st = os.stat(p)
+        return int(st.st_size), diag_iso(st.st_mtime)
+    except OSError:
+        return None, None
+
+
+# ---- ops ----
+def diag_op_fontes(ctx, args, emit):
+    """Fontes descobertas: fonte, caminho, tamanho, mtime, legivel, bloqueado. args.fonte? filtra."""
+    fonte = diag_str(args, "fonte", maxlen=40)
+    if fonte is not None and fonte not in DIAG_SOURCES:
+        raise diag_erro("C2021", "fonte desconhecida: %s" % fonte)
+    banco, src = diag_sources(ctx)
+    if fonte is not None:
+        src = [x for x in src if x[0] == fonte]
+        if not src and fonte == "pg_conf" and not banco:
+            raise diag_erro("C2028", "a fonte pg_conf precisa do banco, que está fora")
+    n = 0
+    for f, p in src[:DIAG_SOURCES_MAX]:
+        size, mtime = diag_stat(p)
+        blocked = diag_blocked(ctx, p)
+        legivel = not blocked and os.path.isfile(p) and os.access(p, os.R_OK)
+        n += 1
+        if emit([f, p, size, mtime, legivel, blocked]) is False:
+            break
+    extra = {"banco": banco}
+    if len(src) > DIAG_SOURCES_MAX:
+        extra["truncado_por"] = "linhas"
+    return extra
+
+
+DIAG_KIND = {"f": "arq", "d": "pasta", "l": "link"}
+
+
+def diag_op_listar(ctx, args, emit):
+    """Pasta (caminho) ou arquivos de uma fonte: nome, tipo (arq|pasta|link), tamanho, mtime, bloqueado."""
+    path, fonte = diag_str(args, "caminho"), diag_str(args, "fonte", maxlen=40)
+    pat = diag_str(args, "glob", maxlen=200) or "*"
+    limit = diag_int(args, "limite", 1, DIAG_LIST_MAX, DIAG_LIST_DEFAULT)
+    if (path is None) == (fonte is None):
+        raise diag_erro("C2021", "informe caminho ou fonte")
+    win = diag_windows(ctx)
+    if fonte is not None:
+        import fnmatch
+        files = [p for p in diag_source_files(ctx, fonte)
+                 if fnmatch.fnmatchcase(os.path.basename(p).lower() if win else os.path.basename(p),
+                                        pat.lower() if win else pat)]
+        total, rows = len(files), []
+        for p in sorted(files)[:limit]:
+            size, mtime = diag_stat(p)
+            rows.append([p, "arq", size, mtime, diag_blocked(ctx, p)])
+        extra = {"total": total}
+    else:
+        real = diag_path(ctx, path, folder=True)
+        try:
+            total, ents = fs_scan(real, limit, lambda p: diag_blocked(ctx, p), pat, nocase=win)
+        except OSError:
+            raise diag_erro("C2025", "não consegui listar a pasta: %s" % clip(real, 200))
+        rows = [[e["name"], DIAG_KIND.get(e["kind"], "outro"), e["size"],
+                 diag_iso(e["mtime_ms"] / 1000.0) if e["mtime_ms"] is not None else None, e["blocked"]]
+                for e in ents]
+        extra = {"total": total, "caminho": real}
+    for r in rows:
+        if emit(r) is False:
+            break
+    if total > limit:
+        extra["truncado_por"] = "linhas"
+    return extra
+
+
+def diag_tail(f, size, nlines, bud):
+    """(início, bytes) das últimas `nlines` linhas, lidas de trás para frente em blocos de DIAG_TAIL_BLOCK."""
+    end, data = size, b""
+    if size:
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            end = size - 1                              # a última quebra de linha não abre uma linha vazia
+        bud.add(1)
+    pos = end
+    cap = min(bud.left(), nlines * (DIAG_LINE_MAX + 2) + DIAG_TAIL_BLOCK)
+    while pos > 0:
+        if data.count(b"\n") >= nlines:
+            break
+        if len(data) >= cap:
+            bud.trunc = "bytes"
+            break
+        n = min(DIAG_TAIL_BLOCK, pos, cap - len(data))
+        pos -= n
+        f.seek(pos)
+        data = f.read(n) + data
+        bud.add(n)
+    cut, i = len(data), 0
+    while i < nlines:
+        j = data.rfind(b"\n", 0, cut)
+        if j < 0:
+            cut = 0 if pos == 0 else data.find(b"\n") + 1  # leitura parou no meio de uma linha: começa na próxima
+            break
+        cut = j
+        i += 1
+    else:
+        cut += 1
+    return pos + cut, data[cut:]
+
+
+def diag_op_ler(ctx, args, emit):
+    """Trecho de um arquivo: inicio + bytes (≤ 1 MiB) ou cauda_linhas (≤ 5000, padrão 200). Colunas n, texto."""
+    real = diag_target(ctx, args)
+    ini, nb = diag_int(args, "inicio", 0, 1 << 62), diag_int(args, "bytes", 1, DIAG_READ_MAX)
+    tail = diag_int(args, "cauda_linhas", 1, DIAG_TAIL_MAX)
+    if tail is not None and (ini is not None or nb is not None):
+        raise diag_erro("C2021", "use inicio/bytes ou cauda_linhas, não os dois")
+    bud = DiagBudget(ctx)
+    try:
+        with diag_open(ctx, real) as f:                  # rt6 (D6): confere a identidade depois de abrir
+            st = os.fstat(f.fileno())
+            if ini is None and nb is None:
+                start, data = diag_tail(f, st.st_size, tail or DIAG_TAIL_DEFAULT, bud)
+            else:
+                start = ini or 0
+                f.seek(start)
+                data = f.read(min(nb or DIAG_READ_DEFAULT, bud.left()))
+                bud.add(len(data))
+    except OSError:
+        raise diag_erro("C2025", "não consegui ler o arquivo: %s" % clip(real, 200))
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"" and len(lines) > 1:
+        lines.pop()
+    for i, ln in enumerate(lines if data else []):
+        if emit([i + 1, diag_text(ln)]) is False:
+            break
+    return bud.result({"caminho": real, "tamanho": int(st.st_size), "mtime": diag_iso(st.st_mtime), "inicio": start,
+                       "fim": start + len(data)})
+
+
+def diag_pattern(args):
+    pad = diag_str(args, "padrao", required=True, maxlen=DIAG_PATTERN_MAX)
+    regex, nocase = diag_bool(args, "regex"), diag_bool(args, "ignorar_maiusculas")
+    flags = re.MULTILINE | (re.IGNORECASE if nocase else 0)
+    if regex:
+        if len(pad) > DIAG_REGEX_MAX:
+            raise diag_erro("C2021", "expressão regular com mais de %d caracteres" % DIAG_REGEX_MAX)
+        try:
+            return re.compile(pad.encode("utf-8"), flags)
+        except re.error as e:
+            raise diag_erro("C2021", "expressão regular inválida: %s" % e)
+    alts = [pad.encode("utf-8")]
+    with contextlib.suppress(UnicodeEncodeError):        # logs em cp1252 (Windows, Delphi): o mesmo texto nos 2
+        cp = pad.encode("cp1252")
+        if cp != alts[0]:
+            alts.append(cp)
+    return re.compile(b"|".join(re.escape(a) for a in alts), flags)
+
+
+def diag_order(f, size, bud):
+    """+1 crescente (horário da 1ª linha ≤ da última), -1 decrescente (ex.: SocketServerMonitor.log), 0 sem horário."""
+    f.seek(0)
+    head = f.read(min(DIAG_TAIL_BLOCK, size))
+    f.seek(max(0, size - DIAG_TAIL_BLOCK))
+    tail = f.read(DIAG_TAIL_BLOCK)
+    bud.add(len(head) + len(tail))
+    first = [diag_line_ts(ln) for ln in head.split(b"\n")]
+    last = [diag_line_ts(ln) for ln in tail.split(b"\n")[1:] or [tail]]
+    a = next((t for t in first if t is not None), None)
+    b = next((t for t in reversed(last) if t is not None), None)
+    if a is None or b is None:
+        return 0
+    return 1 if a <= b else -1
+
+
+def diag_seek(f, size, t, bud):
+    """Posição (começo de linha) a partir da qual o horário das linhas é ≥ t, por busca binária (arquivo crescente).
+    Sempre igual ou antes do ponto exato (quem lê filtra pelo horário)."""
+    lo, hi = 0, size
+    while hi - lo > DIAG_TAIL_BLOCK and bud.ok():
+        mid = (lo + hi) // 2
+        f.seek(mid)
+        buf = f.read(DIAG_TAIL_BLOCK)
+        bud.add(len(buf))
+        m = DIAG_TS_LINE_RE.search(buf, buf.find(b"\n") + 1)
+        ts = diag_line_ts(buf[m.start():]) if m else None
+        if ts is None or ts >= t:
+            hi = mid
+        else:
+            lo = mid
+    if lo == 0:
+        return 0
+    f.seek(lo)
+    buf = f.read(DIAG_TAIL_BLOCK)
+    bud.add(len(buf))
+    i = buf.find(b"\n")
+    return lo + i + 1 if i >= 0 else lo
+
+
+class DiagSearch:
+    """Busca de um padrão (bytes) em arquivos, blocos de DIAG_BLOCK; só as linhas encontradas são decodificadas."""
+
+    def __init__(self, ctx, rx, desde, ate, nctx, limit, emit):
+        self.ctx, self.rx, self.desde, self.ate, self.nctx, self.limit, self.emit = (
+            ctx, rx, desde, ate, nctx, limit, emit)
+        self.bud = DiagBudget(ctx)
+        self.hits = 0
+        self.files = 0
+        self.queue = []            # [linha, faltam_depois]: ocorrências esperando o contexto de depois
+        self.in_range = False      # arquivo atual: já passou do 1º horário >= desde
+
+    def out(self, force=False):
+        while self.queue and (force or self.queue[0][1] == 0):
+            row = self.queue.pop(0)[0]
+            if self.emit(row) is False:
+                self.bud.stopped = True
+                self.queue = []
+
+    def file(self, path):
+        """Busca num arquivo; False = parar tudo."""
+        self.files += 1
+        try:
+            f = diag_open(self.ctx, path)                 # rt6 (D6); C2024 (troca por segredo) interrompe a busca
+        except DiagErro as e:
+            if e.codigo == "C2024":
+                raise
+            return True
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            order = diag_order(f, size, self.bud) if (self.desde or self.ate) and size else 0
+            start = diag_seek(f, size, self.desde, self.bud) if self.desde and order > 0 else 0
+            f.seek(start)
+            line_no = 1 if start == 0 else None
+            self.in_range = False
+            carry, prev = b"", collections.deque(maxlen=self.nctx or 1)
+            while self.bud.ok():
+                blk = f.read(min(DIAG_BLOCK, self.bud.left()))
+                self.bud.add(len(blk))
+                eof = not blk
+                buf = carry + blk
+                carry = b""
+                if not eof:
+                    nl = buf.rfind(b"\n")
+                    if nl < 0 and len(buf) < DIAG_BLOCK:
+                        carry = buf
+                        continue
+                    if nl >= 0:
+                        carry, buf = buf[nl + 1:], buf[:nl + 1]
+                if buf and not self.block(path, buf, line_no, prev, order):
+                    break
+                if line_no is not None:
+                    line_no += buf.count(b"\n")
+                if eof:
+                    break
+        self.out(force=True)
+        return not (self.bud.stopped or self.bud.trunc)
+
+    def window(self, buf, order):
+        """(início, fim) do bloco dentro do período, pelas linhas com horário (só arquivo crescente): antes do 1º
+        horário ≥ desde e a partir do 1º horário > ate ficam de fora, inclusive as linhas sem horário."""
+        lo, hi = 0, len(buf)
+        if order <= 0:
+            return lo, hi
+        if self.desde is not None and not self.in_range:
+            lo = hi
+            for m in DIAG_TS_LINE_RE.finditer(buf):
+                t = diag_ts(m)
+                if t is not None and t >= self.desde:
+                    lo, self.in_range = m.start(), True
+                    break
+        if self.ate is not None and lo < hi:
+            last = None
+            for m in DIAG_TS_LINE_RE.finditer(buf, max(lo, hi - DIAG_TAIL_BLOCK)):
+                last = diag_ts(m) if diag_ts(m) is not None else last
+            if last is None or last > self.ate:
+                for m in DIAG_TS_LINE_RE.finditer(buf, lo):
+                    t = diag_ts(m)
+                    if t is not None and t > self.ate:
+                        return lo, m.start()
+        return lo, hi
+
+    def block(self, path, buf, line_no, prev, order):
+        """Processa um bloco de linhas inteiras; False = parar este arquivo (passou do 'ate' ou do limite)."""
+        n = self.nctx
+        if self.queue and n:                              # contexto de depois que ficou para este bloco
+            head = buf.split(b"\n", n)[:n]
+            if head and head[-1] == b"" and buf.endswith(b"\n") and len(head) == buf.count(b"\n") + 1:
+                head.pop()
+            for item in self.queue:
+                take = head[:item[1]]
+                item[0][4] += [diag_text(x) for x in take]
+                item[1] -= len(take)
+            self.out()
+            if self.bud.stopped:
+                return False
+        lo, hi = self.window(buf, order)
+        last_ls, counted, cpos = -1, line_no, 0
+        for m in self.rx.finditer(buf, lo, hi):
+            ls = buf.rfind(b"\n", 0, m.start()) + 1
+            if ls == last_ls or ls >= len(buf):
+                continue
+            last_ls = ls
+            le = buf.find(b"\n", ls)
+            le = len(buf) if le < 0 else le
+            line = buf[ls:le]
+            ts = diag_line_ts(line)
+            if ts is not None and self.desde is not None and ts < self.desde:
+                continue
+            if ts is not None and self.ate is not None and ts > self.ate:
+                if order > 0:
+                    return False
+                continue
+            if counted is not None:
+                counted += buf.count(b"\n", cpos, ls)
+                cpos = ls
+            before, j = [], ls
+            while len(before) < n and j > 0:
+                k = buf.rfind(b"\n", 0, j - 1) + 1
+                before.insert(0, buf[k:j - 1])
+                j = k
+            if len(before) < n:
+                before = list(prev)[-(n - len(before)):] + before if prev and n else before
+            after, k = [], le + 1
+            while len(after) < n and k < len(buf):
+                e = buf.find(b"\n", k)
+                e = len(buf) if e < 0 else e
+                after.append(buf[k:e])
+                k = e + 1
+            row = [path, counted, diag_iso(ts) if ts is not None else None, diag_text(line),
+                   [diag_text(x) for x in before + after]]
+            self.queue.append([row, n - len(after)])
+            self.hits += 1
+            self.out()
+            if self.bud.stopped:
+                return False
+            if self.hits >= self.limit:
+                self.bud.trunc = self.bud.trunc or "ocorrencias"
+                return False
+        if hi < len(buf):                                 # passou do 'ate' (arquivo crescente)
+            return False
+        if n:
+            tail = buf[:-1].split(b"\n")[-n:] if buf.endswith(b"\n") else buf.split(b"\n")[-n:]
+            prev.extend(tail)
+        return True
+
+
+def diag_dir_files(ctx, d):
+    """Arquivos regulares legíveis do 1º nível de uma pasta (buscar com caminho = pasta), sem os bloqueados; no
+    máximo DIAG_SOURCES_MAX, os alterados por último."""
+    out = []
+    try:
+        with os.scandir(d) as it:
+            for en in it:
+                with contextlib.suppress(OSError):
+                    if en.is_file() and not diag_blocked(ctx, en.path) and os.access(en.path, os.R_OK):
+                        out.append((en.stat().st_mtime, en.path))
+    except OSError:
+        raise diag_erro("C2025", "não consegui listar a pasta: %s" % clip(d, 200))
+    return [p for _, p in sorted(out)[-DIAG_SOURCES_MAX:]]
+
+
+def diag_op_buscar(ctx, args, emit):
+    """Busca em arquivos (caminho de arquivo ou de pasta = 1º nível, fonte ou fonte + arquivos): arquivo, linha, ts,
+    texto, contexto."""
+    rx = diag_pattern(args)
+    path, fonte = diag_str(args, "caminho"), diag_str(args, "fonte", maxlen=40)
+    names = args.get("arquivos")
+    if names is not None and (not isinstance(names, list) or not names or len(names) > DIAG_SOURCES_MAX
+                              or not all(isinstance(x, str) and 1 <= len(x) <= FS_PATH_MAX for x in names)):
+        raise diag_erro("C2021", "arquivos deve ser uma lista de nomes")
+    if (path is None) == (fonte is None) or (names is not None and fonte is None):
+        raise diag_erro("C2021", "informe caminho, fonte ou fonte + arquivos")
+    desde, ate = diag_when(args.get("desde"), "desde"), diag_when(args.get("ate"), "ate")
+    nctx = diag_int(args, "contexto", 0, DIAG_CTX_MAX, 0)
+    limit = diag_int(args, "max_ocorrencias", 1, DIAG_HITS_MAX, DIAG_HITS_DEFAULT)
+    if path is not None and os.path.isdir(path):
+        files = diag_dir_files(ctx, diag_path(ctx, path, folder=True))
+    elif path is not None:
+        files = [diag_path(ctx, path)]
+    else:
+        files = [p for p in diag_source_files(ctx, fonte, names) if not diag_blocked(ctx, p)]
+    if not DIAG_BUSCA.acquire(blocking=False):
+        raise diag_erro("C2027", "outra busca em andamento neste servidor")
+    try:
+        mt = []
+        for p in files:
+            with contextlib.suppress(OSError):
+                t = os.path.getmtime(p)
+                if desde is None or t >= desde:
+                    mt.append((t, p))
+        s = DiagSearch(ctx, rx, desde, ate, nctx, limit, emit)
+        for _, p in sorted(mt):
+            if not s.file(os.path.realpath(p)):
+                break
+        return s.bud.result({"arquivos": s.files, "ocorrencias": s.hits})
+    finally:
+        DIAG_BUSCA.release()
+
+
+DIAG_OPS_ARQUIVOS = {
+    "fontes": (diag_op_fontes, {"assina": True, "banco": False, "plataformas": ("linux", "windows"),
+                                "colunas": ["fonte", "caminho", "tamanho", "mtime", "legivel", "bloqueado"]}),
+    "listar": (diag_op_listar, {"assina": True, "banco": False, "plataformas": ("linux", "windows"),
+                                "colunas": ["nome", "tipo", "tamanho", "mtime", "bloqueado"]}),
+    "ler": (diag_op_ler, {"assina": True, "banco": False, "plataformas": ("linux", "windows"),
+                          "colunas": ["n", "texto"]}),
+    "buscar": (diag_op_buscar, {"assina": True, "banco": False, "plataformas": ("linux", "windows"),
+                                "colunas": ["arquivo", "linha", "ts", "texto", "contexto"]}),
+}
+# ---- fim 2.28 c1 ----
 
 
 # --------------------------------------------------------------------------
@@ -16678,9 +20847,43 @@ def mesh_report(ident, out=print):
 # --------------------------------------------------------------------------
 # Autoatualização: procura versão nova do programa, troca o arquivo e reinicia
 # --------------------------------------------------------------------------
-# Mesma origem do instalar.sh (USAGE_MONITOR_URL sobrescreve, como lá; file:// serve para testes)
-UPDATE_URL = os.environ.get("USAGE_MONITOR_URL",
-                            "https://api.github.com/repos/cbalmeida/server_monitor_releases/contents/usage_monitor.py")
+# Mesma origem do instalar.sh (USAGE_MONITOR_URL sobrescreve, como lá). 2.28: a assinatura é exigida em qualquer
+# origem; origem fora da padrão aparece em status.update_origin (SNT-SMON-0013). A troca pelo ambiente só aceita
+# https:// (http/file/outro = ignorada, fica a padrão e o status mostra a recusa); http/file só nos testes, que trocam
+# UPDATE_URL/UPDATE_INSECURE_OK no próprio código (conftest), nunca por variável de ambiente.
+UPDATE_URL_DEFAULT = "https://api.github.com/repos/cbalmeida/server_monitor_releases/contents/usage_monitor.py"
+UPDATE_INSECURE_OK = False       # só os testes (monkeypatch) liberam file:// e http://
+
+
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirecionamento só para https (RT-SMON-0001-r2 N7): pedido https cujo Location aponta para http/ftp/outro
+    esquema = HTTPError, nunca segue (o urllib padrão aceita https -> http). Pedido que já começou fora do https
+    (só nos testes, com UPDATE_INSECURE_OK) segue a regra padrão do urllib."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(req.full_url).scheme.lower() == "https" \
+                and urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "redirecionamento para fora do https recusado",
+                                         headers, fp)
+        return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
+
+
+def https_opener(*handlers):
+    """Opener do urllib que nunca segue redirecionamento de https para outro esquema (N7)."""
+    return urllib.request.build_opener(HttpsOnlyRedirect, *handlers)
+
+
+def update_url_https(url):
+    """URL https:// com host (o que a troca por ambiente e o fetch aceitam em produção)."""
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        return u.scheme == "https" and bool(u.hostname)
+    except ValueError:
+        return False
+
+
+UPDATE_URL_ENV = os.environ.get("USAGE_MONITOR_URL", "")
+UPDATE_URL = UPDATE_URL_ENV if UPDATE_URL_ENV and update_url_https(UPDATE_URL_ENV) else UPDATE_URL_DEFAULT
 UPDATE_FIRST = (60, 120)         # s até a 1ª verificação (sorteado: muitos servidores não batem juntos no GitHub)
 UPDATE_JITTER = 60               # s sorteados somados a cada update_interval
 UPDATE_MAX_BYTES = 4 << 20       # o programa tem ~250 KB; acima disso a resposta não é ele
@@ -16699,6 +20902,212 @@ def source_version(src):
     """Versão declarada num código-fonte do programa (linha VERSION = "...") ou ''."""
     m = re.search(r'^VERSION = "([0-9][0-9.]*)"\s*$', src, re.M)
     return m.group(1) if m else ""
+
+
+# ---- 2.28 assinatura das releases ----
+# Contrato: docs/ASSINATURA_RELEASES.md. Cada arquivo publicado termina com a linha de assinatura (prefixo
+# RELEASE_MARK, ver RELEASE_LINE_RX), ECDSA P-256/SHA-256 sobre release_message(). A chave privada fica no Mac do
+# usuário (Secure Enclave/Keychain, ou a reserva offline); aqui só se verifica. As chaves vêm só deste bloco (gerado
+# por tools/assinar/embutir_chaves.py a partir de release/chaves_publicas.json): nunca de ambiente/configuração.
+RELEASE_FMT = b"c2-release-v1"
+RELEASE_MARK = b"# c2sig:"
+RELEASE_LINE_RX = re.compile(rb"^# c2sig:v1:([a-z0-9][a-z0-9-]{0,31}):([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}):"
+                             rb"([0-9]{8}T[0-9]{6}Z):([A-Za-z0-9+/]{86}==)$")
+ISSUED_RX = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+RELEASE_KEYID_RX = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# ---- RELEASE_KEYS (gerado por tools/assinar/embutir_chaves.py; não editar à mão) ----
+RELEASE_KEYS = {
+    "c2rel-2026a": "04046bf9742be8331ae192cc6b9be2698a8d3bbcc4478d9128ff6ac393166efca15729ae448659f0f19d7d44694175849cc86d7973d02b2d7f8b0d33ad3fc70393",   # ativa (secure-enclave)
+    "c2res-2026a": "04bf83eb9ece5f1cddd9a124e1f9e33d564e9c89eada31bd1f2f646920b2a34533b8cbbfa4f533d6a6460a60e3cd179bc6999077587e8f4b77512170765f151176",   # reserva (pem-offline)
+}
+# ---- fim RELEASE_KEYS ----
+UPDATE_STATE_FILE = "update.json"     # SYNC_DIR/update.json: última atualização aceita (issued_at = anti-rollback)
+UPDATE_REFUSED_CODES = ("sem_assinatura", "formato", "chave_desconhecida", "assinatura_invalida", "versao_divergente",
+                        "emissao_antiga", "arquivo_invalido")
+
+
+def url_origin(url):
+    """URL sem usuário/senha, consulta e fragmento (o que pode ir para status.update_origin)."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or ""
+        if u.port:
+            host += ":%d" % u.port
+        return clip("%s://%s%s" % (u.scheme, host, u.path), 256)
+    except ValueError:
+        return "(url inválida)"
+
+
+# estado desta partida que vai no status: recusa pendente (dict do update_refused) e origem fora da padrão
+UPDATE_STATE = {"refused": None,
+                "origin": url_origin(UPDATE_URL) if UPDATE_URL != UPDATE_URL_DEFAULT else
+                clip("recusada (só https): " + url_origin(UPDATE_URL_ENV), 256) if UPDATE_URL_ENV and
+                UPDATE_URL_ENV != UPDATE_URL else ""}
+
+
+# ---- 2.28 alerta do instalador ----
+# Decisão do usuário: instalador publicado sem assinatura válida = o instalador em execução (que confere a assinatura
+# do programa) avisa e segue com ele mesmo, gravando INSTALL_ALERT_FILE na pasta (docs/ASSINATURA_RELEASES.md §4.1).
+# O agente lê o arquivo (na partida e, pela data/tamanho, a cada status) e publica status/<sid>/install_alert; o
+# instalador apaga o arquivo quando o instalador publicado volta a conferir. O programa continua só com assinatura.
+INSTALL_ALERT_FILE = "server_monitor_instalador.alerta"
+INSTALL_ALERT_FMT = "c2-instalador-alerta-v1"
+INSTALL_ALERT_MAX = 4096
+INSTALL_ALERT_CODES = UPDATE_REFUSED_CODES + ("erro",)
+INSTALL_ALERT_CACHE = {"key": None, "doc": None}
+
+
+def install_alert_parse(data):
+    """Conteúdo do arquivo de alerta -> {at, code, message, file, sha256?} (formato da regra) ou None (inválido)."""
+    lines = data.decode("utf-8", "replace").replace("\r", "").split("\n")
+    if lines[0].strip() != INSTALL_ALERT_FMT:
+        return None
+    kv = {}
+    for ln in lines[1:]:
+        k, sep, v = ln.partition("=")
+        if sep and k.strip() in ("at", "file", "code", "sha256", "message"):
+            kv[k.strip()] = v.strip()
+    code = kv.get("code", "")
+    code = code if code in INSTALL_ALERT_CODES else "erro"
+    at = kv.get("at", "")
+    if not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", at):
+        return None
+    doc = {"at": at, "code": code,
+           "file": kv.get("file") if kv.get("file") in ("instalar.sh", "instalar.ps1") else "instalar.sh",
+           "message": clip("instalador publicado recusado (%s): %s" % (code, kv.get("message") or "sem detalhe"), 256)}
+    sha = kv.get("sha256", "").lower()
+    if re.match(r"^[0-9a-f]{64}$", sha):
+        doc["sha256"] = sha
+    return doc
+
+
+def install_alert_read(base):
+    """status.install_alert desta pasta (ou None): relido só quando o arquivo muda (data/tamanho); sem seguir link."""
+    path = os.path.join(base, INSTALL_ALERT_FILE)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        INSTALL_ALERT_CACHE.update(key=None, doc=None)
+        return None
+    key = (path, st.st_mtime_ns, st.st_size, st.st_ino)
+    if key == INSTALL_ALERT_CACHE["key"]:
+        return INSTALL_ALERT_CACHE["doc"]
+    doc = None
+    if stat.S_ISREG(st.st_mode) and st.st_size <= INSTALL_ALERT_MAX:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "rb") as f:
+                doc = install_alert_parse(f.read(INSTALL_ALERT_MAX + 1))
+        except OSError:
+            doc = None
+    INSTALL_ALERT_CACHE.update(key=key, doc=doc)
+    return doc
+
+
+class ReleaseError(ValueError):
+    """Arquivo da release recusado: code (UPDATE_REFUSED_CODES) + o que deu para ler da linha (info)."""
+
+    def __init__(self, code, msg, **info):
+        ValueError.__init__(self, msg)
+        self.code, self.msg, self.info = code, msg, info
+
+
+def ec_on_curve(pt):
+    """Ponto (x, y) da P-256 com coordenadas no corpo e na curva y² = x³ - 3x + b (infinito/None = não)."""
+    if not pt:
+        return False
+    x, y = pt
+    return 0 <= x < EC_P and 0 <= y < EC_P and (y * y - (x * x * x - 3 * x + EC_B)) % EC_P == 0
+
+
+def ec_pub_point(text):
+    """Chave pública SEC1 não comprimida em hex ('04' + x + y) -> (x, y) na curva, ou None."""
+    if not isinstance(text, str) or not re.match(r"^04[0-9a-f]{128}$", text):
+        return None
+    pt = (int(text[2:66], 16), int(text[66:], 16))
+    return pt if ec_on_curve(pt) else None
+
+
+def ecdsa_verify(pub, msg, r, s):
+    """ECDSA-P256-SHA256 (FIPS 186-4 §6.4.2): pub (x, y) na curva, r e s em [1, n-1], x(u1·G + u2·Q) ≡ r (mod n)."""
+    if not ec_on_curve(pub) or not (1 <= r < EC_N and 1 <= s < EC_N):
+        return False
+    e = int.from_bytes(hashlib.sha256(msg).digest(), "big")
+    w = pow(s, -1, EC_N)
+    pt = ec_add(ec_mul(e * w % EC_N), ec_mul(r * w % EC_N, pub))
+    return pt is not None and pt[0] % EC_N == r
+
+
+def release_message(name, version, issued_at, body):
+    """Mensagem assinada: domínio, nome do arquivo, versão, emissão e SHA-256 do corpo (hex)."""
+    return b"\n".join((RELEASE_FMT, name.encode("ascii"), version.encode("ascii"), issued_at.encode("ascii"),
+                       hashlib.sha256(body).hexdigest().encode("ascii")))
+
+
+def release_has_mark(data):
+    return data.startswith(RELEASE_MARK) or (b"\n" + RELEASE_MARK) in data
+
+
+def release_split(data):
+    """Separa a linha de assinatura (última linha, terminada em \\n) do corpo. -> dict(body, keyid, version,
+    issued_at, sig). ReleaseError: sem_assinatura (nenhuma linha de assinatura) / formato (fora do fim, duplicada,
+    campos inválidos, corpo vazio)."""
+    if not release_has_mark(data):
+        raise ReleaseError("sem_assinatura", "arquivo sem assinatura")
+    if not data.endswith(b"\n"):
+        raise ReleaseError("formato", "assinatura fora do fim do arquivo")
+    i = data.rfind(b"\n", 0, len(data) - 1)
+    body, line = data[:i + 1], data[i + 1:-1]
+    m = RELEASE_LINE_RX.match(line)
+    if not m:
+        raise ReleaseError("formato", "última linha não é uma assinatura válida")
+    info = {"keyid": m.group(1).decode(), "version": m.group(2).decode(), "issued_at": m.group(3).decode()}
+    if not body or release_has_mark(body):
+        raise ReleaseError("formato", "assinatura duplicada ou corpo vazio", **info)
+    sig = base64.b64decode(m.group(4), validate=True)
+    if len(sig) != 64:                                 # 86 caracteres + "==" = 64 bytes; garantia
+        raise ReleaseError("formato", "tamanho da assinatura", **info)
+    return dict(info, body=body, sig=sig)
+
+
+def release_verify(name, data, keys=None):
+    """Confere o arquivo publicado `name` (bytes crus, com a linha de assinatura). -> dict(body, keyid, version,
+    issued_at, sig). ReleaseError com o motivo. keys: só os testes passam outras (padrão RELEASE_KEYS)."""
+    rel = release_split(data)
+    info = {k: rel[k] for k in ("keyid", "version", "issued_at")}
+    pub = ec_pub_point((RELEASE_KEYS if keys is None else keys).get(rel["keyid"]))
+    if pub is None:
+        raise ReleaseError("chave_desconhecida", "assinada com a chave %s, que este agente não conhece" % rel["keyid"],
+                           **info)
+    msg = release_message(name, rel["version"], rel["issued_at"], rel["body"])
+    r, s = int.from_bytes(rel["sig"][:32], "big"), int.from_bytes(rel["sig"][32:], "big")
+    if not ecdsa_verify(pub, msg, r, s):
+        raise ReleaseError("assinatura_invalida", "assinatura não confere (arquivo alterado ou de outro arquivo)",
+                           **info)
+    return rel
+
+
+ISSUED_FUTURE_MAX = 86400        # s: issued_at aceito para o anti-rollback até o relógio local + isso (D5)
+
+
+def issued_cap(issued, now=None):
+    """issued_at para o anti-rollback: '' quando está mais de ISSUED_FUTURE_MAX à frente do relógio local."""
+    limit = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime((time.time() if now is None else now) + ISSUED_FUTURE_MAX))
+    return "" if issued > limit else issued
+
+
+def release_issued_of(path):
+    """issued_at da linha de assinatura do arquivo local (o programa em execução), sem verificar; '' se não tem."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 512))
+            tail = f.read()
+    except OSError:
+        return ""
+    m = RELEASE_LINE_RX.match(tail[:-1].rsplit(b"\n", 1)[-1]) if tail.endswith(b"\n") else None
+    return m.group(3).decode() if m else ""
+# ---- fim 2.28 assinatura das releases ----
 
 
 def source_ok(src):
@@ -16720,10 +21129,14 @@ class Updater:
     signals/<sid>/release, v2.6.1) antecipa a verificação; as exigências continuam as mesmas. v2.11: a central
     define o intervalo (agent_config update.interval_s) e a janela de horário (update.window) em que a troca pode
     ser feita: fora dela a versão nova fica esperando (verifica de novo quando a janela abre). request_restart():
-    reinício controlado sem versão nova (coleta alterada pela central), pelo mesmo caminho."""
+    reinício controlado sem versão nova (coleta alterada pela central), pelo mesmo caminho. 2.28: só instala arquivo
+    assinado (release_verify sobre os bytes crus, docs/ASSINATURA_RELEASES.md), com issued_at não menor que o da
+    última atualização aceita (state_path = SYNC_DIR/update.json, e a linha de assinatura do próprio arquivo); grava os
+    bytes exatos; recusa vai para UPDATE_STATE["refused"] (status.update_refused)."""
 
-    def __init__(self, script, cfg, out=None, on_restart=None, url=None):
+    def __init__(self, script, cfg, out=None, on_restart=None, url=None, state_path=None):
         self.script = os.path.realpath(script)
+        self.state_path = state_path or os.path.join(os.path.dirname(self.script), SYNC_DIR, UPDATE_STATE_FILE)
         self.enabled = bool(cfg["auto_update"])
         self.interval = cfg["update_interval"]
         self.out = out                                # saída na tela (None = silencioso)
@@ -16802,30 +21215,85 @@ class Updater:
                 wait = min(wait, self.waiting + random.uniform(0, UPDATE_JITTER))
 
     def fetch(self):
+        if not (UPDATE_INSECURE_OK or update_url_https(self.url)):
+            raise ValueError("origem recusada (só https://)")
         req = urllib.request.Request(self.url, headers={"Accept": "application/vnd.github.raw",
                                                         "User-Agent": "usage_monitor/" + VERSION})
-        with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT) as r:
+        with https_opener().open(req, timeout=UPDATE_TIMEOUT) as r:     # https -> http não é seguido (N7)
             data = r.read(UPDATE_MAX_BYTES + 1)
         if len(data) > UPDATE_MAX_BYTES:
             raise ValueError("resposta grande demais")
-        return data.decode("utf-8")
+        return data                                   # bytes crus: a assinatura é conferida antes de decodificar
+
+    def last_issued(self):
+        """issued_at da última atualização aceita: o maior entre SYNC_DIR/update.json e a linha do próprio arquivo.
+        2.28 (RT-SMON-0001 D5): valor mais de ISSUED_FUTURE_MAX à frente do relógio local é ignorado (assinatura com
+        relógio adiantado não trava as releases seguintes); com o relógio do servidor atrasado isso só desliga esta
+        conferência, nunca recusa (a de versão continua)."""
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                st = json.load(f)
+            saved = st.get("issued_at") if isinstance(st, dict) else ""
+        except (OSError, ValueError):
+            saved = ""
+        saved = saved if isinstance(saved, str) and ISSUED_RX.match(saved) else ""
+        return max(issued_cap(saved), issued_cap(release_issued_of(self.script)))
+
+    def refuse(self, e):
+        """Arquivo publicado recusado (ReleaseError): não instala, avisa no painel e no status."""
+        ver = e.info.get("version") or ""
+        self.note = self.alert = "atualização %srecusada: %s" % (ver + " " if ver else "", e.msg)
+        self.say("AVISO: " + self.alert)
+        r = {"code": e.code, "at": utc_iso(time.time()), "message": clip(self.alert, 256)}
+        for k, n in (("version", 32), ("keyid", 32), ("issued_at", 16)):
+            if e.info.get(k):
+                r[k] = clip(e.info[k], n)
+        old = UPDATE_STATE["refused"]
+        if old and all(old.get(k) == r.get(k) for k in ("code", "version", "keyid", "issued_at")):
+            r["at"] = old["at"]                       # mesma recusa: o status não muda a cada verificação
+        UPDATE_STATE["refused"] = r
+        return False
+
+    def save_state(self, rel, data):
+        """SYNC_DIR/update.json (600, atômico): base do anti-rollback por issued_at. Falha não desfaz a troca (a linha
+        de assinatura do arquivo novo tem o mesmo issued_at)."""
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            write_private(self.state_path, json.dumps({
+                "versao": rel["version"], "issued_at": rel["issued_at"], "keyid": rel["keyid"],
+                "sha256": hashlib.sha256(data).hexdigest(), "at": utc_iso(time.time())}), durable=True)
 
     def check(self):
         """Uma verificação. True = versão nova gravada e reinício pedido."""
         self.checked_at = time.time()
         try:
-            src = self.fetch()
-        except Exception as e:                        # rede, HTTP, tempo esgotado, texto inválido: tenta depois
+            data = self.fetch()
+        except Exception as e:                        # rede, HTTP, tempo esgotado: tenta depois
             self.note = "sem acesso à versão publicada (%s)" % (str(e)[:120] or type(e).__name__)
             return False
-        new = source_version(src)
-        if version_tuple(new) <= version_tuple(VERSION):
-            self.note = "em dia (publicada: %s)" % (new or "?")
-            return False
-        if not source_ok(src):
-            self.note = self.alert = "atualização %s ignorada: arquivo baixado inválido" % new
-            self.say("AVISO: " + self.alert)
-            return False
+        try:
+            rel = release_verify("usage_monitor.py", data)
+            try:
+                src = rel["body"].decode("utf-8")
+            except UnicodeDecodeError:
+                raise ReleaseError("arquivo_invalido", "arquivo baixado inválido (não é UTF-8)", **rel)
+            new = source_version(src)
+            if new != rel["version"]:
+                raise ReleaseError("versao_divergente", "versão assinada (%s) diferente da do arquivo (%s)" % (
+                    rel["version"], new or "?"), **rel)
+            if version_tuple(new) <= version_tuple(VERSION):
+                UPDATE_STATE["refused"] = None
+                self.note, self.alert = "em dia (publicada: %s)" % new, ""
+                return False
+            last = self.last_issued()
+            if rel["issued_at"] < last:
+                raise ReleaseError("emissao_antiga", "assinatura de %s anterior à da última atualização (%s)" % (
+                    rel["issued_at"], last), **rel)
+            if not source_ok(src):
+                raise ReleaseError("arquivo_invalido", "arquivo baixado inválido", **rel)
+        except ReleaseError as e:
+            return self.refuse(e)
+        UPDATE_STATE["refused"] = None
         self.waiting = self.acfg.window_wait() if self.acfg is not None else 0
         if self.waiting:
             self.note = "versão %s disponível; aguardando a janela de atualização (%s h)" % (
@@ -16833,11 +21301,12 @@ class Updater:
             return False
         self.say("Atualização: versão %s disponível (em execução: %s); instalando..." % (new, VERSION))
         try:
-            self.install(src)
+            self.install(data)
         except OSError as e:
             self.note = self.alert = "atualização %s falhou ao gravar: %s" % (new, e)
             self.say("AVISO: %s (seguindo na versão %s)" % (self.alert, VERSION))
             return False
+        self.save_state(rel, data)
         self.version, self.alert = new, ""
         self.note = "versão %s instalada; reiniciando" % new
         self.restart.set()
@@ -16845,13 +21314,14 @@ class Updater:
             self.on_restart()
         return True
 
-    def install(self, src):
-        """Grava ao lado do script (.novo) e troca de uma vez (os.replace): nunca fica meio arquivo."""
+    def install(self, data):
+        """Grava ao lado do script (.novo) e troca de uma vez (os.replace): nunca fica meio arquivo. 2.28: os bytes
+        exatos baixados (binário: no Windows não vira CRLF; a linha de assinatura vai junto)."""
         tmp = self.script + ".novo"
         st = os.stat(self.script)
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(src)
+            with open(tmp, "wb") as f:
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, stat.S_IMODE(st.st_mode) | 0o755)
@@ -17092,6 +21562,8 @@ def parse_config_json(text):
         return None, "JSON inválido (%s)" % e
     if not isinstance(doc, dict):
         return None, "o JSON precisa ser um objeto { ... }"
+    if "token_instalacao" in doc:                         # 2.28 insttok: comando único com token
+        return insttok_parse(doc)
     out = {}
     extra = sorted(k for k in doc if k not in dict(CONFIG_ITEMS))
     if extra:
@@ -17190,6 +21662,8 @@ def ask_config_json(ident):
         if text is None:
             return missing
         cfg, err = parse_config_json(text)
+        if not err:
+            cfg, err = insttok_resolve(ident, cfg)
         if err:
             print("ERRO: %s. Tente de novo (ou Enter para responder uma a uma)." % err)
             continue
@@ -17204,6 +21678,8 @@ def config_from_file(ident, src):
         print("ERRO: não consegui ler %s: %s" % (src, e.strerror or e))
         return 1
     cfg, err = parse_config_json(text)
+    if not err:
+        cfg, err = insttok_resolve(ident, cfg)
     if err:
         print("ERRO: %s" % err)
         return 1
@@ -17213,6 +21689,156 @@ def config_from_file(ident, src):
         return 1
     print("OK: configuração completa.")
     return 0
+
+
+# ---- 2.28 insttok ----
+# Token de instalação de uso único (docs/TOKEN_INSTALACAO.md): o comando único da central leva só
+# {"token_instalacao": "c2it1_...", "firebase": {"url", "api_key"}}; a configuração real fica cifrada em
+# install_tokens/{ID} (ID e chave derivados do token por HKDF; o token nunca vai ao Firebase). O resgate grava o
+# claim (as regras só aceitam o primeiro), lê e apaga o cifrado. O token nunca é impresso nem gravado.
+INSTTOK_RE = re.compile(r"^c2it1_[A-Za-z0-9_-]{43}$")
+INSTTOK_SALT = b"c2-insttok-v1"
+INSTTOK_NODE = "install_tokens"
+INSTTOK_EVENTS = "install_token_events"
+INSTTOK_DENIED = "código de instalação já usado, vencido ou inválido: gere o comando de novo na central"
+
+
+def insttok_bytes(tok):
+    """Os 32 bytes do token (texto c2it1_ + base64url sem "=") ou None."""
+    if not isinstance(tok, str) or not INSTTOK_RE.match(tok):
+        return None
+    raw = base64.urlsafe_b64decode(tok[6:] + "=")        # a regex garante base64url válido (43 caracteres)
+    return raw if len(raw) == 32 else None
+
+
+def insttok_derive(raw):
+    """HKDF-SHA256 (sal fixo c2-insttok-v1): (chave do seal, ID de busca em 64 hex), derivados separadamente."""
+    prk = hmac.new(INSTTOK_SALT, raw, hashlib.sha256).digest()
+    return (hmac.new(prk, b"c2-insttok-key\x01", hashlib.sha256).digest(),
+            hmac.new(prk, b"c2-insttok-id\x01", hashlib.sha256).hexdigest())
+
+
+def insttok_aad(tid):
+    return "insttok:" + tid
+
+
+def insttok_parse(doc):
+    """O documento do comando único: só token_instalacao + firebase.url/api_key. Devolve (dict, erro)."""
+    extra = sorted(k for k in doc if k not in ("token_instalacao", "firebase"))
+    if extra:
+        return None, "campo desconhecido junto do token_instalacao: %s" % ", ".join(extra)
+    if insttok_bytes(doc["token_instalacao"]) is None:
+        return None, '"token_instalacao" inválido (copie o comando inteiro de novo da central)'
+    out = {"token_instalacao": doc["token_instalacao"]}
+    fb = doc.get("firebase", {})
+    if not isinstance(fb, dict) or sorted(k for k in fb if k not in ("url", "api_key")):
+        return None, '"firebase" junto do token_instalacao só aceita url e api_key'
+    f = {}
+    for k in ("url", "api_key"):
+        if k in fb:
+            if not isinstance(fb[k], str) or not fb[k].strip():
+                return None, '"firebase.%s" precisa ser um texto não vazio' % k
+            f[k] = fb[k].strip()
+    if "url" in f:
+        f["url"] = f["url"].rstrip("/")
+        if not db_url_ok(f["url"]):
+            return None, '"firebase.url" precisa começar com https:// (http:// só para o emulador local)'
+    if f:
+        out["firebase"] = f
+    return out, ""
+
+
+def insttok_where(db):
+    """Pistas de onde o resgate rodou (o RTDB não mostra o IP): hostname e o IP local da rota até o Firebase
+    (socket UDP, nada é enviado). Sem rota = só o hostname. Só caracteres de nome/IP, que as regras exigem
+    (RT-INSTTOK D-3: nada de texto livre no alerta da central)."""
+    doc = {"version": VERSION, "platform": "windows" if IS_WINDOWS else "linux"}
+    host = re.sub(r"[^A-Za-z0-9._-]", "_", platform.node().split(".")[0])[:64]
+    if host:
+        doc["host"] = host
+    host = urllib.parse.urlparse(db).hostname or ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(3)
+            s.connect((host, 443))
+            ip = s.getsockname()[0]
+        if ip and re.match(r"^[0-9A-Fa-f.:]{1,64}$", ip):
+            doc["ips"] = ip
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return doc
+
+
+INSTTOK_MSGS = ("claim_negado", "leitura", "cifrado_invalido")      # códigos de install_token_events/msg (regras)
+
+
+def insttok_event(live, tid, kind, where, msg):
+    """install_token_events/{tid}_{uid} (só acréscimo, no máximo 1 por instalação e token; a central alerta). msg é
+    um código de INSTTOK_MSGS, nunca texto livre (RT-INSTTOK D-3). Falha ignorada: o resgate já deu o erro."""
+    uid = live.uid()
+    doc = dict(where, tid=tid, kind=kind, at={".sv": "timestamp"}, uid=uid, msg=msg)
+    try:
+        live.patch("", {"%s/%s_%s" % (INSTTOK_EVENTS, tid, uid): doc}, timeout=15)
+    except Exception:
+        pass
+
+
+def insttok_redeem(ident, cfg):
+    """Resgata a configuração do token (uso único). Devolve (texto JSON da configuração, erro). Mensagens sem o
+    token, o ID ou o conteúdo."""
+    key, tid = insttok_derive(insttok_bytes(cfg["token_instalacao"]))
+    fb = cfg.get("firebase") or {}
+    live = LiveStatus(ident, ident.base)
+    live.db, live.key = (fb.get("url") or FIREBASE_DB_URL).rstrip("/"), fb.get("api_key") or FIREBASE_API_KEY
+    try:
+        if os.path.exists(live.path):
+            try:
+                live.token()                              # reaproveita a identidade desta instalação
+            except CloudError:
+                live.sign_up()
+        else:
+            live.sign_up()
+        uid = live.uid()
+    except (CloudError, KeyError, TypeError) as e:
+        return None, "sem acesso ao Firebase para resgatar o código de instalação (%s)" % e
+    where = insttok_where(live.db)
+    base = "%s/%s" % (INSTTOK_NODE, tid)
+    try:
+        live.patch("", {base + "/claim": dict(where, uid=uid, at={".sv": "timestamp"})}, timeout=20)
+    except CloudError as e:
+        if getattr(e, "code", 0) in (401, 403):
+            insttok_event(live, tid, "recusado", where, "claim_negado")
+            return None, INSTTOK_DENIED
+        return None, "sem conexão com o Firebase para resgatar o código de instalação (%s)" % e
+    try:
+        sealed = live.get(base + "/c", timeout=20)
+    except CloudError as e:
+        insttok_event(live, tid, "falhou", where, "leitura")
+        return None, "código de instalação resgatado, mas a leitura falhou (%s): gere o comando de novo" % e
+    text = unseal(key, insttok_aad(tid), sealed)
+    try:
+        live.patch(base, {"c": None, "done": {"at": {".sv": "timestamp"}, "ok": text is not None}}, timeout=20)
+    except CloudError:
+        pass                                              # o claim já impede outro uso; a central/retenção apagam
+    if text is None:
+        insttok_event(live, tid, "falhou", where, "cifrado_invalido")
+        return None, "código de instalação sem configuração válida: gere o comando de novo"
+    return text, ""
+
+
+def insttok_resolve(ident, cfg):
+    """cfg de parse_config_json com token_instalacao: resgata e devolve (configuração decifrada e validada, erro);
+    sem token devolve cfg como está. O resgate acontece sempre (o token precisa morrer)."""
+    if "token_instalacao" not in cfg:
+        return cfg, ""
+    text, err = insttok_redeem(ident, cfg)
+    if err:
+        return None, err
+    inner, err = parse_config_json(text)
+    if err or "token_instalacao" in inner:
+        return None, "configuração do código de instalação inválida (%s)" % (err or "token dentro do token")
+    print("OK: configuração recebida pelo código de instalação (uso único: o código não vale mais).")
+    return inner, ""
 
 
 def require_firebase(ident):
@@ -19838,7 +24464,13 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
         "; ignorado: " + ", ".join(ac.ignored) if ac.ignored else ""))
     out("Rede:")
     out("  GitHub (autoatualização): %s" % probe(UPDATE_URL))
-    db_url = (ident.data.get("live") or {}).get("db_url") or FIREBASE_DB_URL
+    out("  Assinatura das releases: %s; origem %s" % (
+        ", ".join(sorted(RELEASE_KEYS)) or "NENHUMA chave embutida (não atualiza)",
+        UPDATE_STATE["origin"] or "padrão"))
+    ia = install_alert_read(ident.base)
+    if ia:
+        out("  ALERTA do instalador: %s (%s, %s)" % (ia["message"], ia["file"], ia["at"]))
+    db_url =(ident.data.get("live") or {}).get("db_url") or FIREBASE_DB_URL
     out("  Firebase (%s): %s (401 = acessível; as regras exigem login)" % (db_url, probe(db_url + "/.json?shallow=true")))
     if live.configured():
         try:
@@ -19856,6 +24488,7 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
     run_sql_diagnostics(ident, cfg, ac, out)
     order_stats_report(ident, out)
     mesh_report(ident, out)
+    svc_report(ident, out)
     if IS_WINDOWS:
         sysdir = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
         out("Windows: Universal C Runtime (%s): %s" % (UCRT_DLL, "presente" if any(os.path.exists(os.path.join(sysdir, f)) for f in ("ucrtbase.dll", UCRT_DLL))
@@ -20134,6 +24767,7 @@ def main():
     except OSError as e:
         die("não consegui abrir %s: %s" % (log, e))
 
+    secure_secrets(base)                                  # 2.28: segredos do monitor só para o agente
     ask_ok = not a.headless and interactive               # pode perguntar o que falta na partida
     dashboard = ask_ok and not IS_WINDOWS                 # Windows: sem painel (coleta no console ou --service)
     ident.ensure_id()
@@ -20191,16 +24825,22 @@ def main():
             mon.prof = Profiler(cloud, mon.db, out=mon.say)    # profile do banco: idem
             mon.files = FileReceiver(cloud, mon.db, out=mon.say)   # arquivos da central: idem (ou lê sozinho)
             mon.mesh = MeshKeeper(cloud, out=mon.say, ready=lambda: sync.last_hb > 0)   # MeshAgent (v2.24)
+            mon.svc = ServiceKeeper(cloud, out=mon.say, ready=lambda: sync.last_hb > 0,
+                                    busy=lambda: svc_mon_busy(mon))   # serviços/reinício com Autorizo (v2.28)
             # filas ERP (v2.18): uma leitura por janela, com a configuração do DbAgent e os limites da central
             mon.queues = cloud.queues = QueueReader(mon.db, mon.next_boundary, cloud.acfg, out=mon.say,
                                                     path=os.path.join(cloud.dir, QUEUE_SEEN_FILE))
+            mon.queues.locks_path = os.path.join(cloud.dir, DB_LOCKS_FILE)   # 2.28 e: cadeias de lock (local)
+            diag_hist_setup(log, cloud.dir)                                 # ops relatorio/bloqueios do canal diag
             mon.ostats = OrderStats(cloud, mon.db, cloud.acfg, out=mon.say)   # estatísticas de pedidos (v2.26)
     # autoatualização: só o coletor; ao gravar a versão nova para a coleta e o laço abaixo sai para reiniciar
-    mon.updater = Updater(os.path.abspath(__file__), ident.sync_cfg(), out=mon.say, on_restart=mon.stop_ev.set)
+    mon.updater = Updater(os.path.abspath(__file__), ident.sync_cfg(), out=mon.say, on_restart=mon.stop_ev.set,
+                          state_path=os.path.join(cloud.dir, UPDATE_STATE_FILE))
     mon.updater.acfg = cloud.acfg                         # intervalo e janela da autoatualização (central)
     if sync is not None:
         sync.updater, sync.db, sync.files = mon.updater, mon.db, mon.files   # avisos da central (signals/<sid>)
         sync.mesh = mon.mesh
+        sync.svc = mon.svc
         sync.on_restart = lambda: mon.updater.request_restart("Coleta alterada pela central")
         sync.on_rename = lambda: mon.say("Renomeado pela central: empresa %s, servidor %s" % (
             ident.company or "-", ident.name or "-"))
@@ -20248,6 +24888,11 @@ def main():
             print("Acesso remoto (MeshCentral): %s." % ("conforme a central (geral e por servidor)"
                                                       if ident.sync_cfg()["remote_access"]
                                                       else "DESLIGADO (sync.remote_access)"))
+        if mon.svc is not None:
+            mon.svc.start()
+            print("Controle de serviços (Autorizo da central): %s." % (
+                "conforme svc_config assinado" if ident.sync_cfg()["service_control"]
+                else "DESLIGADO (sync.service_control)"))
         if mon.queues is not None:
             mon.queues.start()
             print("Filas ERP (admin.monitor_filas): %s." % ("lidas a cada janela junto com o acesso ao banco"
@@ -20293,5 +24938,1347 @@ def main():
         reexec(mon.updater.script, mon.updater.version, sys.argv[1:], mon.updater.reason)
 
 
+# ---- 2.28 s ----
+# --------------------------------------------------------------------------
+# Controle de serviços e reinício da máquina com "Autorizo" (v2.28, contrato em docs/CONTROLE_SERVICOS.md).
+# Thread 'servicos' (ServiceKeeper): lê svc_config/{sid} (alvos configurados pelo admin, assinado c2-svc-cfg-v1 com a
+# chave do catálogo, anti-repetição por rev/ts em SYNC_DIR/services.json), descobre candidatos (só leitura), grava
+# svc_status/{sid} (estado, plano = comando exato de cada ação) e atende action_requests/{sid}/{aid} (assinados
+# c2-action-v1): uma ação por vez, aid guardado com fsync em SYNC_DIR/actions_seen.json ANTES de executar, resultado
+# em action_status + remoção do pedido num PATCH só. Sem comando livre: só os drivers fechados abaixo (systemd,
+# windows_service, pg_ctl, maquina) aplicados aos alvos da configuração assinada.
+# --------------------------------------------------------------------------
+try:
+    import pwd                     # só Unix: pg_ctl roda como o dono da pasta de dados
+except ImportError:
+    pwd = None
+
+SVC_FILE = "services.json"             # SYNC_DIR/services.json: config aceita, rev/ts, último postmaster visto, reboot
+SVC_SEEN_FILE = "actions_seen.json"    # SYNC_DIR/actions_seen.json: aids já recebidos (fsync antes de executar)
+SVC_AUDIT_FILE = "server_monitor_acoes.log"   # auditoria local (600, uma linha por etapa, fsync)
+SVC_CFG_TAG = "c2-svc-cfg-v1"
+SVC_ACTION_TAG = "c2-action-v1"
+SVC_CHECK = 300                        # s entre leituras de garantia (o aviso signals/{sid}/svc_at antecipa)
+SVC_RETRY = 60                         # s até tentar de novo depois de falha ao ler o Firebase
+SVC_FIRST_WAIT = 120                   # s no máximo esperando o 1º heartbeat antes do 1º ciclo
+SVC_STATUS_EVERY = 300                 # s: svc_status regravado mesmo sem mudança
+SVC_DISCOVER_EVERY = 3600              # s entre descobertas de candidatos (também na partida e no svc_at)
+SVC_TIMEOUT = 120                      # s por ação (systemctl, espera do sc.exe, pg_ctl -t)
+SVC_SKEW = 300                         # s: |agora (relógio do Firebase) − at| aceito
+SVC_SEEN_KEEP = 8 * 86400              # s: aids guardados (≥ 2 dias; action_status é podado aos 7 dias)
+SVC_STATUS_KEEP = 7 * 86400            # s: action_status/{sid}/{aid} apagado pelo agente depois disto
+SVC_REBOOT_S = 60                      # s entre o Autorizo e o reinício (cancelável)
+SVC_REBOOT_LATE = 900                  # s depois de executa_em sem boot novo = erro (a máquina não reiniciou)
+SVC_BOOT_TOL = 120                     # s: boot_at maior que o do pedido além disto = boot novo
+SVC_POLL = 2                           # s entre consultas do sc.exe query / is-active durante a espera
+SVC_SCOPE_WAIT = 15                    # s esperando a unidade c2-pg-<hash>.scope anterior sumir (reiniciar)
+SVC_OUT_MAX = 2000
+SVC_DEPOIS_MAX = 500
+SVC_CAND_MAX = 100
+SVC_WIN_CAND_MAX = 20                  # serviços do Windows consultados (sc.exe query) na descoberta
+SVC_ACTIONS = ("iniciar", "reiniciar", "parar")
+SVC_ALL_ACTIONS = SVC_ACTIONS + ("reiniciar_maquina", "cancelar_reinicio")
+SVC_TYPES = ("systemd", "windows_service", "pg_ctl")
+SVC_STATES = ("rodando", "parado", "ausente", "erro", "sem_permissao", "desconhecido")
+SVC_FIELDS = ("unit", "servico", "pg_ctl", "data", "usuario", "log")
+SVC_NEED = {"systemd": ("unit",), "windows_service": ("servico",), "pg_ctl": ("pg_ctl", "data", "usuario")}
+SVC_LIMITS = {"rotulo": 80, "unit": 200, "servico": 256, "pg_ctl": 1000, "data": 1000, "usuario": 64, "log": 1000}
+SVC_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+SVC_AID_RE = re.compile(r"^[0-9]{13}_[0-9a-z]{8}$")
+SVC_DEPOIS_RE = re.compile(r"^[a-z0-9_-]{1,32}:(iniciar|reiniciar)(,[a-z0-9_-]{1,32}:(iniciar|reiniciar)){0,7}$")
+SVC_PG_GLOBS = ("/opt/postgresql/*/bin/pg_ctl", "/usr/lib/postgresql/*/bin/pg_ctl", "/usr/pgsql-*/bin/pg_ctl")
+SVC_PG_DATA = ("{root}/data", "/var/lib/postgresql/{ver}/main", "/var/lib/pgsql/{ver}/data")
+SVC_PG_AUX = ("checkpointer", "writer", "wal", "autovacuum", "stats", "logger", "archiver", "startup",
+              "bgworker", "logical", "parallel", "background")   # processos do PostgreSQL que não são conexões
+SVC_WIN_KEY = "SYSTEM\\CurrentControlSet\\Services"
+SVC_WIN_RE = re.compile(r"postgres|socket|c2", re.I)
+SVC_WIN_STATE = {"1": "parado", "4": "rodando"}        # sc.exe: 1 STOPPED, 4 RUNNING (2/3/5/6/7 = transição)
+SVC_UNIT_STATE = {"active": "rodando", "inactive": "parado", "failed": "parado"}
+SYSTEMD_RUN_BIN = "systemd-run"
+SETPRIV_BIN = "setpriv"                  # util-linux: troca uid/gid com os grupos do usuário (--init-groups), sem PAM
+RUNUSER_BIN = "runuser"                  # reserva quando não houver setpriv (também inicia os grupos)
+SVC_LOG_TAIL = 20                        # linhas do fim do log do -l anexadas à saída quando o start falha
+SHUTDOWN_LINUX, SHUTDOWN_WIN = "shutdown", "shutdown.exe"
+SVC_REBOOT_MSG = "C2: reinicio autorizado"
+SVC_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SVC_ENV_KEEP = ("LANG", "LANGUAGE", "TZ", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY",
+                "LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER",
+                "LC_TELEPHONE")                         # o postmaster herda o idioma/fuso de sempre (só locale de fato)
+SVC_ACT_UNIT = {"iniciar": "start", "reiniciar": "restart", "parar": "stop"}
+
+
+class SvcError(Exception):
+    """Pedido recusado ou ação que falhou: code = error.code de action_status (docs/CONTROLE_SERVICOS.md §2)."""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---- assinaturas (§3) ----
+def svc_text_ok(s, n=1000, empty=True):
+    """Campo assinado: texto sem TAB/LF/CR nem outro caractere de controle, até n caracteres."""
+    return (isinstance(s, str) and (empty or s != "") and len(s) <= n
+            and not any(unicodedata.category(c) == "Cc" for c in s))
+
+
+def svc_sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def svc_alvo_line(tid, a):
+    """Linha do alvo (campos separados por TAB; ausente = vazio; ações true na ordem iniciar,reiniciar,parar)."""
+    acoes = a.get("acoes") if isinstance(a.get("acoes"), dict) else {}
+    return "\t".join(["alvo", tid, a.get("tipo") or "", a.get("rotulo") or ""] +
+                     [a.get(k) or "" for k in SVC_FIELDS] + [",".join(x for x in SVC_ACTIONS if acoes.get(x) is True)])
+
+
+def svc_cfg_canon(sid, d):
+    alvos = d.get("alvos") or {}
+    lines = [SVC_CFG_TAG, sid, str(d["rev"]), str(d["ts"]), d["by_uid"],
+             "maquina=%d" % (1 if d["maquina"]["reiniciar"] else 0)]
+    for tid in sorted(alvos, key=lambda s: s.encode("utf-8")):
+        lines.append(svc_alvo_line(tid, alvos[tid]))
+    return "\n".join(lines)
+
+
+def svc_alvo_sha(cfg, alvo):
+    """alvo_sha256 do pedido: SHA-256 da linha do alvo; para a máquina, de 'maquina'. None = alvo fora da config."""
+    if alvo == "maquina":
+        return svc_sha("maquina")
+    a = (cfg.get("alvos") or {}).get(alvo)
+    return svc_sha(svc_alvo_line(alvo, a)) if isinstance(a, dict) else None
+
+
+def svc_action_canon(sid, aid, d):
+    return "\n".join([SVC_ACTION_TAG, sid, aid, d["alvo"], d["acao"], str(d["at"]), str(d["cfg_rev"]),
+                      d["alvo_sha256"], d["by"], d.get("depois") or "", d.get("ref") or "", svc_sha(d["motivo"])])
+
+
+def svc_cfg_valid(d):
+    """Documento svc_config no formato do contrato (antes de conferir a assinatura)."""
+    if not (isinstance(d, dict) and mesh_int(d.get("rev")) and d["rev"] >= 1 and mesh_int(d.get("ts"))
+            and d["ts"] >= 0 and svc_text_ok(d.get("by_uid"), 128, False) and isinstance(d.get("maquina"), dict)
+            and isinstance(d["maquina"].get("reiniciar"), bool) and isinstance(d.get("sig"), str)
+            and MESH_SIG_RE.match(d["sig"])):
+        return False
+    alvos = d.get("alvos")
+    if alvos is None:
+        return True
+    if not isinstance(alvos, dict):
+        return False
+    for tid, a in alvos.items():
+        if not (SVC_ID_RE.match(tid) and tid != "maquina" and isinstance(a, dict) and a.get("tipo") in SVC_TYPES
+                and svc_text_ok(a.get("rotulo"), SVC_LIMITS["rotulo"], False) and isinstance(a.get("acoes"), dict)
+                and all(k in SVC_ACTIONS and isinstance(v, bool) for k, v in a["acoes"].items())):
+            return False
+        for k in SVC_FIELDS:
+            if k in a and not svc_text_ok(a[k], SVC_LIMITS[k], False):
+                return False
+        if not all(a.get(k) for k in SVC_NEED[a["tipo"]]):
+            return False
+    return True
+
+
+def svc_request_valid(d):
+    """Pedido action_requests/{sid}/{aid} no formato do contrato (antes de conferir a assinatura)."""
+    return (isinstance(d, dict) and isinstance(d.get("alvo"), str)
+            and (d["alvo"] == "maquina" or SVC_ID_RE.match(d["alvo"])) and d.get("acao") in SVC_ALL_ACTIONS
+            and mesh_int(d.get("at")) and d["at"] >= 1 and mesh_int(d.get("cfg_rev")) and d["cfg_rev"] >= 0
+            and isinstance(d.get("alvo_sha256"), str) and MESH_SIG_RE.match(d["alvo_sha256"])
+            and svc_text_ok(d.get("by"), 128, False) and isinstance(d.get("motivo"), str) and len(d["motivo"]) <= 500
+            and isinstance(d.get("sig"), str) and MESH_SIG_RE.match(d["sig"])
+            and (d.get("depois") in (None, "") or (isinstance(d["depois"], str) and SVC_DEPOIS_RE.match(d["depois"])))
+            and (d.get("ref") in (None, "") or (isinstance(d["ref"], str) and SVC_AID_RE.match(d["ref"]))))
+
+
+# ---- execução de comandos ----
+def svc_env(user=None):
+    """Ambiente mínimo do comando (PATH fixo; idioma/fuso do agente; HOME/USER do usuário quando roda como ele)."""
+    env = {"PATH": SVC_PATH}
+    for k, v in os.environ.items():
+        if k in SVC_ENV_KEEP:
+            env[k] = v
+    if user is not None:
+        env.update(HOME=user.pw_dir or "/", USER=user.pw_name, LOGNAME=user.pw_name)
+    return env
+
+
+def svc_drop(user):
+    """preexec_fn: vira o usuário (grupos dele, gid e uid; Python 3.8 não tem o user= do subprocess)."""
+    def f():
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+    return f
+
+
+def svc_exec(args, timeout=SVC_TIMEOUT, user=None, session=False, env_user=None):
+    """Comando de um driver sem shell: (código, saída). user = entrada do pwd (roda como ele); session = setsid (o
+    postmaster iniciado pelo pg_ctl sai da sessão do agente e fica com o init); env_user = roda como root, mas com o
+    ambiente mínimo do usuário e cwd / (o systemd-run --scope que chama o setpriv). 127 = ausente ou tempo esgotado."""
+    if user is None and not session and env_user is None:
+        return mesh_exec(args, timeout=timeout)
+    try:
+        p = subprocess.run(list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           universal_newlines=True, errors="replace", timeout=timeout, cwd="/",
+                           env=svc_env(user or env_user), preexec_fn=svc_drop(user) if user is not None else None,
+                           start_new_session=session)
+        return p.returncode, (p.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def svc_tool(name):
+    """Caminho do utilitário no PATH fixo dos comandos (SVC_PATH) ou None."""
+    return shutil.which(name, path=SVC_PATH)
+
+
+def svc_switch(name):
+    """Prefixo que troca para o usuário com os grupos suplementares iniciados (initgroups): setpriv --reuid --regid
+    --init-groups (util-linux, sem PAM) ou, sem ele, runuser -u. None = nenhum dos dois nesta máquina."""
+    u = svc_user(name)
+    p = svc_tool(SETPRIV_BIN)
+    if p:
+        return [p, "--reuid=%d" % u.pw_uid, "--regid=%d" % u.pw_gid, "--init-groups", "--"]
+    p = svc_tool(RUNUSER_BIN)
+    return [p, "-u", u.pw_name, "--"] if p else None
+
+
+def svc_log_tail(path, since, n=SVC_LOG_TAIL):
+    """Últimas n linhas do log do -l escritas desde o byte `since` (o -l acrescenta; se o arquivo encolheu, do
+    começo), para a saída de um start que falhou. '' sem arquivo ou sem nada novo."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            since = since if 0 <= since <= size else 0
+            f.seek(max(since, size - 65536))
+            raw = f.read()
+    except OSError:
+        return ""
+    lines = raw.decode("utf-8", "replace").splitlines()
+    if since < size - 65536 and lines:
+        lines = lines[1:]                       # a 1ª pode ter vindo pela metade
+    lines = [x for x in lines if x.strip()][-n:]
+    return "-- últimas linhas de %s:\n%s" % (path, "\n".join(lines)) if lines else ""
+
+
+def svc_quote(argv):
+    return subprocess.list2cmdline(argv) if IS_WINDOWS else " ".join(shlex.quote(a) for a in argv)
+
+
+def svc_user(name):
+    """Entrada do pwd do usuário do pg_ctl (nunca root)."""
+    if pwd is None:
+        raise SvcError("acao_negada", "pg_ctl só existe no Linux")
+    try:
+        u = pwd.getpwnam(name)
+    except KeyError:
+        raise SvcError("alvo_ausente", "usuário %s não existe nesta máquina" % name)
+    if u.pw_uid == 0:
+        raise SvcError("bloqueado", "o pg_ctl nunca roda como root (usuario = %s)" % name)
+    return u
+
+
+def svc_owner(uid):
+    if pwd is None:
+        return ""
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return ""
+
+
+def svc_pg_log(a):
+    return a.get("log") or os.path.join(a["data"], "pg_log", "c2_start.log")
+
+
+def svc_scope_unit(data):
+    return "c2-pg-%s" % hashlib.sha256(data.encode("utf-8")).hexdigest()[:8]
+
+
+def svc_unit_name(unit):
+    return unit if "." in unit else unit + ".service"
+
+
+def svc_blocked(a):
+    """Motivo de o alvo não poder ser parado/reiniciado (a própria unidade do agente, o MeshAgent) ou ''."""
+    if a["tipo"] == "systemd":
+        u = svc_unit_name(a["unit"])
+        own = SERVICE.get("unit") or ""
+        if (own and u == svc_unit_name(own)) or u.startswith(UNIT_BASE + ".") or u.startswith(UNIT_BASE + "-"):
+            return "é a unidade do próprio agente"
+        if u == svc_unit_name(MESH_LINUX_SERVICE):
+            return "é o MeshAgent (acesso remoto)"
+    elif a["tipo"] == "windows_service" and a["servico"].lower() == MESH_WIN_SERVICE.lower():
+        return "é o MeshAgent (acesso remoto)"
+    return ""
+
+
+def svc_check(a, act):
+    """Confere o alvo para a ação (sem executar): SvcError com o motivo. pg_ctl: executável regular, não gravável por
+    outros, dono root ou o usuário; pasta de dados com PG_VERSION; caminhos absolutos. Vale para alvo cadastrado à
+    mão na central (não precisa ter sido descoberto)."""
+    t = a["tipo"]
+    if act in ("parar", "reiniciar"):
+        why = svc_blocked(a)
+        if why:
+            raise SvcError("bloqueado", "%s: não pode ser parado nem reiniciado por aqui" % why)
+    if t == "systemd":
+        if IS_WINDOWS or not systemd_ok():
+            raise SvcError("sem_systemd", "esta máquina não usa o systemd")
+        return
+    if t == "windows_service":
+        if not IS_WINDOWS:
+            raise SvcError("acao_negada", "serviço do Windows numa máquina que não é Windows")
+        return
+    if IS_WINDOWS:
+        raise SvcError("acao_negada", "o driver pg_ctl só existe no Linux")
+    u = svc_user(a["usuario"])
+    exe, data, log = a["pg_ctl"], a["data"], svc_pg_log(a)
+    if not (os.path.isabs(exe) and os.path.isabs(data) and os.path.isabs(log)):
+        raise SvcError("bloqueado", "pg_ctl, data e log precisam ser caminhos absolutos")
+    try:
+        st = os.stat(exe)
+    except OSError:
+        raise SvcError("alvo_ausente", "pg_ctl não encontrado: %s" % exe)
+    if not stat.S_ISREG(st.st_mode):
+        raise SvcError("bloqueado", "pg_ctl não é um arquivo comum: %s" % exe)
+    if st.st_mode & 0o022:
+        raise SvcError("bloqueado", "pg_ctl gravável por outros usuários: %s" % exe)
+    if st.st_uid not in (0, u.pw_uid):
+        raise SvcError("bloqueado", "pg_ctl com dono %s (aceitos: root ou %s)" % (
+            svc_owner(st.st_uid) or st.st_uid, u.pw_name))
+    if not os.path.isfile(os.path.join(data, "PG_VERSION")):
+        raise SvcError("alvo_ausente", "pasta de dados sem PG_VERSION: %s" % data)
+
+
+def svc_steps(a, act):
+    """Passos da ação: [{'argv', 'user' (nome ou None), 'session', 'wait': None | ('win', código) | ('scope', unidade)}].
+    São os mesmos que viram o plano (texto) e os que rodam."""
+    t = a["tipo"]
+    if t == "systemd":
+        return [{"argv": [SYSTEMCTL, SVC_ACT_UNIT[act], a["unit"]]}]
+    if t == "windows_service":
+        s = a["servico"]
+        stop = {"argv": ["sc.exe", "stop", s], "wait": ("win", "1")}
+        start = {"argv": ["sc.exe", "start", s], "wait": ("win", "4")}
+        return {"iniciar": [start], "parar": [stop], "reiniciar": [stop, start]}[act]
+    exe, data, log, user = a["pg_ctl"], a["data"], svc_pg_log(a), a["usuario"]
+    t120 = ["-w", "-t", str(SVC_TIMEOUT)]
+    stop = {"argv": [exe, "stop", "-D", data, "-m", "fast"] + t120, "user": user}
+    start = [exe, "start", "-D", data] + t120 + ["-l", log]
+    sw = svc_switch(user) if systemd_ok() else None
+    if sw:
+        # numa unidade transitória própria: um stop/restart do agente (systemd) não mata o PostgreSQL. O systemd-run
+        # roda como root (cria o escopo) com o ambiente mínimo do usuário e cwd /; quem troca de usuário é o setpriv
+        # (ou runuser), com os grupos suplementares do usuário: o --uid= do systemd-run --scope não chama
+        # initgroups (postmaster ficava com Groups: 0, lia arquivos do grupo root e não lia a chave ssl do ssl-cert)
+        scope = svc_scope_unit(data)
+        st = {"argv": [SYSTEMD_RUN_BIN, "--scope", "--unit=" + scope, "--"] + sw + start, "env_user": user}
+        if act == "iniciar":
+            return [st]
+        if act == "parar":
+            return [stop]
+        return [dict(stop, wait=("scope", scope)), st]   # reiniciar = parar + iniciar no escopo novo
+    if act == "iniciar":
+        return [{"argv": start, "user": user, "session": True}]
+    if act == "parar":
+        return [stop]
+    return [{"argv": [exe, "restart", "-D", data, "-m", "fast"] + t120 + ["-l", log], "user": user, "session": True}]
+
+
+def svc_steps_text(steps):
+    parts = []
+    for s in steps:
+        t = svc_quote(s["argv"])
+        if s.get("user") or s.get("env_user"):
+            t += " (como %s)" % (s.get("user") or s["env_user"])
+        w = s.get("wait")
+        if w and w[0] == "win":
+            t += " e espera %s" % ("RUNNING" if w[1] == "4" else "STOPPED")
+        parts.append(t)
+    return " ; ".join(parts)
+
+
+def svc_reboot_argv(cancel=False):
+    if IS_WINDOWS:
+        return [SHUTDOWN_WIN, "/a"] if cancel else [SHUTDOWN_WIN, "/r", "/t", str(SVC_REBOOT_S), "/c", SVC_REBOOT_MSG]
+    return [SHUTDOWN_LINUX, "-c"] if cancel else [SHUTDOWN_LINUX, "-r", "+%d" % (SVC_REBOOT_S // 60), SVC_REBOOT_MSG]
+
+
+SVC_NO_PLAN = ("bloqueado", "acao_negada")     # sem plano: o alvo nunca aceita a ação aqui (própria unidade, SO)
+
+
+def svc_plan(a, act):
+    """Comando exato da ação (texto do plano) ou SvcError (alvo inválido/bloqueado para essa ação)."""
+    svc_check(a, act)
+    return clip(svc_steps_text(svc_steps(a, act)), 1000)
+
+
+# ---- estado ----
+def svc_boot_at():
+    """Hora do boot em ms (Linux: btime do /proc/stat; Windows: agora − GetTickCount64) ou 0."""
+    if IS_WINDOWS:
+        try:
+            k = ctypes.windll.kernel32
+            k.GetTickCount64.restype = ctypes.c_uint64
+            return int(time.time() * 1000 - k.GetTickCount64())
+        except Exception:
+            return 0
+    for line in read_text(PROC + "/stat").splitlines():
+        if line.startswith("btime "):
+            with contextlib.suppress(ValueError, IndexError):
+                return int(line.split()[1]) * 1000
+    return 0
+
+
+def svc_cmdline(pid):
+    try:
+        with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
+            raw = f.read(65536)
+    except OSError:
+        return []
+    return [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+
+
+def svc_is_postgres(pid):
+    argv = svc_cmdline(pid)
+    return bool(argv) and os.path.basename(argv[0].split()[0]) in ("postgres", "postmaster")
+
+
+def svc_ppid(pid):
+    t = read_text(os.path.join(PROC, str(pid), "stat"), 4096)
+    try:
+        return int(t[t.rindex(")") + 2:].split()[1])
+    except (ValueError, IndexError):
+        return -1
+
+
+def svc_pids():
+    try:
+        return [int(p) for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return []
+
+
+def svc_connections(pid):
+    """Conexões de um postmaster: filhos 'postgres: <usuário> <banco> <origem> ...' (não os processos auxiliares)."""
+    n = 0
+    for p in svc_pids():
+        if svc_ppid(p) != pid:
+            continue
+        argv = svc_cmdline(p)
+        title = " ".join(argv)
+        if not title.startswith("postgres:"):
+            continue
+        words = title[len("postgres:"):].split()
+        if len(words) >= 3 and not any(words[0].startswith(x) for x in SVC_PG_AUX):
+            n += 1
+    return n
+
+
+def svc_pg_pid(data):
+    """pid do postmaster pela 1ª linha de <data>/postmaster.pid, se o processo existir e for o PostgreSQL."""
+    try:
+        pid = int(read_text(os.path.join(data, "postmaster.pid"), 256).splitlines()[0].strip())
+    except (ValueError, IndexError):
+        return 0
+    return pid if pid > 0 and svc_is_postgres(pid) else 0
+
+
+def svc_kv(out):
+    d = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            d[k.strip()] = v.strip()
+    return d
+
+
+def svc_win_code(out):
+    """Código do estado no sc.exe query/queryex (1-7), sem depender do idioma dos rótulos (Batista, v2.25.1)."""
+    m = re.search(r":\s*([1-7])\s+[A-Z_]+\s*$", out or "", re.M)
+    return m.group(1) if m else ""
+
+
+def svc_reg_start(name):
+    v = reg_value(SVC_WIN_KEY + "\\" + name, "Start")
+    return int(v) if v.isdigit() else None
+
+
+def svc_state(a):
+    """{'estado', 'pid'?, 'inicio_auto'?, 'detalhe'?} do alvo (só lê; nada é iniciado nem parado)."""
+    t = a["tipo"]
+    if t == "systemd":
+        if IS_WINDOWS or not systemd_ok():
+            return {"estado": "desconhecido", "detalhe": "sem systemd"}
+        rc, out = svc_exec([SYSTEMCTL, "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "-p",
+                            "MainPID", "-p", "UnitFileState", a["unit"]], timeout=30)
+        kv = svc_kv(out)
+        if rc != 0 or "ActiveState" not in kv:
+            return {"estado": "desconhecido", "detalhe": clip("systemctl show: %s" % (out or rc), 300)}
+        if kv.get("LoadState") == "not-found":
+            return {"estado": "ausente"}
+        d = {"estado": SVC_UNIT_STATE.get(kv["ActiveState"], "desconhecido")}
+        if kv["ActiveState"] not in SVC_UNIT_STATE or kv["ActiveState"] == "failed":
+            d["detalhe"] = clip("%s (%s)" % (kv["ActiveState"], kv.get("SubState", "")), 300)
+        pid = kv.get("MainPID", "")
+        if pid.isdigit() and int(pid) > 0:
+            d["pid"] = int(pid)
+        if kv.get("UnitFileState") in ("enabled", "enabled-runtime"):
+            d["inicio_auto"] = True
+        elif kv.get("UnitFileState") in ("disabled", "masked"):
+            d["inicio_auto"] = False
+        return d
+    if t == "windows_service":
+        if not IS_WINDOWS:
+            return {"estado": "desconhecido", "detalhe": "não é Windows"}
+        rc, out = svc_exec(["sc.exe", "queryex", a["servico"]], timeout=30)
+        if rc == 1060:
+            return {"estado": "ausente"}
+        code = svc_win_code(out)
+        if not code:
+            return {"estado": "desconhecido", "detalhe": clip("sc.exe queryex: %s" % (out or rc), 300)}
+        d = {"estado": SVC_WIN_STATE.get(code, "desconhecido")}
+        if code not in SVC_WIN_STATE:
+            d["detalhe"] = "em transição (código %s)" % code
+        m = re.search(r"^\s*PID\s*:\s*(\d+)\s*$", out, re.M)
+        if m and int(m.group(1)) > 0:
+            d["pid"] = int(m.group(1))
+        start = svc_reg_start(a["servico"])
+        if start is not None:
+            d["inicio_auto"] = start == 2
+        return d
+    if IS_WINDOWS:
+        return {"estado": "desconhecido", "detalhe": "pg_ctl só no Linux"}
+    if not os.path.isfile(os.path.join(a["data"], "PG_VERSION")):
+        return {"estado": "ausente", "detalhe": clip("sem PG_VERSION em %s" % a["data"], 300)}
+    pid = svc_pg_pid(a["data"])
+    # pg_ctl não registra nada para o boot: o PostgreSQL iniciado por aqui nunca sobe sozinho (inicio_auto = false)
+    return {"estado": "rodando", "pid": pid, "inicio_auto": False} if pid else {"estado": "parado", "inicio_auto": False}
+
+
+# ---- descoberta (só leitura) ----
+def svc_pg_label(data):
+    v = read_text(os.path.join(data, "PG_VERSION"), 64).strip()
+    return clip("PostgreSQL %s" % v if v else "PostgreSQL", 80)
+
+
+def svc_data_owner(data):
+    try:
+        return svc_owner(os.stat(data).st_uid)
+    except OSError:
+        return ""
+
+
+def svc_pm_data(pid, argv):
+    """Pasta de dados do postmaster pelo -D da linha de comando (relativa = pelo cwd do processo); '' sem -D."""
+    data = ""
+    for i, x in enumerate(argv):
+        if x == "-D" and i + 1 < len(argv):
+            data = argv[i + 1]
+        elif x.startswith("-D") and len(x) > 2:
+            data = x[2:]
+    if data and not os.path.isabs(data):
+        with contextlib.suppress(OSError):
+            data = os.path.normpath(os.path.join(os.readlink(os.path.join(PROC, str(pid), "cwd")), data))
+    return data
+
+
+def svc_discover_linux(visto=None):
+    """Candidatos do Linux: postmasters rodando, pg_ctl em pastas conhecidas com PG_VERSION, unidades postgresql* e o
+    último postmaster visto. Devolve (candidatos, postmaster visto agora ou None)."""
+    out, keys, seen_now = [], set(), None
+    running = {}
+
+    def add(c):
+        k = (c["tipo"], c.get("unit") or c.get("data") or "")
+        if k not in keys and len(out) < SVC_CAND_MAX:
+            keys.add(k)
+            out.append(c)
+
+    for pid in svc_pids():
+        argv = svc_cmdline(pid)
+        if not argv or os.path.basename(argv[0]) not in ("postgres", "postmaster"):
+            continue
+        data = svc_pm_data(pid, argv)
+        if not data:
+            continue
+        try:
+            exe = os.readlink(os.path.join(PROC, str(pid), "exe"))
+        except OSError:
+            exe = argv[0] if os.path.isabs(argv[0]) else ""
+        pg_ctl = os.path.join(os.path.dirname(exe), "pg_ctl") if exe else ""
+        running[data] = pid
+        if not (pg_ctl and os.path.isfile(pg_ctl)):
+            continue
+        c = {"tipo": "pg_ctl", "rotulo": svc_pg_label(data), "pg_ctl": pg_ctl, "data": data, "estado": "rodando",
+             "origem": "processo"}
+        user = svc_data_owner(data)
+        if user:
+            c["usuario"] = user
+        if seen_now is None and user:
+            seen_now = {"pg_ctl": pg_ctl, "data": data, "usuario": user}
+        add(c)
+    for pat in SVC_PG_GLOBS:
+        for exe in sorted(glob.glob(pat)):
+            root = os.path.dirname(os.path.dirname(exe))
+            ver = os.path.basename(root).replace("pgsql-", "")
+            for tpl in SVC_PG_DATA:
+                data = tpl.format(root=root, ver=ver)
+                if not os.path.isfile(os.path.join(data, "PG_VERSION")):
+                    continue
+                c = {"tipo": "pg_ctl", "rotulo": svc_pg_label(data), "pg_ctl": exe, "data": data,
+                     "estado": "rodando" if data in running else "parado", "origem": "pasta"}
+                user = svc_data_owner(data)
+                if user:
+                    c["usuario"] = user
+                add(c)
+    if not IS_WINDOWS and systemd_ok():
+        units = {}
+        rc, txt = svc_exec([SYSTEMCTL, "list-units", "--all", "--type=service", "--no-legend", "--plain",
+                            "postgresql*"], timeout=30)
+        for line in txt.splitlines() if rc == 0 else ():
+            w = [x for x in line.split() if x not in ("●", "*")]
+            if len(w) >= 3 and w[0].endswith(".service"):
+                units[w[0]] = SVC_UNIT_STATE.get(w[2], "desconhecido")
+        rc, txt = svc_exec([SYSTEMCTL, "list-unit-files", "--type=service", "--no-legend", "postgresql*"], timeout=30)
+        for line in txt.splitlines() if rc == 0 else ():
+            w = line.split()
+            if w and w[0].endswith(".service"):
+                units.setdefault(w[0], "parado")
+        for u in sorted(units):
+            if not u.endswith("@.service"):
+                add({"tipo": "systemd", "rotulo": clip(u[:-len(".service")], 80), "unit": u, "estado": units[u],
+                     "origem": "unidade"})
+    v = seen_now or visto
+    if isinstance(v, dict) and all(isinstance(v.get(k), str) and v[k] for k in ("pg_ctl", "data", "usuario")):
+        add({"tipo": "pg_ctl", "rotulo": svc_pg_label(v["data"]), "pg_ctl": v["pg_ctl"], "data": v["data"],
+             "usuario": v["usuario"], "estado": "rodando" if v["data"] in running else "parado", "origem": "visto"})
+    return out, seen_now
+
+
+def svc_reg_subkeys(path):
+    if winreg is None:
+        return []
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0,
+                            winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)) as k:
+            i = 0
+            while True:
+                try:
+                    names.append(winreg.EnumKey(k, i))
+                except OSError:
+                    break
+                i += 1
+    except OSError:
+        return []
+    return names
+
+
+def svc_discover_windows():
+    """Candidatos do Windows: serviços (HKLM\\SYSTEM\\CurrentControlSet\\Services, só processos Win32) cujo nome,
+    nome de exibição ou ImagePath tem postgres, socket ou c2. Programa de área de trabalho não é serviço."""
+    out = []
+    for name in svc_reg_subkeys(SVC_WIN_KEY):
+        path = SVC_WIN_KEY + "\\" + name
+        typ = reg_value(path, "Type")
+        if not (typ.isdigit() and int(typ) & 0x30):            # 0x10/0x20 = serviço Win32 (o resto é driver)
+            continue
+        disp, image = reg_value(path, "DisplayName"), reg_value(path, "ImagePath")
+        if not SVC_WIN_RE.search(" ".join((name, disp, image))):
+            continue
+        if not svc_text_ok(name, 256, False) or len(out) >= SVC_WIN_CAND_MAX:
+            continue
+        label = disp if disp and not disp.startswith("@") else name
+        c = {"tipo": "windows_service", "rotulo": clip(label, 80) or name[:80], "servico": name, "origem": "registro"}
+        c["estado"] = svc_state(c)["estado"]
+        out.append(c)
+    return out
+
+
+def svc_cand_ok(c):
+    """Candidato dentro do formato fechado de svc_status (campo grande demais derrubaria o envio inteiro)."""
+    return (c.get("tipo") in SVC_TYPES and c.get("estado", "desconhecido") in SVC_STATES
+            and all(svc_text_ok(c.get(k), SVC_LIMITS[k], False) for k in ("rotulo",) + SVC_FIELDS if k in c or k == "rotulo"))
+
+
+# ---- ações ----
+def svc_win_wait(servico, code, timeout, sleep=time.sleep):
+    t_end = time.time() + timeout
+    while True:
+        if svc_win_code(svc_exec(["sc.exe", "query", servico], timeout=30)[1]) == code:
+            return True
+        if time.time() >= t_end:
+            return False
+        sleep(SVC_POLL)
+
+
+def svc_scope_wait(unit, timeout, sleep=time.sleep):
+    t_end = time.time() + timeout
+    while svc_exec([SYSTEMCTL, "is-active", "--quiet", unit + ".scope"], timeout=30)[0] == 0:
+        if time.time() >= t_end:
+            return False
+        sleep(SVC_POLL)
+    return True
+
+
+SVC_WIN_ERRORS = {
+    1051: "outros serviços que dependem deste estão rodando: pare-os antes (sc.exe enumdepend %s)",
+    1058: "o serviço %s está desativado (tipo de inicialização Desativado)",
+    1053: "o serviço %s não respondeu a tempo",
+    5: "acesso negado ao controlar o serviço %s (o agente precisa ser administrador)",
+}
+
+
+def svc_run(a, act, sleep=time.sleep):
+    """Executa a ação no alvo: {'antes', 'depois', 'saida', 'codigo', 'ms'} + 'error' quando não chegou ao estado
+    esperado. Confere o alvo antes (svc_check); cada passo como o plano mostra."""
+    svc_check(a, act)
+    if not mesh_admin():
+        raise SvcError("sem_permissao", "o agente precisa rodar como %s" % ("administrador" if IS_WINDOWS else "root"))
+    steps = svc_steps(a, act)
+    t0 = time.time()
+    antes = svc_state(a)["estado"]
+    log0 = None
+    if a["tipo"] == "pg_ctl" and act != "parar":
+        svc_log_dir(svc_pg_log(a), svc_user(a["usuario"]))
+        try:
+            log0 = os.path.getsize(svc_pg_log(a))
+        except OSError:
+            log0 = 0
+    outs, rc, err = [], 0, None
+    for s in steps:
+        user = svc_user(s["user"]) if s.get("user") else None
+        eu = svc_user(s["env_user"]) if s.get("env_user") else None
+        rc, out = svc_exec(s["argv"], timeout=SVC_TIMEOUT + 30, user=user, session=bool(s.get("session")),
+                           env_user=eu)
+        if out:
+            outs.append(out)
+        w = s.get("wait")
+        if a["tipo"] == "windows_service":
+            if rc not in (0, 1056, 1062):          # 1056 já rodando (start), 1062 já parado (stop): segue e confere
+                err = SvcError("falhou", SVC_WIN_ERRORS[rc] % a["servico"] if rc in SVC_WIN_ERRORS
+                               else "sc.exe %s %s falhou (código %d)" % (s["argv"][1], a["servico"], rc))
+                break
+            if w and not svc_win_wait(a["servico"], w[1], SVC_TIMEOUT, sleep):
+                err = SvcError("prazo", "o serviço %s não chegou a %s em %d s" % (
+                    a["servico"], "RUNNING" if w[1] == "4" else "STOPPED", SVC_TIMEOUT))
+                break
+        elif w and w[0] == "scope":
+            svc_scope_wait(w[1], SVC_SCOPE_WAIT, sleep)
+        if rc == 127 and "timed out" in out.lower():
+            err = SvcError("prazo", "o comando não terminou em %d s" % (SVC_TIMEOUT + 30))
+            break
+    depois = svc_state(a)["estado"]
+    res = {"antes": antes, "depois": depois, "saida": clip("\n".join(outs), SVC_OUT_MAX), "codigo": rc,
+           "ms": int((time.time() - t0) * 1000)}
+    want = "parado" if act == "parar" else "rodando"
+    if err is None and depois != want:
+        err = SvcError("falhou", "estado depois da ação: %s (esperado: %s)%s" % (
+            depois, want, (": " + outs[-1].splitlines()[-1][:200]) if outs else ""))
+    if err is not None:
+        res["error"] = {"code": err.code, "message": clip(str(err), 300)}
+        tail = svc_log_tail(svc_pg_log(a), log0) if log0 is not None else ""
+        if tail:                                 # o motivo do start fica no log do -l, não na saída do pg_ctl
+            tail = clip(tail, SVC_OUT_MAX // 2)
+            res["saida"] = clip(res["saida"], SVC_OUT_MAX - len(tail) - 1).rstrip("\n") + "\n" + tail
+    return res
+
+
+def svc_log_dir(log, user):
+    """Pasta do -l do pg_ctl: criada (do usuário, 700) se não existir; o pg_ctl abre o arquivo como o usuário."""
+    d = os.path.dirname(log)
+    if os.path.isdir(d):
+        return
+    try:
+        os.makedirs(d, mode=0o700)
+        os.chown(d, user.pw_uid, user.pw_gid)
+    except OSError as e:
+        raise SvcError("falhou", "não criou a pasta do log %s (%s)" % (d, e))
+
+
+class ServiceKeeper:
+    """Thread 'servicos' (v2.28, docs/CONTROLE_SERVICOS.md §4). Depois do 1º heartbeat, a cada SVC_CHECK e no aviso
+    signals/{sid}/svc_at: lê svc_config/{sid} (assinatura + rev/ts) e action_requests/{sid}, conclui o reinício da
+    máquina pendente, atende os pedidos (um por vez, nunca reexecuta) e grava svc_status/{sid}."""
+
+    def __init__(self, cloud, out=None, ready=None, busy=None):
+        self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
+        self.sid = self.ident.install_id
+        self.key_path = os.path.join(cloud.base, CATKEY_FILE)
+        self.path = os.path.join(cloud.dir, SVC_FILE)
+        self.seen_path = os.path.join(cloud.dir, SVC_SEEN_FILE)
+        self.audit_path = os.path.join(cloud.base, SVC_AUDIT_FILE)
+        self.ready = ready                    # 1º heartbeat já foi (ligado pelo main)
+        self.busy = busy                      # () -> {sql_escrita, profile} (svc_status.ocupacao; não recusa nada)
+        self.stop_ev, self.wake_ev = threading.Event(), threading.Event()
+        self.thread = None
+        self.force = True                     # svc_status na partida e depois do svc_at
+        self.discover_now = True
+        self.sent, self.sent_at = None, 0.0
+        self.cands, self.cands_at = [], 0.0
+        self.cfg_error = ""
+        self.running = ""                     # aid em execução
+        self.last = {}
+        self.pruned_at = 0.0
+        self.sleep = self.stop_ev.wait        # esperas das ações (testes trocam)
+        self.st = self.load()
+        self.seen = self.load_seen()
+
+    def say(self, s):
+        if self.out:
+            self.out(s)
+
+    # ---- estado local ----
+    def load(self):
+        d = read_json(self.path)
+        d = d if isinstance(d, dict) else {}
+        st = {"cfg": None, "revs": {}, "visto": None, "desde": {}, "reboot": None}
+        key = read_catkey(self.key_path)
+        cfg = d.get("cfg")
+        # a config guardada só vale se a assinatura ainda conferir com a chave atual (arquivo adulterado = ignorado)
+        if (svc_cfg_valid(cfg) and key is not None
+                and hmac.compare_digest(mesh_sig(key, svc_cfg_canon(self.sid, cfg)), cfg["sig"])):
+            st["cfg"] = cfg
+        r = d.get("revs")
+        if isinstance(r, dict):
+            st["revs"] = {k: r[k] for k in ("rev", "ts") if mesh_int(r.get(k))}
+        if isinstance(d.get("visto"), dict):
+            st["visto"] = {k: v for k, v in d["visto"].items() if k in ("pg_ctl", "data", "usuario") and isinstance(v, str)}
+        if isinstance(d.get("desde"), dict):
+            st["desde"] = {k: v for k, v in d["desde"].items()
+                           if isinstance(v, list) and len(v) == 2 and v[0] in SVC_STATES and mesh_int(v[1])}
+        rb = d.get("reboot")
+        if isinstance(rb, dict) and isinstance(rb.get("aid"), str) and mesh_int(rb.get("boot_at")):
+            st["reboot"] = rb
+        return st
+
+    def save(self):
+        os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
+        write_private(self.path, json.dumps(self.st, separators=(",", ":")), durable=True)
+
+    def load_seen(self):
+        d = read_json(self.seen_path)
+        if not isinstance(d, dict):
+            return {}
+        return {k: v for k, v in d.items() if SVC_AID_RE.match(k) and isinstance(v, dict) and mesh_int(v.get("t"))}
+
+    def save_seen(self):
+        os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
+        write_private(self.seen_path, json.dumps(self.seen, separators=(",", ":")), durable=True)
+
+    def audit(self, aid, d, etapa, res=None):
+        """Linha da auditoria local (server_monitor_acoes.log, 600, fsync): quem, o quê, por quê e o resultado."""
+        d = d if isinstance(d, dict) else {}
+        parts = ["%s aid=%s etapa=%s alvo=%s acao=%s by=%s by_name=%s" % (
+            iso_now(), aid, etapa, d.get("alvo", "-"), d.get("acao", "-"), d.get("by", "-"),
+            json.dumps(str(d.get("by_name", ""))[:128], ensure_ascii=False))]
+        if etapa == "recebido":
+            parts.append("motivo=%s" % json.dumps(str(d.get("motivo", ""))[:500], ensure_ascii=False))
+            if d.get("depois"):
+                parts.append("depois=%s" % d["depois"])
+        if res is not None:
+            parts.append("state=%s" % res.get("state"))
+            if res.get("error"):
+                parts.append("code=%s erro=%s" % (res["error"]["code"], json.dumps(res["error"]["message"],
+                                                                                    ensure_ascii=False)))
+            for k in ("antes", "depois", "codigo", "ms"):
+                if k in res:
+                    parts.append("%s=%s" % (k, res[k]))
+        line = " ".join(parts).replace("\n", " ") + "\n"
+        try:
+            fd = os.open(self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            self.say("Serviços: não gravou a auditoria local (%s)" % e)
+
+    # ---- ciclo de vida ----
+    def enabled(self):
+        return self.ident.sync_cfg()["service_control"]
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="servicos", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.wake_ev.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(10)
+
+    def wake(self):
+        """Aviso da central (signals/{sid}/svc_at): config nova, pedido novo ou "atualizar status"."""
+        self.force = self.discover_now = True
+        self.wake_ev.set()
+
+    def loop(self):
+        t_end = time.time() + SVC_FIRST_WAIT
+        while self.ready is not None and not self.stop_ev.is_set() and time.time() < t_end:
+            if self.ready():
+                break
+            self.stop_ev.wait(2)
+        while not self.stop_ev.is_set():
+            try:
+                wait = self.step()
+            except Exception as e:                        # nunca derruba a thread
+                self.say("Serviços: erro interno (%s: %s)" % (type(e).__name__, e))
+                wait = SVC_RETRY
+            self.wake_ev.wait(wait)
+            self.wake_ev.clear()
+
+    def step(self):
+        key = read_catkey(self.key_path)
+        ok = True
+        try:
+            raw = self.live.get("svc_config/" + self.sid, timeout=15)
+            reqs = self.live.get("action_requests/" + self.sid, timeout=15)
+        except CloudError as e:
+            self.say("Serviços: não leu a configuração/pedidos da central (%s)" % e)
+            raw = reqs = None
+            ok = False
+        if ok:
+            self.take_cfg(raw, key)
+        self.after_boot()
+        if ok and isinstance(reqs, dict):
+            for aid in sorted(reqs):
+                if self.stop_ev.is_set():
+                    break
+                if SVC_AID_RE.match(aid):
+                    self.handle(aid, reqs[aid], key)
+        self.prune()
+        self.report()
+        return SVC_CHECK if ok else SVC_RETRY
+
+    # ---- svc_config/{sid} ----
+    def cfg(self):
+        return self.st["cfg"] or {}
+
+    def take_cfg(self, raw, key):
+        """Aceita o documento (assinatura + anti-repetição) ou o ignora com cfg_error; a config anterior continua."""
+        if raw is None:
+            if self.st["cfg"] is not None:
+                self.say("Serviços: configuração removida na central (nada controlável)")
+                self.st["cfg"] = None
+                self.save()
+            self.cfg_error = ""
+            return "ausente"
+        if not svc_cfg_valid(raw):
+            self.cfg_error = "formato"
+            return "ignorado"
+        if key is None:
+            self.cfg_error = "chave_ausente"
+            return "ignorado"
+        if not hmac.compare_digest(mesh_sig(key, svc_cfg_canon(self.sid, raw)), raw["sig"]):
+            self.cfg_error = "assinatura"
+            return "ignorado"
+        prev = self.st["cfg"]
+        if prev is not None and raw["rev"] == prev["rev"] and raw["sig"] == prev["sig"]:
+            self.cfg_error = ""
+            return "mesmo"
+        last = self.st["revs"]
+        if raw["ts"] < last.get("ts", 0) or (raw["rev"] <= last.get("rev", 0) and raw["ts"] <= last.get("ts", 0)):
+            # repetição de um documento antigo; rev menor com ts novo = svc_config apagado e recriado (aceito)
+            self.cfg_error = "rev_antiga"
+            return "ignorado"
+        self.st["cfg"] = {k: raw[k] for k in ("rev", "ts", "by_uid", "maquina", "alvos", "sig") if k in raw}
+        self.st["revs"] = {"rev": max(raw["rev"], last.get("rev", 0)), "ts": max(raw["ts"], last.get("ts", 0))}
+        self.cfg_error = ""
+        self.save()
+        self.force = True
+        self.say("Serviços: configuração rev %d aceita (%d alvo(s); reinício da máquina %s)" % (
+            raw["rev"], len(raw.get("alvos") or {}), "permitido" if raw["maquina"]["reiniciar"] else "não permitido"))
+        return "aceito"
+
+    # ---- pedidos ----
+    def busy_aid(self):
+        rb = self.st["reboot"]
+        return self.running or (rb["aid"] if rb and rb.get("res") is None else "")
+
+    def handle(self, aid, d, key):
+        """Valida na ordem do contrato (§4) e executa; recusa = resultado recusado + remoção do pedido."""
+        if aid in self.seen:
+            prev = self.seen[aid].get("res")
+            self.finish(aid, prev if isinstance(prev, dict) else {
+                "state": "erro", "error": {"code": "repetido",
+                                           "message": "pedido já recebido; a execução anterior foi interrompida"}},
+                d, store=False)
+            return
+        try:
+            if not self.enabled():
+                raise SvcError("acao_negada", "controle de serviços desligado neste servidor (sync.service_control)")
+            if key is None:
+                raise SvcError("chave_ausente", "sem a chave do catálogo (server_monitor.catkey)")
+            if not svc_request_valid(d):
+                raise SvcError("assinatura", "pedido fora do formato")
+            if abs(self.live.server_now() * 1000 - d["at"]) > SVC_SKEW * 1000:
+                raise SvcError("vencido", "pedido fora do prazo (±%d s do Autorizo)" % SVC_SKEW)
+            if not hmac.compare_digest(mesh_sig(key, svc_action_canon(self.sid, aid, d)), d["sig"]):
+                raise SvcError("assinatura", "assinatura do pedido não confere")
+        except SvcError as e:
+            self.refuse(aid, d, e)
+            return
+        # aid guardado (fsync) antes de qualquer outra coisa: daqui em diante o pedido nunca roda de novo
+        self.seen[aid] = {"t": int(time.time() * 1000), "res": None}
+        self.save_seen()
+        try:
+            self.validate(d)
+        except SvcError as e:
+            self.refuse(aid, d, e)
+            return
+        self.audit(aid, d, "recebido")
+        self.running = aid
+        try:
+            self.put_state(aid, {"state": "recebido"})
+            self.report(force=True)
+            self.put_state(aid, {"state": "executando"})
+            res = self.execute(aid, d)
+        except SvcError as e:
+            res = {"state": "erro", "error": {"code": e.code, "message": clip(str(e), 300)}}
+        except Exception as e:                           # nunca deixa o pedido sem resposta
+            res = {"state": "erro", "error": {"code": "falhou", "message": clip("%s: %s" % (type(e).__name__, e), 300)}}
+        finally:
+            self.running = ""
+        self.finish(aid, res, d)
+        self.force = True
+
+    def validate(self, d):
+        cfg = self.cfg()
+        alvo, acao = d["alvo"], d["acao"]
+        if not cfg:
+            raise SvcError("config_mudou", "sem configuração assinada aceita neste servidor")
+        if alvo != "maquina" and alvo not in (cfg.get("alvos") or {}):
+            raise SvcError("alvo_ausente", "alvo %s não existe na configuração" % alvo)
+        if d["cfg_rev"] != cfg["rev"] or not hmac.compare_digest(svc_alvo_sha(cfg, alvo) or "", d["alvo_sha256"]):
+            raise SvcError("config_mudou", "a configuração mudou depois do pedido (rev aceita %d)" % cfg["rev"])
+        machine = acao in ("reiniciar_maquina", "cancelar_reinicio")
+        if machine != (alvo == "maquina"):
+            raise SvcError("acao_negada", "ação %s não vale para o alvo %s" % (acao, alvo))
+        if acao == "reiniciar_maquina" and not cfg["maquina"]["reiniciar"]:
+            raise SvcError("acao_negada", "reinício da máquina não permitido na configuração")
+        if not machine and cfg["alvos"][alvo]["acoes"].get(acao) is not True:
+            raise SvcError("acao_negada", "ação %s não permitida no alvo %s" % (acao, alvo))
+        if d.get("depois"):
+            if acao != "reiniciar_maquina":
+                raise SvcError("acao_negada", "'depois' só vale no reinício da máquina")
+            for item in d["depois"].split(","):
+                t, a = item.split(":")
+                if (cfg.get("alvos") or {}).get(t, {}).get("acoes", {}).get(a) is not True:
+                    raise SvcError("acao_negada", "depois: %s não permitido na configuração" % item)
+        if d.get("ref") and acao != "cancelar_reinicio":
+            raise SvcError("acao_negada", "'ref' só vale em cancelar_reinicio")
+        if acao == "cancelar_reinicio":
+            rb = self.st["reboot"]
+            if not d.get("ref") or not rb or rb["aid"] != d["ref"] or rb.get("res") is not None:
+                raise SvcError("alvo_ausente", "nenhum reinício agendado com esse ref")
+            return
+        busy = self.busy_aid()
+        if busy:
+            raise SvcError("ocupado", "outra ação em andamento (%s)" % busy)
+        if acao == "reiniciar_maquina":
+            # escrita SQL/profile em andamento NÃO recusa (decisão do usuário): vai em svc_status.ocupacao e quem
+            # decide é o admin no Autorizo
+            if not mesh_admin():
+                raise SvcError("sem_permissao", "o agente precisa rodar como %s" % (
+                    "administrador" if IS_WINDOWS else "root"))
+        else:
+            svc_check(cfg["alvos"][alvo], acao)
+
+    def execute(self, aid, d):
+        acao = d["acao"]
+        if acao == "reiniciar_maquina":
+            return self.reboot(aid, d)
+        if acao == "cancelar_reinicio":
+            return self.cancel(d)
+        a = self.cfg()["alvos"][d["alvo"]]
+        self.say("Serviços: %s %s (pedido %s de %s)" % (acao, d["alvo"], aid, d.get("by_name", "")))
+        res = svc_run(a, acao, sleep=self.sleep)
+        res["state"] = "erro" if "error" in res else "concluido"
+        return res
+
+    def reboot(self, aid, d):
+        t0 = time.time()
+        boot = svc_boot_at()
+        argv = svc_reboot_argv()
+        rc, out = svc_exec(argv, timeout=60)
+        if rc != 0:
+            return {"state": "erro", "saida": clip(out, SVC_OUT_MAX), "codigo": rc, "ms": int((time.time() - t0) * 1000),
+                    "error": {"code": "falhou", "message": clip("o reinício não foi agendado: %s" % (out or rc), 300)}}
+        when = int(t0 * 1000) + SVC_REBOOT_S * 1000
+        self.st["reboot"] = {"aid": aid, "at": d["at"], "executa_em": when, "boot_at": boot, "depois": d.get("depois") or "",
+                             "res": None, "by": str(d.get("by") or "-")[:128], "by_name": str(d.get("by_name") or "")[:128]}
+        self.save()
+        self.say("Serviços: reinício da máquina agendado para daqui a %d s (pedido %s)" % (SVC_REBOOT_S, aid))
+        return {"state": "agendado", "executa_em": when, "saida": clip(out, SVC_OUT_MAX), "codigo": rc,
+                "ms": int((time.time() - t0) * 1000)}
+
+    def cancel(self, d):
+        t0 = time.time()
+        rb = self.st["reboot"]
+        rc, out = svc_exec(svc_reboot_argv(cancel=True), timeout=60)
+        res = {"saida": clip(out, SVC_OUT_MAX), "codigo": rc, "ms": int((time.time() - t0) * 1000)}
+        if rc != 0:
+            res.update(state="erro", error={"code": "falhou", "message": clip("o reinício não foi cancelado: %s" % (
+                out or rc), 300)})
+            return res
+        done = {"state": "cancelado"}
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, rb["aid"]): dict(done, at={".sv": "timestamp"})},
+                            timeout=15)
+        except CloudError as e:
+            self.say("Serviços: não gravou o cancelamento do reinício (%s)" % e)
+        if rb["aid"] in self.seen:
+            self.seen[rb["aid"]]["res"] = done
+            self.save_seen()
+        self.st["reboot"] = None
+        self.save()
+        self.say("Serviços: reinício da máquina cancelado (%s)" % rb["aid"])
+        res["state"] = "concluido"
+        return res
+
+    def after_boot(self):
+        """Reinício pendente: boot novo = concluido + boot_novo e roda o 'depois'; passou do prazo sem boot = erro."""
+        rb = self.st["reboot"]
+        if not rb:
+            return
+        if rb.get("res") is None:
+            boot = svc_boot_at()
+            if boot and boot > rb["boot_at"] + SVC_BOOT_TOL * 1000:
+                res = {"state": "concluido", "boot_novo": True}
+                if rb.get("depois"):
+                    res["depois_res"] = self.run_after(rb["depois"])
+            elif time.time() * 1000 > rb["executa_em"] + SVC_REBOOT_LATE * 1000:
+                res = {"state": "erro", "boot_novo": False, "error": {
+                    "code": "falhou", "message": "a máquina não reiniciou em %d min" % (SVC_REBOOT_LATE // 60)}}
+            else:
+                return
+            rb["res"] = res
+            self.save()
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, rb["aid"]): dict(rb["res"], at={".sv": "timestamp"})},
+                            timeout=15)
+        except CloudError as e:
+            self.say("Serviços: não gravou o resultado do reinício (%s); tenta de novo" % e)
+            return
+        self.audit(rb["aid"], {"alvo": "maquina", "acao": "reiniciar_maquina", "by": rb.get("by") or "-",
+                               "by_name": rb.get("by_name") or ""}, "resultado", rb["res"])
+        if rb["aid"] in self.seen:
+            self.seen[rb["aid"]]["res"] = rb["res"]
+            self.save_seen()
+        self.st["reboot"] = None
+        self.save()
+        self.force = True
+
+    def run_after(self, depois):
+        """Itens do 'depois' (já autorizados no pedido do reinício), cada um com o alvo da config atual."""
+        parts = []
+        for item in depois.split(","):
+            t, act = item.split(":")
+            a = (self.cfg().get("alvos") or {}).get(t)
+            if not isinstance(a, dict) or a["acoes"].get(act) is not True:
+                parts.append("%s=recusado(acao_negada)" % item)
+                continue
+            try:
+                r = svc_run(a, act, sleep=self.sleep)
+                parts.append("%s=%s" % (item, r["depois"] if "error" not in r else "erro(%s: %s)" % (
+                    r["error"]["code"], r["error"]["message"][:80])))
+            except SvcError as e:
+                parts.append("%s=erro(%s)" % (item, e.code))
+        return clip("; ".join(parts), SVC_DEPOIS_MAX)
+
+    # ---- action_status ----
+    def put_state(self, aid, doc):
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): dict(doc, at={".sv": "timestamp"})}, timeout=15)
+        except CloudError as e:
+            self.say("Serviços: não gravou o estado do pedido %s (%s)" % (aid, e))
+
+    def refuse(self, aid, d, e):
+        self.say("Serviços: pedido %s recusado (%s: %s)" % (aid, e.code, e))
+        self.finish(aid, {"state": "recusado", "error": {"code": e.code, "message": clip(str(e), 300)}}, d)
+
+    def finish(self, aid, res, d, store=True):
+        """Resultado + remoção do pedido num PATCH só. Falhou = o pedido continua e o próximo ciclo reenvia o mesmo
+        resultado guardado (nunca reexecuta)."""
+        if store and aid in self.seen:
+            self.seen[aid]["res"] = res
+            self.save_seen()
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): dict(res, at={".sv": "timestamp"}),
+                                 "action_requests/%s/%s" % (self.sid, aid): None}, timeout=15)
+        except CloudError as e:
+            self.say("Serviços: não gravou o resultado do pedido %s (%s)" % (aid, e))
+        if store:
+            self.audit(aid, d, "resultado", res)
+
+    def prune(self):
+        """Retenção pelo agente (1x/dia): action_status/{sid}/{aid} apagado depois de 7 dias; o aid esquecido depois
+        de 8 (≥ 2 dias do contrato), menos o do reinício pendente."""
+        now = time.time()
+        if now - self.pruned_at < 86400:
+            return
+        self.pruned_at = now
+        age = {aid: now - v["t"] / 1000.0 for aid, v in self.seen.items()}
+        old = [aid for aid in self.seen if age[aid] > SVC_STATUS_KEEP and not self.seen[aid].get("pruned")]
+        if old:
+            try:
+                self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): None for aid in old}, timeout=15)
+                for aid in old:
+                    self.seen[aid]["pruned"] = True
+            except CloudError as e:
+                self.say("Serviços: não apagou os resultados antigos (%s)" % e)
+        rb = (self.st["reboot"] or {}).get("aid")
+        gone = [aid for aid in self.seen if age[aid] > SVC_SEEN_KEEP and self.seen[aid].get("pruned") and aid != rb]
+        for aid in gone:
+            del self.seen[aid]
+        if old or gone:
+            self.save_seen()
+
+    # ---- svc_status/{sid} ----
+    def discover(self):
+        if not (self.discover_now or time.time() - self.cands_at >= SVC_DISCOVER_EVERY):
+            return self.cands
+        self.discover_now = False
+        self.cands_at = time.time()
+        try:
+            if IS_WINDOWS:
+                self.cands = svc_discover_windows()
+            else:
+                self.cands, seen_now = svc_discover_linux(self.st["visto"])
+                if seen_now and seen_now != self.st["visto"]:
+                    self.st["visto"] = seen_now
+                    self.save()
+        except Exception as e:                           # descoberta nunca impede o status
+            self.say("Serviços: descoberta falhou (%s: %s)" % (type(e).__name__, e))
+        return self.cands
+
+    def status_doc(self):
+        cfg = self.cfg()
+        doc = {"proto": 1, "agent_version": VERSION, "root": bool(mesh_admin()),
+               "systemd": bool(not IS_WINDOWS and systemd_ok()), "cfg_rev": cfg.get("rev", 0)}
+        err = self.cfg_error or ("" if self.enabled() else "desligado")
+        if err:
+            doc["cfg_error"] = err
+        busy = self.busy_aid()
+        if busy:
+            doc["ocupado"] = busy
+        occ = self.busy() if self.busy is not None else None
+        doc["ocupacao"] = {"sql_escrita": bool((occ or {}).get("sql_escrita")),
+                           "profile": bool((occ or {}).get("profile"))}
+        now_ms = int(time.time() * 1000)
+        alvos, desde = {}, {}
+        for tid, a in sorted((cfg.get("alvos") or {}).items()):
+            s = svc_state(a)
+            prev = self.st["desde"].get(tid)
+            since = prev[1] if prev and prev[0] == s["estado"] else now_ms
+            desde[tid] = [s["estado"], since]
+            s["desde"] = since
+            if s.get("pid") and not IS_WINDOWS and svc_is_postgres(s["pid"]):
+                s["conexoes"] = svc_connections(s["pid"])
+            plano, why = {}, ""
+            for act in SVC_ACTIONS:
+                if a["acoes"].get(act) is True:
+                    try:
+                        plano[act] = svc_plan(a, act)
+                    except SvcError as e:
+                        why = why or str(e)
+                        if e.code not in SVC_NO_PLAN:     # comando montável (ex.: alvo ainda ausente): plano vai,
+                            with contextlib.suppress(Exception):   # o motivo fica no detalhe; a execução reconfere
+                                plano[act] = clip(svc_steps_text(svc_steps(a, act)), 1000)
+            if plano:
+                s["plano"] = plano
+            if why:
+                s["detalhe"] = clip(((s.get("detalhe") + "; ") if s.get("detalhe") else "") + why, 300)
+            alvos[tid] = s
+        if desde != self.st["desde"]:
+            self.st["desde"] = desde
+            self.save()
+        if alvos:
+            doc["alvos"] = alvos
+        boot = svc_boot_at()
+        doc["maquina"] = {"boot_at": max(0, boot), "uptime_s": max(0, (now_ms - boot) // 1000) if boot else 0}
+        if cfg.get("maquina", {}).get("reiniciar"):
+            doc["maquina"]["plano"] = clip(svc_quote(svc_reboot_argv()), 1000)
+        cands = [c for c in self.discover() if svc_cand_ok(c)][:SVC_CAND_MAX]
+        if cands:
+            doc["candidatos"] = {str(i): c for i, c in enumerate(cands)}
+        return doc
+
+    def report(self, force=False):
+        doc = self.status_doc()
+        cmp = json.loads(json.dumps(doc))
+        cmp["maquina"].pop("uptime_s", None)
+        self.last = doc
+        if not (force or self.force) and cmp == self.sent and time.time() - self.sent_at < SVC_STATUS_EVERY:
+            return False
+        try:
+            self.live.patch("", {"svc_status/" + self.sid: dict(doc, at={".sv": "timestamp"})}, timeout=15)
+        except CloudError as e:
+            self.sent = None
+            self.say("Serviços: não gravou svc_status (%s)" % e)
+            return False
+        self.sent, self.sent_at, self.force = cmp, time.time(), False
+        return True
+
+
+def svc_mon_busy(mon):
+    """svc_status.ocupacao: {sql_escrita: escrita/comando/analisar no editor SQL em andamento, profile: profile do
+    banco ativo}. Só informa o admin no Autorizo; nada é recusado por isso."""
+    out = {"sql_escrita": False, "profile": False}
+    sql = getattr(mon, "sql", None)
+    if sql is not None:
+        for s in sql.session_list():
+            with s.mx:
+                if any(e.d.get("modo") in ("escrita", "comando", "analisar") for e in s.execs.values()):
+                    out["sql_escrita"] = True
+    prof = getattr(mon, "prof", None)
+    if prof is not None and (getattr(prof, "locked", False) or getattr(prof, "act", None) is not None):
+        out["profile"] = True
+    return out
+
+
+def svc_report(ident, out=print):
+    """Seção "Controle de serviços" do --diagnostico (só lê: estado, plano e o que foi aceito da central)."""
+    cfg = ident.sync_cfg()
+    st = read_json(os.path.join(ident.base, SYNC_DIR, SVC_FILE))
+    st = st if isinstance(st, dict) else {}
+    out("Controle de serviços (Autorizo da central): %s | %s: %s | systemd: %s" % (
+        "ligado conforme a central" if cfg["service_control"] else "DESLIGADO (sync.service_control)",
+        "administrador" if IS_WINDOWS else "root", "sim" if mesh_admin() else "NÃO",
+        "sim" if not IS_WINDOWS and systemd_ok() else "não"))
+    c = st.get("cfg") if isinstance(st.get("cfg"), dict) else None
+    if not c:
+        out("  sem configuração assinada recebida da central (nada controlável)")
+    else:
+        out("  configuração rev %s | reinício da máquina: %s" % (
+            c.get("rev"), "permitido" if (c.get("maquina") or {}).get("reiniciar") else "não permitido"))
+        for tid, a in sorted((c.get("alvos") or {}).items()):
+            try:
+                s = svc_state(a)
+            except Exception as e:
+                s = {"estado": "erro", "detalhe": str(e)}
+            out("  %s (%s, %s): %s%s" % (tid, a.get("tipo"), a.get("rotulo"), s["estado"],
+                                         (" — " + s["detalhe"]) if s.get("detalhe") else ""))
+            for act in SVC_ACTIONS:
+                if (a.get("acoes") or {}).get(act) is True:
+                    try:
+                        out("    %s: %s" % (act, svc_plan(a, act)))
+                    except SvcError as e:
+                        out("    %s: indisponível (%s: %s)" % (act, e.code, e))
+    rb = st.get("reboot")
+    if isinstance(rb, dict):
+        out("  reinício da máquina pendente: pedido %s (executa em %s)" % (rb.get("aid"), rb.get("executa_em")))
+    seen = read_json(os.path.join(ident.base, SYNC_DIR, SVC_SEEN_FILE))
+    out("  pedidos recebidos guardados: %d | auditoria: %s" % (
+        len(seen) if isinstance(seen, dict) else 0, os.path.join(ident.base, SVC_AUDIT_FILE)))
+
+
 if __name__ == "__main__":
     main()
+# c2sig:v1:c2rel-2026a:2.28.0:20261129T002042Z:9xouCbSo6VCZfjrxFsW7TV647U8/+LX5Hd9VRzjF0Fzh2FAaNjWxLyRVtWzGAFOk9f1l+9HSd7m64SqESQW8WA==
