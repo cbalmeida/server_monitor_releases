@@ -777,4 +777,4 @@ Write-Host @"
  O monitor se atualiza sozinho (verifica a cada 10 min).
 ==================================================
 "@
-# c2sig:v1:c2rel-2026a:2.29.0:20261129T212953Z:+6amFKtqjpItiFVnh08ntC83pyXkdrrFZ8pk/11lNLujAZNYQyChAnHQVo2lLUi+MtqL6kB30jwe29gGXetNaA==
+# c2sig:v1:c2rel-2026a:2.30.0:20261130T022743Z:+zj1pmrLHbMsYuyzopjL1OlTuW+abty8irQk0vW9vGs0k8L2UsEE0PuOq20aZBNVRFcBtbflKWsL0Zd3nY3nsQ==

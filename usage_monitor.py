@@ -107,7 +107,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.29.0"
+VERSION = "2.30.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -2679,6 +2679,82 @@ def lscpu():
     return r
 
 
+WATCHDOG_EXIT = 70                       # 2.30: código de saída quando uma thread vigiada trava (o supervisor reinicia)
+WATCHDOG_LIMITS = {"coleta": 600, "sinal": 1800}   # s sem progresso: laço da coleta (amostra a cada 5 s) e heartbeat
+WATCHDOG_EVERY = 30                      # s entre conferências da thread 'vigia'
+WATCHDOG_CLOCK = time.monotonic          # relógio próprio (quem troca o `time` do módulo nos testes não o afeta)
+
+
+class AgentWatchdog:
+    """2.30: o próprio agente, quando roda sob supervisor (--service/cron: supervise; Linux: systemd Restart=always;
+    Windows: tarefa com RestartOnFailure): thread vigiada sem progresso além do limite = os._exit(WATCHDOG_EXIT) e o
+    supervisor sobe um processo novo. Nunca reinicia a máquina. Salto grande do relógio da própria vigia (suspensão)
+    = recomeça a contar."""
+
+    def __init__(self, limits=None, exit=None):
+        self.limits = dict(WATCHDOG_LIMITS if limits is None else limits)
+        self.beats, self.lock = {}, threading.Lock()
+        self.exit = exit or os._exit
+        self.out = None
+        self.stop_ev = threading.Event()
+        self.thread = None
+        self.clock = WATCHDOG_CLOCK
+
+    def beat(self, name):
+        with self.lock:
+            self.beats[name] = self.clock()
+
+    def drop(self, name):
+        with self.lock:
+            self.beats.pop(name, None)
+
+    def stale(self, now=None):
+        now = self.clock() if now is None else now
+        with self.lock:
+            return sorted((n, int(now - t)) for n, t in self.beats.items()
+                          if n in self.limits and now - t > self.limits[n])
+
+    def start(self, out=None):
+        self.out = out
+        self.stop_ev.clear()
+        self.thread = threading.Thread(target=self.loop, name="vigia", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+
+    def loop(self):
+        last = self.clock()
+        while not self.stop_ev.wait(WATCHDOG_EVERY):
+            if self.tick(last):
+                return
+            last = self.clock()
+
+    def tick(self, last, now=None):
+        """Uma conferência: True = mandou sair (thread travada)."""
+        now = self.clock() if now is None else now
+        if now - last > WATCHDOG_EVERY + 60:              # a vigia também ficou parada (suspensão): recomeça
+            with self.lock:
+                for n in self.beats:
+                    self.beats[n] = now
+            return False
+        bad = self.stale(now)
+        if not bad:
+            return False
+        msg = "Vigia: thread %s sem progresso; saindo (código %d) para o supervisor reiniciar" % (
+            ", ".join("%s há %d s" % b for b in bad), WATCHDOG_EXIT)
+        with contextlib.suppress(Exception):
+            if self.out:
+                self.out(msg)
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+        self.exit(WATCHDOG_EXIT)
+        return True
+
+
+WATCHDOG = AgentWatchdog()
+
+
 class Monitor:
     """Coletor: grava SESSION/HW/BENCH/CAP no início e DATA a cada janela."""
 
@@ -3007,6 +3083,7 @@ class Monitor:
                 nxt = now + a.sample
             if self.stop_ev.wait(max(0.0, nxt - now)):
                 break
+            WATCHDOG.beat("coleta")
             if self.stop_file and os.path.exists(self.stop_file):
                 self.say("Pedido de parada (%s): encerrando." % os.path.basename(self.stop_file))
                 break
@@ -3023,6 +3100,7 @@ class Monitor:
                     next_flush = self.next_boundary()
             except Exception as e:            # não derruba a coleta por uma amostra ruim
                 self.error = "%s: %s" % (type(e).__name__, e)
+        WATCHDOG.drop("coleta")
 
     def publish(self, s, x):
         self.live = {"ts": time.time(), "host": self.host, "sample": self.a.sample, "ncpu": self.ncpu,
@@ -5862,6 +5940,8 @@ def agent_cfg_clean(merged, sample=5):
                 ok = sql_relays_parse(v) is not None
             elif (sec, k) == ("stats", "enabled"):      # estatísticas de pedidos (v2.26): ligadas pela central
                 ok = isinstance(v, bool)
+            elif (sec, k) == ("mesh", "on_demand"):     # 2.30: Mesh sob demanda, só por este campo assinado
+                ok = isinstance(v, bool)
             else:
                 ok = False                       # campo desconhecido (as regras já recusam)
             if ok:
@@ -6055,11 +6135,13 @@ class SyncManager:
     def hb_loop(self):
         """Thread do heartbeat: acorda a cada HB_POLL s; beat() decide se já é hora."""
         while not self.stop_ev.is_set():
+            WATCHDOG.beat("sinal")
             try:
                 self.beat()
             except Exception:
                 pass                                  # nunca derruba a thread
             self.stop_ev.wait(HB_POLL)
+        WATCHDOG.drop("sinal")
 
     def on_window(self, level, space=None, first=False):
         """Chamado pela coleta logo após gravar cada janela (só sinaliza; não faz rede).
@@ -21141,6 +21223,267 @@ def mesh_agent_name(name):
     return " ".join(t.split())[:MESH_NAME_MAX].strip()
 
 
+# ---- 2.30: recuperação e Mesh sob demanda (desenho do Sentinela; docs/ACESSO_REMOTO.md §7) ----
+# Ordem c2-mesh-ctl-v1 em action_requests/{sid}/{aid} (tipo "mesh_ctl", esig da chave de ordens, nonce de uso único,
+# expires_at ≤ ts + 5 min): start/restart = keepalive (o MeshAgent fica no ar até MESH_KEEP_S depois da última ordem
+# válida; a central manda start a cada 15 min com a janela Conectar aberta), restart = a escada uma vez, stop = para na
+# hora (vale com o v3 desligado ou inválido) e nada religa até um start novo. O modo sob demanda (parar sem keepalive)
+# só liga pelo agent_config assinado (c2-agentcfg-v1, mesh.on_demand = true; padrão false = no ar como na 2.29): o
+# agente nunca entra nele sozinho, nem pela 1ª ordem. Sem ele, stop/start valem, mas start não agenda a parada. Processo só é morto pelo caminho real da
+# imagem: o executável fixo do MeshAgent ou um arquivo da pasta de staging do agente (SYNC_DIR/mesh_tmp), nunca pelo nome.
+MESH_CTL_TAG = "c2-mesh-ctl-v1"
+MESH_CTL_ACTIONS = ("start", "restart", "stop", "keep")
+MESH_CTL_TTL = 5 * 60 * 1000            # ms: expires_at ≤ ts + isto
+MESH_CTL_SKEW = 5 * 60 * 1000           # ms: ts aceito até isto à frente do relógio do Firebase
+MESH_NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
+MESH_NONCE_KEEP = 3600 * 1000           # ms depois do expires_at em que o nonce ainda é guardado (depois: vencido)
+MESH_KEEP_S = 3600                      # s: para o MeshAgent 60 min depois da última ordem start/restart válida
+MESH_REC_HOUR, MESH_REC_DAY = 3, 10     # recuperações automáticas no máximo por hora / por dia (o keepalive não conta)
+MESH_REC_GAPS = (300, 900, 1800)        # s entre recuperações automáticas seguidas que falharam
+MESH_STUCK_S = 600                      # s rodando sem nenhuma conexão TCP estabelecida = travado
+MESH_WATCH = 60                         # s entre conferências locais (lista de processos/conexões; sem rede)
+MESH_FLAP_S = 120                       # s: start que deu certo e caiu antes disto = recuperação (conta no limite)
+MESH_STEPS = ("iniciar", "reiniciar", "matar_orfao", "reinstalar")
+MESH_HALT_CODES = ("bloqueado", "sem_permissao", "sem_suporte", "chave_ausente", "assinatura", "download")
+MESH_DLLS = {}                          # testes: {"kernel32": falsa, "iphlpapi": falsa}
+
+
+def mesh_ctl_canon(sid, d):
+    """Texto assinado (esig) da ordem c2-mesh-ctl-v1."""
+    return "\n".join([MESH_CTL_TAG, sid, d["action"], str(d["ts"]), str(d["expires_at"]), d["nonce"]])
+
+
+def mesh_ctl_valid(d):
+    """Ordem mesh_ctl no formato do contrato (antes de conferir a assinatura)."""
+    return (isinstance(d, dict) and d.get("tipo") == "mesh_ctl" and d.get("action") in MESH_CTL_ACTIONS
+            and mesh_int(d.get("ts")) and d["ts"] >= 1 and mesh_int(d.get("expires_at"))
+            and d["ts"] < d["expires_at"] <= d["ts"] + MESH_CTL_TTL
+            and isinstance(d.get("nonce"), str) and MESH_NONCE_RE.fullmatch(d["nonce"]) is not None
+            and isinstance(d.get("esig"), str) and ESIG_RE.fullmatch(d["esig"]) is not None)
+
+
+def mesh_dll(name):
+    return MESH_DLLS[name] if name in MESH_DLLS else win_dll(name)
+
+
+def mesh_norm(p):
+    """Caminho comparável: Windows sem maiúsculas/barras misturadas; Linux com os links resolvidos."""
+    if IS_WINDOWS:
+        return os.path.normcase(os.path.normpath(p))
+    return os.path.realpath(p)
+
+
+def win_handle_image(k, h):
+    """Caminho completo da imagem do processo do handle (QueryFullProcessImageNameW) ou ''."""
+    buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_uint32(1024)
+    return buf.value if k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(n)) else ""
+
+
+def win_proc_image(k, pid):
+    """Caminho completo da imagem do processo ou ''."""
+    with contextlib.suppress(AttributeError, TypeError):
+        k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        return win_handle_image(k, h)
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def mesh_procs():
+    """[(pid, caminho real da imagem)] dos processos da máquina (menos o próprio agente). Linux: /proc/<pid>/exe com
+    realpath (" (deleted)" tirado); Windows: K32EnumProcesses + QueryFullProcessImageNameW."""
+    me, out = os.getpid(), []
+    if IS_WINDOWS:
+        k = mesh_dll("kernel32")
+        if k is None or ctypes is None:
+            return out
+        arr, need = (ctypes.c_uint32 * 8192)(), ctypes.c_uint32(0)
+        if not k.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(need)):
+            return out
+        for pid in arr[:need.value // 4]:
+            if pid not in (0, 4, me):
+                p = win_proc_image(k, pid)
+                if p:
+                    out.append((pid, p))
+        return out
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return out
+    for n in names:
+        if not n.isdigit() or int(n) == me:
+            continue
+        try:
+            t = os.readlink(os.path.join(PROC, n, "exe"))
+        except OSError:
+            continue
+        if t.endswith(" (deleted)"):
+            t = t[:-10]
+        out.append((int(n), os.path.realpath(t)))
+    return out
+
+
+mesh_kill_pid = os.kill                 # testes trocam (nunca um kill de verdade num pid do /proc falso)
+MESH_SYS_PIDFD_OPEN, MESH_SYS_PIDFD_SIGNAL = 434, 424   # números únicos do Linux (todas as arquiteturas, kernel 5.1+)
+
+
+def _libc_syscall(*args):
+    libc = ctypes.CDLL(None, use_errno=True)
+    r = libc.syscall(*args)
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return r
+
+
+def _pidfd_open(pid):
+    """pidfd do processo (Python 3.9+ ou syscall pela libc no 3.8) ou None (sem suporte: kernel < 5.3/fora do Linux)."""
+    f = getattr(os, "pidfd_open", None)
+    try:
+        if f is not None:
+            return f(pid)
+        if not sys.platform.startswith("linux") or ctypes is None:
+            return None
+        return _libc_syscall(MESH_SYS_PIDFD_OPEN, ctypes.c_int(pid), ctypes.c_uint(0))
+    except OSError as e:
+        if e.errno in (errno.ENOSYS, errno.EINVAL, errno.EPERM, errno.EACCES):
+            return None
+        raise
+
+
+def _pidfd_signal(fd, sig):
+    f = getattr(signal, "pidfd_send_signal", None)
+    if f is not None:
+        return f(fd, sig)
+    _libc_syscall(MESH_SYS_PIDFD_SIGNAL, ctypes.c_int(fd), ctypes.c_int(sig), None, ctypes.c_uint(0))
+
+
+mesh_pidfd_open, mesh_pidfd_signal = _pidfd_open, _pidfd_signal    # testes trocam
+
+
+def mesh_same_exe(pid, path):
+    """O processo pid roda o arquivo path? (st_dev, st_ino) de /proc/<pid>/exe = os do arquivo (outro namespace de
+    montagem com o mesmo caminho não passa); executável apagado depois de substituído: o caminho sem " (deleted)"."""
+    link = os.path.join(PROC, str(pid), "exe")
+    with contextlib.suppress(OSError):
+        a, b = os.stat(link), os.stat(path)
+        if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+            return True
+    try:
+        t = os.readlink(link)
+    except OSError:
+        return False
+    return t.endswith(" (deleted)") and os.path.realpath(t[:-10]) == path
+
+
+def mesh_kill(pid, path):
+    """Termina o processo pid se a imagem dele ainda é path (SNT-MSD-07: conferida no mesmo objeto que recebe o sinal,
+    sem corrida de reuso de PID): '' = terminado (ou já tinha saído), None = não é mais o MeshAgent (não mexe), texto =
+    a falha. Linux: pidfd_open → st_dev/st_ino do exe → pidfd_send_signal (sem pidfd: kill depois da conferência).
+    Windows: um handle só (QUERY_LIMITED_INFORMATION | TERMINATE) → imagem nesse handle → TerminateProcess nele."""
+    if IS_WINDOWS:
+        k = mesh_dll("kernel32")
+        if k is None:
+            return "sem permissão para terminar o processo %d" % pid
+        with contextlib.suppress(AttributeError, TypeError):
+            k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000 | 0x0001, False, pid)
+        if not h:
+            return "sem permissão para terminar o processo %d" % pid
+        try:
+            if mesh_norm(win_handle_image(k, h) or "?") != mesh_norm(path):
+                return None
+            return "" if k.TerminateProcess(ctypes.c_void_p(h), 1) else "TerminateProcess negado (processo %d)" % pid
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+    try:
+        fd = mesh_pidfd_open(pid)
+    except ProcessLookupError:
+        return ""
+    except OSError as e:
+        return "pidfd_open %d: %s" % (pid, e)
+    try:
+        if not mesh_same_exe(pid, path):
+            return None
+        if fd is None:
+            mesh_kill_pid(pid, signal.SIGKILL)
+        else:
+            mesh_pidfd_signal(fd, signal.SIGKILL)
+    except ProcessLookupError:
+        return ""
+    except OSError as e:
+        return "kill %d: %s" % (pid, e)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return ""
+
+
+def win_tcp_table(ip, af):
+    """Tabela TCP_TABLE_OWNER_PID_ALL (GetExtendedTcpTable) em bytes ou None."""
+    size = ctypes.c_uint32(0)
+    ip.GetExtendedTcpTable(None, ctypes.byref(size), False, af, 5, 0)
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value + 4096)        # folga: a tabela pode crescer entre as chamadas
+    size = ctypes.c_uint32(len(buf))
+    if ip.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, 5, 0) != 0:
+        return None
+    return buf.raw[:size.value]
+
+
+def mesh_tcp_count(pids):
+    """Conexões TCP estabelecidas dos processos ou None (sem processo / não deu para ler: nunca conta como travado).
+    Linux: sockets de /proc/<pid>/fd em /proc/net/tcp e tcp6 (estado 01); Windows: GetExtendedTcpTable (estado 5)."""
+    pids = set(pids)
+    if not pids:
+        return None
+    n = 0
+    if IS_WINDOWS:
+        ip = mesh_dll("iphlpapi")
+        if ip is None or ctypes is None:
+            return None
+        for af, size, st_off, pid_off in ((2, 24, 0, 20), (23, 56, 48, 52)):   # MIB_TCPROW/MIB_TCP6ROW_OWNER_PID
+            raw = win_tcp_table(ip, af)
+            if raw is None:
+                if af == 2:
+                    return None
+                continue                                          # sem IPv6: só a do IPv4
+            cnt = struct.unpack_from("<I", raw, 0)[0] if len(raw) >= 4 else 0
+            for i in range(min(cnt, (len(raw) - 4) // size)):
+                o = 4 + i * size
+                st, pid = struct.unpack_from("<I", raw, o + st_off)[0], struct.unpack_from("<I", raw, o + pid_off)[0]
+                if st == 5 and pid in pids:
+                    n += 1
+        return n
+    inodes = set()
+    for pid in pids:
+        d = os.path.join(PROC, str(pid), "fd")
+        try:
+            fds = os.listdir(d)
+        except OSError:
+            return None
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                t = os.readlink(os.path.join(d, fd))
+                if t.startswith("socket:[") and t.endswith("]"):
+                    inodes.add(t[8:-1])
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(PROC, "net", name)) as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            p = line.split()
+            if len(p) > 9 and p[3] == "01" and p[9] in inodes:
+                n += 1
+    return n
+
+
 class MeshLocal:
     """O MeshAgent desta máquina: tipo de download, serviço, executável, nodeid e versão (lidos localmente)."""
 
@@ -21230,6 +21573,32 @@ class MeshLocal:
             v = m.group(1).strip() if m else ""
         return clip(" ".join(v.split()), 64)
 
+    def stop(self):
+        """Para o serviço e espera sair de "rodando" (até MESH_START_WAIT s)."""
+        cmd = ["sc.exe", "stop", self.service] if self.os == "windows" else [SYSTEMCTL, "stop", self.service]
+        rc, out = mesh_exec(cmd)
+        t_end = time.time() + MESH_START_WAIT
+        while True:
+            if not self.service_state()[1]:
+                return True, out
+            if time.time() >= t_end:
+                return False, out
+            time.sleep(1)
+
+    def restart(self):
+        ok, out = self.stop()
+        if not ok:
+            return False, out
+        ok, out2 = self.start()
+        return ok, "\n".join(x for x in (out, out2) if x)
+
+    def procs(self, stage, exe_only=False):
+        """[(pid, caminho)] dos processos cuja imagem (caminho real) é o executável fixo do MeshAgent ou, sem
+        exe_only, um arquivo da pasta de staging do agente. Nunca pelo nome."""
+        exe, st = mesh_norm(self.exe), mesh_norm(stage)
+        return [(pid, p) for pid, p in mesh_procs()
+                if mesh_norm(p) == exe or (not exe_only and mesh_norm(os.path.dirname(p)) == st)]
+
 
 class MeshKeeper:
     """Thread 'acesso-remoto' (v2.24, docs/ACESSO_REMOTO.md). Depois do 1º heartbeat, a cada MESH_CHECK e no aviso
@@ -21255,6 +21624,13 @@ class MeshKeeper:
         self.sent, self.sent_at = None, 0.0   # último mesh_status confirmado (sem os carimbos)
         self.last = {}                        # último ciclo (para o --diagnostico e testes)
         self.confirm_at = 0.0                 # v2.25: ciclo extra depois de instalar (confirma o nodeid)
+        self.clock = time.time                # 2.30: relógio do keepalive/backoff (testes trocam)
+        self.nocon_since = 0.0                # 2.30: desde quando o MeshAgent roda sem conexão TCP (0 = conectado)
+        self.next_full = 0.0                  # 2.30: próximo ciclo completo (entre eles, só watch() local)
+        self.ctl_res = {}                     # 2.30: resultado de cada ordem mesh_ctl (reenvio se o PATCH falhou)
+        self.rec_log = []                     # 2.30: passos da recuperação deste ciclo ("passo=resultado")
+        self.started_at = 0.0                 # 2.30: último start que deu certo (SNT-MSD-06: sobe e cai)
+        self.extras_off = 0.0                 # 2.30: até quando o mesh_status sai sem ctl/recovery (regras antigas)
         self.st = self.load()
 
     def say(self, s):
@@ -21267,7 +21643,8 @@ class MeshKeeper:
         d = d if isinstance(d, dict) else {}
         st = {"switch": None, "server": None, "revs": {"switch": {}, "server": {}}, "server_seen": False,
               "switch_seen_on": False, "ours": False, "applied_reinstall": None, "installed_mid": "", "state": "", "changed_at": 0,
-              "stale_nodeid": ""}
+              "stale_nodeid": "", "central_stop": False, "keep_until": 0, "nonces": {}, "rec": [], "od_last": False,
+              "rec_fail": 0, "rec_last": None}
         for k in ("switch", "server"):
             if isinstance(d.get(k), dict) and isinstance(d[k].get("enabled"), bool) and mesh_int(d[k].get("rev")):
                 st[k] = d[k]
@@ -21283,11 +21660,22 @@ class MeshKeeper:
         for k in ("installed_mid", "state", "stale_nodeid"):
             st[k] = d[k] if isinstance(d.get(k), str) else ""
         st["changed_at"] = d["changed_at"] if mesh_int(d.get("changed_at")) else 0
+        # 2.30: sob demanda (keepalive/stop da central), nonces usados e as recuperações automáticas
+        st["central_stop"] = d.get("central_stop") is True
+        st["od_last"] = d.get("od_last") is True
+        for k in ("keep_until", "rec_fail"):
+            st[k] = d[k] if mesh_int(d.get(k)) else 0
+        if isinstance(d.get("nonces"), dict):
+            st["nonces"] = {n: e for n, e in d["nonces"].items() if MESH_NONCE_RE.fullmatch(n) and mesh_int(e)}
+        if isinstance(d.get("rec"), list):
+            st["rec"] = [t for t in d["rec"] if isinstance(t, (int, float)) and not isinstance(t, bool)][-MESH_REC_DAY:]
+        if isinstance(d.get("rec_last"), dict):
+            st["rec_last"] = d["rec_last"]
         return st
 
-    def save(self):
+    def save(self, durable=False):
         os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
-        write_private(self.path, json.dumps(self.st, separators=(",", ":")))
+        write_private(self.path, json.dumps(self.st, separators=(",", ":")), durable=durable)
 
     # ---- ciclo de vida ----
     def enabled(self):
@@ -21313,14 +21701,23 @@ class MeshKeeper:
             if self.ready():
                 break
             self.stop_ev.wait(2)
+        woke = True
         while not self.stop_ev.is_set():
-            try:
-                wait = self.step()
-            except Exception as e:                        # nunca derruba a thread
-                self.say("Acesso remoto: erro interno (%s: %s)" % (type(e).__name__, e))
-                wait = MESH_RETRY
-            self.wake_ev.wait(wait)
-            self.wake_ev.clear()
+            if woke or time.time() >= self.next_full:
+                self.wake_ev.clear()
+                try:
+                    wait = self.step()
+                except Exception as e:                    # nunca derruba a thread
+                    self.say("Acesso remoto: erro interno (%s: %s)" % (type(e).__name__, e))
+                    wait = MESH_RETRY
+                self.next_full = time.time() + wait
+            else:
+                try:
+                    self.watch()                          # 2.30: só local; acorda o ciclo quando há o que fazer
+                except Exception as e:
+                    self.say("Acesso remoto: erro interno na conferência local (%s: %s)" % (type(e).__name__, e))
+            left = max(0.0, self.next_full - time.time())
+            woke = self.wake_ev.wait(min(left, MESH_WATCH))
 
     def step(self):
         if not self.enabled():
@@ -21328,10 +21725,11 @@ class MeshKeeper:
         try:
             g = self.live.get("mesh_config/switch", timeout=15)
             s = self.live.get("mesh_config/servers/" + self.sid, timeout=15)
+            reqs = self.live.get("action_requests/" + self.sid, timeout=15)   # 2.30: ordens mesh_ctl
         except CloudError as e:
             self.say("Acesso remoto: não leu a configuração da central (%s)" % e)
             return MESH_RETRY
-        self.cycle(g, s)
+        self.cycle(g, s, reqs)
         wait = MESH_CHECK
         sd = self.st["server"]
         if sd and sd.get("enabled") and mesh_int(sd.get("expires_at")):
@@ -21467,7 +21865,7 @@ class MeshKeeper:
         return True
 
     # ---- ciclo ----
-    def cycle(self, g, s):
+    def cycle(self, g, s, reqs=None):
         key = order_keys() or None                       # 2.29: documentos só com esig das chaves embutidas
         self.crypto.register("mesh")
         errors = []
@@ -21482,20 +21880,34 @@ class MeshKeeper:
             if self.st.get("expired_rev") != sd["rev"]:
                 self.st["expired_rev"] = sd["rev"]
                 self.say("Acesso remoto: ordem do servidor rev %d venceu (prazo da central)" % sd["rev"])
+        self.od_check()
         loc = MeshLocal()
         f = loc.facts() if loc.os else {"exe": False, "service": False, "running": False, "installed": False}
         err = errors[0] if errors else None
+        self.rec_log = []
+        ctl = self.orders(reqs, on, key) if isinstance(reqs, dict) else []
+        manual = any(o["action"] == "restart" for o in ctl) and not self.st["central_stop"]
+        act_err = None
         try:
             if on:
-                self.keep_on(loc, f, key, meshid, gd, sd)
+                self.keep_on(loc, f, key, meshid, gd, sd, manual=manual)
             else:
                 if sd is not None:
                     self.st["applied_reinstall"] = sd["reinstall"]   # desligado: um "Reinstalar" antigo não vale depois
+                if self.st["keep_until"]:
+                    self.st["keep_until"] = 0                     # v3 desligado = fim do keepalive
+                    self.save()
                 self.keep_off(loc, f, gd)
+                if loc.os and self.st["central_stop"]:
+                    # SNT-MSD-01: sem v3 válido e ligado só o stop da central para; o sob demanda nunca (um MeshAgent
+                    # à mão ou com documento v2/ausente/vencido ficaria parado sem caminho para religar)
+                    self.halt(loc, "parado pela central")
         except MeshError as e:
-            err = e
+            err = act_err = e
             self.say("Acesso remoto: %s" % e)
         f = loc.facts() if loc.os else f
+        for o in ctl:
+            self.answer(o["aid"], o, f, act_err)
         self.report(loc, f, on, err)
         self.secret = ""
 
@@ -21511,7 +21923,7 @@ class MeshKeeper:
             raise MeshError("sem_permissao", "o agente precisa rodar como %s para instalar/desinstalar o MeshAgent"
                             % ("administrador" if loc.os == "windows" else "root"))
 
-    def keep_on(self, loc, f, key, meshid, gd, sd):
+    def keep_on(self, loc, f, key, meshid, gd, sd, manual=False):
         if self.st["applied_reinstall"] is None:
             self.st["applied_reinstall"] = sd["reinstall"]   # 1º documento do servidor: só registra (não reinstala)
         if f["installed"] and sd.get("mid") and not self.st["installed_mid"]:
@@ -21524,22 +21936,48 @@ class MeshKeeper:
             self.st["applied_reinstall"] = sd["reinstall"]
             self.save()
             self.say("Acesso remoto: reinstalando o MeshAgent (%s)" % why)
-            self.uninstall(loc)
+            self.reinstall(loc, key, meshid, sd)
             f = loc.facts()
+        if self.st["central_stop"]:
+            self.halt(loc, "parado pela central")         # 2.30: nada religa até um start novo e válido
+            return
+        want = self.want_running()
+        done = False
         if not f["installed"]:
-            self.need_admin(loc)
-            if key is None:
-                raise MeshError("chave_ausente", "agente sem chave de ordens embutida: o MeshAgent não é instalado")
-            if not meshid:
-                raise MeshError("assinatura", "sem configuração do servidor válida neste ciclo: o MeshAgent não é instalado")
-            self.install(loc, sd["url"], meshid, sd["mid"], sd.get("sha256") or "", sd.get("msh_sha256") or "")
+            if manual or f["exe"] or f["service"] or loc.procs(self.tmp):
+                # sobrou parte do MeshAgent (ex.: Cescom: executável órfão rodando, serviço ausente): a escada
+                done = self.recover(loc, key, meshid, sd, "iniciar", manual)
+            else:
+                self.need_admin(loc)
+                if key is None:
+                    raise MeshError("chave_ausente", "agente sem chave de ordens embutida: o MeshAgent não é instalado")
+                if not meshid:
+                    raise MeshError("assinatura", "sem configuração do servidor válida neste ciclo: o MeshAgent não é "
+                                                  "instalado")
+                self.install(loc, sd["url"], meshid, sd["mid"], sd.get("sha256") or "", sd.get("msh_sha256") or "")
             f = loc.facts()
-        if f["installed"] and not f["running"]:
+        if done:
+            pass
+        elif manual:
+            self.recover(loc, key, meshid, sd, "reiniciar" if f["running"] else "iniciar", True)
+        elif want and f["installed"] and not f["running"] and self.flapped():
+            # SNT-MSD-06: subiu há menos de MESH_FLAP_S e caiu = recuperação (no limite de 3/h e 10/dia, com recuo)
+            self.recover(loc, key, meshid, sd, "iniciar", why="serviço %s caiu logo depois de subir" % loc.service)
+        elif want and f["installed"] and not f["running"]:
             self.need_admin(loc)
             self.say("Acesso remoto: iniciando o serviço %s" % loc.service)
             ok, out = loc.start()
+            if ok:
+                self.started_at = self.clock()
             if not ok:
-                raise MeshError("iniciar", "serviço %s não iniciou%s" % (loc.service, (": " + out[-200:]) if out else ""))
+                self.rec_note("iniciar", "falhou", "auto")
+                self.recover(loc, key, meshid, sd, "reiniciar", why="serviço %s não iniciou%s" % (
+                    loc.service, (": " + out[-200:]) if out else ""))
+        elif want and f["running"] and self.stuck(loc):
+            self.recover(loc, key, meshid, sd, "reiniciar", why="MeshAgent rodando sem conexão com o servidor do Mesh "
+                                                                "há %d min" % (MESH_STUCK_S // 60))
+        if not want:
+            self.halt(loc, "%d min sem ordem da central" % (MESH_KEEP_S // 60))
 
     def keep_off(self, loc, f, gd):
         # botão de pânico: switch desligado válido depois de um ligado já aceito (transição ligado → desligado)
@@ -21559,17 +21997,315 @@ class MeshKeeper:
             self.st["switch_seen_on"] = False             # pânico consumido: só uma nova transição desinstala de novo
             self.save()
 
+    # ---- 2.30: sob demanda e recuperação ----
+    def want_running(self):
+        """O MeshAgent deve estar no ar? Parado pela central = não; fora do modo sob demanda (agent_config
+        mesh.on_demand, padrão false) = sim, como até a 2.29; senão só até MESH_KEEP_S depois da última start/restart."""
+        if self.st["central_stop"]:
+            return False
+        if not self.on_demand():
+            return True
+        return self.clock() * 1000 < self.st["keep_until"]
+
+    def on_demand(self):
+        """Modo sob demanda: só o campo mesh.on_demand do agent_config assinado (c2-agentcfg-v1) liga; nunca sozinho."""
+        acfg = getattr(self.cloud, "acfg", None)
+        return acfg is not None and acfg.get("mesh", "on_demand") is True
+
+    def od_check(self):
+        """SNT-MSD-04: on_demand passou de desligado para ligado = carência de MESH_KEEP_S (as sessões abertas antes
+        não tinham keepalive). Estado anterior em mesh.json (od_last), para valer também depois de reiniciar."""
+        od = self.on_demand()
+        if od == self.st["od_last"]:
+            return
+        if od and not self.st["central_stop"]:
+            self.st["keep_until"] = max(self.st["keep_until"], int((self.clock() + MESH_KEEP_S) * 1000))
+            self.say("Acesso remoto: modo sob demanda ligado; MeshAgent no ar por mais %d min (carência)"
+                     % (MESH_KEEP_S // 60))
+        self.st["od_last"] = od
+        self.save()
+
+    def flapped(self):
+        """O último start que deu certo foi há menos de MESH_FLAP_S (serviço sobe e cai)."""
+        return bool(self.started_at) and self.clock() - self.started_at < MESH_FLAP_S
+
+    def conn_check(self, loc):
+        """Atualiza nocon_since pelas conexões TCP do processo do MeshAgent (None = não deu para ler: não muda)."""
+        n = mesh_tcp_count([pid for pid, _ in loc.procs(self.tmp, exe_only=True)])
+        if n is None:
+            return None
+        if n > 0:
+            self.nocon_since = 0.0
+        elif not self.nocon_since:
+            self.nocon_since = self.clock()
+        return n
+
+    def stuck(self, loc):
+        """Travado = rodando sem nenhuma conexão TCP estabelecida há MESH_STUCK_S (conectado nunca é reiniciado)."""
+        self.conn_check(loc)
+        return bool(self.nocon_since) and self.clock() - self.nocon_since >= MESH_STUCK_S
+
+    def rec_count(self):
+        now = self.clock()
+        self.st["rec"] = [t for t in self.st["rec"] if now - t < 86400]
+        return sum(1 for t in self.st["rec"] if now - t < 3600), len(self.st["rec"])
+
+    def rec_allowed(self):
+        """(pode, motivo): no máximo MESH_REC_HOUR por hora e MESH_REC_DAY por dia; depois de falhas seguidas, espera
+        MESH_REC_GAPS entre as tentativas. Só a recuperação automática conta (keepalive e ordem restart, não)."""
+        hour, day = self.rec_count()
+        if hour >= MESH_REC_HOUR or day >= MESH_REC_DAY:
+            return False, "esgotada"
+        if self.st["rec"] and self.st["rec_fail"]:
+            gap = MESH_REC_GAPS[min(self.st["rec_fail"], len(MESH_REC_GAPS)) - 1]
+            if self.clock() - self.st["rec"][-1] < gap:
+                return False, "espera"
+        return True, ""
+
+    def rec_note(self, passo, resultado, origem, esgotada=False):
+        hour, day = self.rec_count()
+        self.st["rec_last"] = {"passo": passo, "resultado": clip(resultado, 120), "at": int(self.clock() * 1000),
+                               "origem": origem, "esgotada": esgotada, "hora": hour, "dia": day}
+        self.rec_log.append("%s=%s" % (passo, resultado))
+        self.say("Acesso remoto: recuperação (%s) — %s: %s" % (origem, passo, resultado))
+
+    def recover(self, loc, key, meshid, sd, first="iniciar", manual=False, why=""):
+        """Escada start → restart → matar órfão (pelo caminho) + start → reinstalar (fluxo v3, hashes conferidos).
+        manual = ordem restart da central (uma vez, fora do limite); senão conta no limite de 3/h e 10/dia."""
+        origem = "ordem" if manual else "auto"
+        if not manual:
+            ok, how = self.rec_allowed()
+            if not ok:
+                if how == "esgotada":
+                    if not (self.st["rec_last"] or {}).get("esgotada"):
+                        self.rec_note("-", "recuperação esgotada", origem, esgotada=True)
+                    self.save()
+                    hour, day = self.rec_count()
+                    raise MeshError("recuperacao_esgotada", "recuperação esgotada (%d na última hora, %d em 24 h)%s" % (
+                        hour, day, (": " + why) if why else ""))
+                raise MeshError("recuperar", "%s; nova recuperação em alguns minutos" % (why or "MeshAgent com falha"))
+            self.st["rec"].append(self.clock())
+        self.need_admin(loc)
+        self.say("Acesso remoto: recuperando o MeshAgent (%s, a partir de %s)%s" % (origem, first,
+                                                                                  (": " + why) if why else ""))
+        last = None
+        for passo in MESH_STEPS[MESH_STEPS.index(first):]:
+            res, err = self.rec_step(passo, loc, key, meshid, sd)
+            self.rec_note(passo, res if err is None else "%s (%s)" % (res, err.code), origem)
+            if err is not None:
+                last = err
+                if err.code in MESH_HALT_CODES:
+                    break                                 # antivírus/permissão: não contorna, só informa
+                continue
+            f = loc.facts()
+            if f["installed"] and f["running"]:
+                self.nocon_since = 0.0
+                self.started_at = self.clock()
+                if not manual:
+                    self.st["rec_fail"] = 0
+                self.save()
+                return True
+        if not manual:
+            self.st["rec_fail"] += 1
+        self.save()
+        if last is not None:
+            raise last
+        raise MeshError("recuperar", "MeshAgent não voltou depois da recuperação (%s)" % ", ".join(self.rec_log[-4:]))
+
+    def rec_step(self, passo, loc, key, meshid, sd):
+        """Um degrau da escada: (resultado, MeshError ou None)."""
+        f = loc.facts()
+        try:
+            if passo in ("iniciar", "reiniciar"):
+                if not f["service"]:
+                    return "pulado (sem serviço)", None
+                ok, out = loc.start() if passo == "iniciar" else loc.restart()
+                return ("ok" if ok else "falhou"), None
+            if passo == "matar_orfao":
+                procs = loc.procs(self.tmp)
+                errs = []
+                for pid, path in procs:
+                    e = mesh_kill(pid, path)
+                    self.say_kill(pid, path, e)
+                    if e:
+                        errs.append(e)
+                if errs:
+                    return "falhou", MeshError("sem_permissao", "não terminou o MeshAgent órfão: %s" % "; ".join(errs))
+                if procs:
+                    self.stop_ev.wait(1)                  # o Windows solta o executável logo depois
+                if f["service"]:
+                    ok, _ = loc.start()
+                    return ("%d terminado(s), start %s" % (len(procs), "ok" if ok else "falhou")), None
+                return "%d terminado(s)" % len(procs), None
+            # reinstalar: só pelo fluxo do v3 (url, grupo, sha256/msh_sha256 da ordem assinada)
+            self.reinstall(loc, key, meshid, sd)
+            return "ok", None
+        except MeshError as e:
+            return "falhou", e
+
+    def reinstall(self, loc, key, meshid, sd):
+        """SNT-MSD-05: baixa e confere (sha256/.msh da ordem) ANTES de desinstalar; falhou = o MeshAgent atual fica."""
+        if key is None:
+            raise MeshError("chave_ausente", "agente sem chave de ordens embutida: o MeshAgent não é reinstalado")
+        if not meshid or not sd:
+            raise MeshError("assinatura", "sem configuração do servidor válida neste ciclo: o MeshAgent não é "
+                                          "reinstalado")
+        staged = self.stage(loc, sd["url"], meshid, sd.get("sha256") or "", sd.get("msh_sha256") or "")
+        f = loc.facts()
+        try:
+            if f["exe"] or f["service"]:
+                self.uninstall(loc)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
+        self.install(loc, sd["url"], meshid, sd["mid"], staged=staged)
+
+    def say_kill(self, pid, path, e):
+        self.say("Acesso remoto: processo %d (%s) %s" % (
+            pid, path, "terminado" if e == "" else "já não é o MeshAgent: ignorado" if e is None else e))
+
+    def halt(self, loc, why):
+        """Para o serviço do MeshAgent (sob demanda, stop da central ou v3 desligado). Stop da central também termina
+        o que sobrar rodando do executável fixo (suspeita de invasão)."""
+        f = loc.facts()
+        procs = loc.procs(self.tmp, exe_only=True) if self.st["central_stop"] else []
+        if not f["running"] and not procs:
+            return
+        self.need_admin(loc)
+        ok, out = loc.stop() if f["running"] else (True, "")
+        for pid, path in loc.procs(self.tmp, exe_only=True) if self.st["central_stop"] else ():
+            self.say_kill(pid, path, mesh_kill(pid, path))
+        self.nocon_since = 0.0
+        self.say("Acesso remoto: MeshAgent parado (%s)" % why)
+        if not ok:
+            raise MeshError("parar", "serviço %s não parou%s" % (loc.service, (": " + out[-200:]) if out else ""))
+
+    def watch(self):
+        """Conferência local a cada MESH_WATCH s (sem rede): acorda o ciclo completo só quando há o que fazer (parar
+        pelo prazo, serviço caído, travado sem conexão), respeitando o limite da recuperação."""
+        if not self.enabled():
+            return
+        gd, sd = self.st["switch"], self.st["server"]
+        on = bool(gd and gd["enabled"] and sd and sd["enabled"]) and not self.expired(sd)
+        self.od_check()
+        want = on and self.want_running()
+        loc = MeshLocal()
+        if not loc.os or loc.unsupported():
+            return
+        pids = [pid for pid, _ in loc.procs(self.tmp, exe_only=True)]   # sem processo novo (só /proc ou APIs)
+        if want and pids:
+            n = self.conn_check(loc)
+            if n is None or n > 0 or self.clock() - self.nocon_since < MESH_STUCK_S:
+                return                                    # no ar e conectado (ou ainda dentro do prazo)
+            if self.rec_allowed()[0]:
+                self.wake_ev.set()
+        elif want:
+            # deveria estar no ar e não há processo: só com o MeshAgent instalado (a instalação fica no ciclo de 1 h)
+            if self.rec_allowed()[0] and loc.facts()["installed"]:
+                self.wake_ev.set()
+        elif pids and (self.st["central_stop"] or (on and self.on_demand())):
+            self.wake_ev.set()                            # passou do prazo / parado pela central: para (SNT-MSD-01)
+
+    # ---- 2.30: ordens c2-mesh-ctl-v1 ----
+    def ctl_check(self, d, on, key, now_ms):
+        if isinstance(d, dict) and "esig" not in d:
+            raise MeshError("assinatura", "ordem sem esig" + (" (%s)" % ESIG_OLD if "sig" in d else ""))
+        if not mesh_ctl_valid(d):
+            raise MeshError("formato", "ordem fora do formato (action %s)" % clip(str(d.get("action")), 20))
+        if key is None:
+            raise MeshError("chave_ausente", "agente sem chave de ordens embutida (ORDER_KEYS)")
+        if not esig_verify(mesh_ctl_canon(self.sid, d), d["esig"]):
+            raise MeshError("assinatura", "assinatura (esig) da ordem não confere")
+        if d["expires_at"] <= now_ms:
+            raise MeshError("vencido", "ordem vencida (expires_at)")
+        if d["ts"] > now_ms + MESH_CTL_SKEW:
+            raise MeshError("vencido", "ordem com ts à frente do relógio do Firebase")
+        if d["nonce"] in self.st["nonces"]:
+            raise MeshError("repetido", "nonce já usado")
+        if d["action"] != "stop" and not on:
+            raise MeshError("desligado", "acesso remoto desligado para este servidor (c2-mesh-v3)")
+        if d["action"] == "keep" and self.st["central_stop"]:
+            # SNT-MSD-02: o keepalive (de qualquer central) nunca desfaz o "Derrubar"; só start/restart explícitos
+            raise MeshError("parado_central", "keepalive ignorado: MeshAgent parado pela central (só um Conectar ou "
+                                              "Reiniciar religa)")
+
+    def orders(self, reqs, on, key):
+        """Ordens mesh_ctl de action_requests/{sid} (as do controle de serviços ficam para o ServiceKeeper). Aceita =
+        nonce guardado com fsync antes de agir; recusa = action_status recusado + remoção do pedido."""
+        now_ms = self.live.server_now() * 1000
+        self.st["nonces"] = {n: e for n, e in self.st["nonces"].items() if e + MESH_NONCE_KEEP > now_ms}
+        done = []
+        for aid in sorted(reqs):
+            d = reqs[aid]
+            if not (isinstance(d, dict) and d.get("tipo") == "mesh_ctl" and SVC_AID_RE.match(aid)):
+                continue
+            if aid in self.ctl_res:                        # já atendida (o PATCH anterior falhou): reenvia
+                self.put_ctl(aid, self.ctl_res[aid])
+                continue
+            try:
+                self.ctl_check(d, on, key, now_ms)
+            except MeshError as e:
+                self.say("Acesso remoto: ordem %s recusada (%s: %s)" % (aid, e.code, e))
+                self.put_ctl(aid, {"state": "recusado", "error": {"code": e.code, "message": clip(str(e), 300)}})
+                continue
+            self.st["nonces"][d["nonce"]] = d["expires_at"]
+            act = d["action"]
+            if act == "stop":
+                self.st.update(central_stop=True, keep_until=0)
+            elif act == "keep":
+                if self.on_demand():                       # só estende o prazo; nunca limpa o stop (ctl_check)
+                    self.st["keep_until"] = max(self.st["keep_until"], int((self.clock() + MESH_KEEP_S) * 1000))
+            elif self.on_demand():
+                self.st.update(central_stop=False,
+                               keep_until=max(self.st["keep_until"], int((self.clock() + MESH_KEEP_S) * 1000)))
+            else:
+                self.st.update(central_stop=False, keep_until=0)   # fora do sob demanda: start não agenda parada
+            self.save(durable=True)
+            self.say("Acesso remoto: ordem %s aceita (%s, %s)" % (act, aid, clip(str(d.get("by_name") or "-"), 64)))
+            done.append({"aid": aid, "action": act, "t0": time.time()})
+        return done
+
+    def answer(self, aid, o, f, err):
+        """Resultado da ordem aceita em action_status/{sid}/{aid} (com a remoção do pedido num PATCH só)."""
+        act = o["action"]
+        res = {"ms": int((time.time() - o["t0"]) * 1000)}
+        if act == "stop":
+            res["saida"] = "MeshAgent parado pela central"
+        else:
+            res["saida"] = clip("MeshAgent %s; %s%s" % (
+                "rodando" if f["running"] else "parado",
+                ("no ar até " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.st["keep_until"] / 1000.0)))
+                if self.on_demand() else "no ar sem prazo (fora do modo sob demanda)",
+                ("; recuperação: " + ", ".join(self.rec_log)) if self.rec_log else ""), SVC_OUT_MAX)
+        ok = (not f["running"]) if act == "stop" else f["running"]
+        if err is not None or not ok:
+            res.update(state="erro", error={"code": err.code if err is not None else "falhou",
+                                            "message": clip(mesh_scrub(str(err) if err is not None else res["saida"],
+                                                                       self.secret), 300)})
+        else:
+            res["state"] = "concluido"
+        self.ctl_res[aid] = res
+        self.put_ctl(aid, res)
+
+    def put_ctl(self, aid, res):
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): dict(res, at={".sv": "timestamp"}),
+                                 "action_requests/%s/%s" % (self.sid, aid): None}, timeout=15)
+        except CloudError as e:
+            self.say("Acesso remoto: não gravou o resultado da ordem %s (%s)" % (aid, e))
+            return
+        self.ctl_res.pop(aid, None)
+
     # ---- ações ----
     def status_now(self, loc, state, on):
         """mesh_status de transição (instalando/desinstalando), antes de uma ação demorada."""
         self.report(loc, {"installed": False, "running": False}, on, None, state=state, light=True)
 
-    def install(self, loc, url, meshid, mid, sha="", msh_sha=""):
-        self.status_now(loc, "instalando", True)
-        old = loc.reg_nodeid()
-        if old:                                          # o que sobrou de uma instalação anterior (manual ou nossa)
-            self.st["stale_nodeid"] = old
-        self.say("Acesso remoto: baixando e instalando o MeshAgent (tipo %d)" % loc.type)
+    def stage(self, loc, url, meshid, sha="", msh_sha=""):
+        """Baixa e confere (sha256 do executável e do .msh da ordem assinada, grupo do .msh) na pasta de staging:
+        (exe, comando do -fullinstall). Falhou = pasta apagada e MeshError; nada do MeshAgent instalado é tocado
+        (2.30 SNT-MSD-05: reinstalar só desinstala depois disto)."""
+        self.say("Acesso remoto: baixando o MeshAgent (tipo %d)" % loc.type)
         base = url.rstrip("/")
         q = urllib.parse.quote(meshid, safe="@")         # o $ vai como %24
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -21599,9 +22335,23 @@ class MeshKeeper:
                 if why:                                   # B-1 (2ª camada): .msh de outro grupo/servidor não executa
                     raise MeshError("download", why)
                 cmd = [exe, "-fullinstall", "--copy-msh=1"]
-            name = mesh_agent_name(self.ident.name)
-            if name:                                      # nome do servidor da C2 no MeshCentral, não o hostname
-                cmd.append("--agentName=" + name)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
+        name = mesh_agent_name(self.ident.name)
+        if name:                                          # nome do servidor da C2 no MeshCentral, não o hostname
+            cmd.append("--agentName=" + name)
+        return exe, cmd
+
+    def install(self, loc, url, meshid, mid, sha="", msh_sha="", staged=None):
+        """Instala (-fullinstall) o que stage() conferiu; staged = já baixado e conferido (reinstalar)."""
+        exe, cmd = staged if staged is not None else self.stage(loc, url, meshid, sha, msh_sha)
+        self.status_now(loc, "instalando", True)
+        old = loc.reg_nodeid()
+        if old:                                          # o que sobrou de uma instalação anterior (manual ou nossa)
+            self.st["stale_nodeid"] = old
+        self.say("Acesso remoto: instalando o MeshAgent (tipo %d)" % loc.type)
+        try:
             rc, out = mesh_exec(cmd, timeout=MESH_CMD_TIMEOUT, cwd=self.tmp)
             for wait in MESH_BLOCK_WAITS if loc.os == "windows" else ():
                 if not mesh_denied(rc, out) or not os.path.isfile(exe) or self.stop_ev.wait(wait):
@@ -21749,6 +22499,13 @@ class MeshKeeper:
                 doc["version"] = ver
         if err is not None:
             doc["error"] = {"code": err.code, "message": clip(mesh_scrub(str(err), self.secret), 300)}
+        # 2.30 (regras: campos novos ctl/recovery; sem eles publicados o envio repete sem os dois)
+        doc["ctl"] = {"sob_demanda": self.on_demand(), "parado_central": self.st["central_stop"],
+                      "keep_until": self.st["keep_until"]}
+        rl = self.st["rec_last"]
+        if isinstance(rl, dict):
+            doc["recovery"] = {k: rl[k] for k in ("passo", "resultado", "at", "origem", "esgotada", "hora", "dia")
+                               if k in rl}
         now_ms = int(time.time() * 1000)
         if doc["state"] != self.st["state"] or not self.st["changed_at"]:
             self.st.update(state=doc["state"], changed_at=now_ms)
@@ -21757,8 +22514,21 @@ class MeshKeeper:
         if not light and doc == self.sent and time.time() - self.sent_at < MESH_STATUS_EVERY:
             return
         body = dict(doc, checked_at={".sv": "timestamp"}, changed_at=self.st["changed_at"])
+        extra = [k for k in ("ctl", "recovery") if k in body]
+        if time.time() < self.extras_off:
+            for k in extra:
+                body.pop(k)
+            extra = []
         try:
-            self.live.patch("", {"mesh_status/" + self.sid: body}, timeout=15)
+            try:
+                self.live.patch("", {"mesh_status/" + self.sid: body}, timeout=15)
+            except CloudError:
+                if not extra:
+                    raise
+                for k in extra:                           # regras ainda sem os campos da 2.30: repete sem eles
+                    body.pop(k)
+                self.live.patch("", {"mesh_status/" + self.sid: body}, timeout=15)
+                self.extras_off = time.time() + MESH_STATUS_EVERY
         except CloudError as e:
             self.sent = None
             self.say("Acesso remoto: não gravou mesh_status (%s)" % e)
@@ -24971,7 +25741,11 @@ def unit_text(unit, py, script, base, args):
             "[Unit]\n"
             "Description=C2 Server Monitor ({d})\n"
             "After=network-online.target\n"
-            "Wants=network-online.target\n\n"
+            "Wants=network-online.target\n"
+            # 2.30: limite de partidas que nunca para um laço de falhas (12 partidas espaçadas de 30 s levam > 300 s);
+            # só segura partidas forçadas em sequência
+            "StartLimitIntervalSec=300\n"
+            "StartLimitBurst=12\n\n"
             "[Service]\n"
             "Type=simple\n"
             "WorkingDirectory={d}\n"
@@ -25838,6 +26612,8 @@ def main():
         print("\nMonitorando: amostra a cada %ds, 1ª gravação em ~%ds, depois a cada %ds das %dh às %dh e a cada %ds fora"
               " desse horário." % (a.sample, first_samples(a.sample) * a.sample, a.biz_interval, a.biz_start, a.biz_end,
                                    a.interval))
+        if os.environ.get(SUPERVISED_ENV) == "1" or os.environ.get(SYSTEMD_ENV) == "1":
+            WATCHDOG.start(out=mon.say)                   # 2.30: thread travada = sai e o supervisor reinicia
         if dashboard:
             mon.out = None
             mon.start()
@@ -25854,6 +26630,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        WATCHDOG.stop()
         mon.out = out
         restart = mon.updater.restart.is_set()
         mon.stop(final=not restart)
@@ -26773,6 +27550,8 @@ class ServiceKeeper:
             for aid in sorted(reqs):
                 if self.stop_ev.is_set():
                     break
+                if isinstance(reqs[aid], dict) and reqs[aid].get("tipo") == "mesh_ctl":
+                    continue                              # 2.30: ordem do Mesh (c2-mesh-ctl-v1) é do MeshKeeper
                 if SVC_AID_RE.match(aid):
                     self.handle(aid, reqs[aid], key)
         self.prune()
@@ -27211,4 +27990,4 @@ def svc_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.29.0:20261129T212953Z:gMRHnx3Z5aGuVC7ebPERVD5v12qLVz4M1F115PS6uwpD6oTbk8ob5SWPwwR0hHUuHFyrCYHAr47/1vk2nxAUZw==
+# c2sig:v1:c2rel-2026a:2.30.0:20261130T022743Z:NefEIBpN6qdlZh09EfaQ3iIedEGsSXDZ0tAZleWSeuIuo6z0oyRRIttxUnAb3kcsp/Kqm3mNjSAWnwD88gj8YA==
