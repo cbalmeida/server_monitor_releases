@@ -87,6 +87,7 @@ try:
 except ImportError:            # Python sem OpenSSL: só sslmode=disable
     ssl = None
 import stat
+import tarfile
 import struct
 import subprocess
 import sys
@@ -107,7 +108,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.30.0"
+VERSION = "2.31.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -5942,6 +5943,8 @@ def agent_cfg_clean(merged, sample=5):
                 ok = isinstance(v, bool)
             elif (sec, k) == ("mesh", "on_demand"):     # 2.30: Mesh sob demanda, só por este campo assinado
                 ok = isinstance(v, bool)
+            elif (sec, k) == ("files", "delete_dirs"):  # 2.31: pastas onde a central pode mandar apagar a origem
+                ok = delete_dirs_ok(v)
             else:
                 ok = False                       # campo desconhecido (as regras já recusam)
             if ok:
@@ -8053,10 +8056,13 @@ class DbAgent(SseListen):
             self.files.inbox_pull(dict(inbox) if isinstance(inbox, dict) else {})
             inbox = self.pending.get(FS_INBOX)            # v2.22: listar pasta (db_requests/{sid}/fs)
             self.files.inbox_fs(dict(inbox) if isinstance(inbox, dict) else {})
+            inbox = self.pending.get(PULL_ACK_INBOX)      # 2.31: apagar a origem (db_requests/{sid}/pull_ack)
+            self.files.inbox_ack(dict(inbox) if isinstance(inbox, dict) else {})
         for rid in sorted(self.pending):
             if self.stop_ev.is_set():
                 break
-            if rid not in self.done and rid not in (SQL_INBOX, PROF_INBOX, FILE_INBOX, PULL_INBOX, FS_INBOX):
+            if rid not in self.done and rid not in (SQL_INBOX, PROF_INBOX, FILE_INBOX, PULL_INBOX, FS_INBOX,
+                                                    PULL_ACK_INBOX):
                 self.handle(rid, self.pending[rid])
 
     def answer(self, rid, op_id, params, at):
@@ -17927,7 +17933,18 @@ PULL_FIELDS = ("path", "url", "token", "expires_at", "ts", "esig")
 PULL_CHUNK = 8 * 1024 * 1024       # bytes por PUT no depósito
 PULL_READ = 1 << 20                # bytes por leitura do arquivo (SHA-256 em streaming)
 PULL_REFUSE = {"pedido_invalido", "url_nao_permitida", "sem_chave", "assinatura", "expirado", "bloqueado", "vazio",
-               "tamanho", "nao_e_arquivo"}   # recusas (antes de ler); o resto = erro
+               "tamanho", "nao_e_arquivo", "nao_e_pasta", "link_fora", "apagar_nao_permitido"}   # recusas; o resto = erro
+# 2.31 (RECEBER_ARQUIVOS.md §7): tar de uma pasta e apagar a origem depois da confirmação assinada da central
+PULL_ACK_INBOX = "pull_ack"        # db_requests/{sid}/pull_ack/{fid}: c2-pull-ack-v1 (apagar a origem)
+PULL_ACK_FIELDS = ("sha256", "ts", "nonce", "esig")
+PULL_ACK_NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
+PULL_ACK_MAX_AGE = 86400 * 1000    # ms: ordem de apagar mais velha que isso = expirada
+PULL_ACK_SKEW = 300 * 1000         # ms: ts da ordem no futuro aceito (relógio da central)
+PULL_STAGE_DIR = "pull_staging"    # SYNC_DIR/pull_staging/<fid>.tar.gz: tar montado pelo agente
+PULL_TAR_MAX_FILES = 2000          # arquivos por tar
+PULL_TAR_RAW_MAX = 2 * 1024 ** 3   # bytes somados dos arquivos antes de comprimir
+PULL_DELETE_DIRS_DEFAULT = ["/home/c2/dump"]   # agent_config files.delete_dirs ausente
+PULL_DELETE_DIRS_MAX = 16
 
 
 def fs_canon(sid, rid, path, ts):
@@ -17936,8 +17953,88 @@ def fs_canon(sid, rid, path, ts):
 
 
 def pull_canon(sid, fid, d):
-    """Texto assinado do pedido de arquivo (c2-pull-v1): servidor, arquivo, caminho, depósito e validade."""
+    """Texto assinado do pedido de arquivo: c2-pull-v1 (servidor, arquivo, caminho, depósito e validade) ou, com `tar`
+    ou `apagar` no pedido (2.31, RECEBER_ARQUIVOS.md §7), c2-pull-v2 (servidor, arquivo, caminho, tar, apagar, ts,
+    validade; ausente = 0)."""
+    if "tar" in d or "apagar" in d:
+        return "\n".join(("c2-pull-v2", sid, fid, d["path"], "1" if d.get("tar") is True else "0",
+                          "1" if d.get("apagar") is True else "0", str(d["ts"]), str(d["expires_at"])))
     return "\n".join(("c2-pull-v1", sid, fid, d["path"], d["url"], str(d["expires_at"]), str(d["ts"])))
+
+
+def pull_ack_canon(sid, fid, d):
+    """Texto assinado da ordem de apagar a origem (c2-pull-ack-v1, 2.31): servidor, arquivo, SHA-256 do que a central
+    recebeu, ts e nonce de uso único."""
+    return "\n".join(("c2-pull-ack-v1", sid, fid, d["sha256"], str(d["ts"]), d["nonce"]))
+
+
+def path_inside(path, folder, windows=None):
+    """`path` (já resolvido) está DENTRO de `folder` (já resolvida), nunca igual a ela."""
+    pm = ntpath if (IS_WINDOWS if windows is None else windows) else posixpath
+    p, d = pm.normcase(pm.normpath(path)), pm.normcase(pm.normpath(folder))
+    return p != d and p.startswith(d.rstrip(pm.sep) + pm.sep)
+
+
+# 2.31.1 (SNT F6): pastas de sistema (e o que estiver dentro delas) nunca entram em files.delete_dirs
+DELETE_DIRS_DENY_LINUX = ("/etc", "/usr", "/bin", "/sbin", "/boot", "/var/lib", "/root", "/proc", "/sys", "/dev")
+DELETE_DIRS_DENY_LIB_RE = re.compile(r"^/lib[^/]*(/|$)")                       # /lib, /lib32, /lib64, /libx32...
+DELETE_DIRS_DENY_WIN_RE = re.compile(r"^[a-z]:\\(windows|program files[^\\]*)(\\|$)")   # já em minúsculas
+
+
+def delete_dir_denied(x):
+    """Pasta de sistema (normalizada; no Windows sem diferenciar maiúsculas) ou dentro de uma: não pode ser apagável."""
+    if fs_path_ok(x, True):
+        w = ntpath.normpath(x).lower()
+        return bool(re.match(r"^[a-z]:\\?$", w) or DELETE_DIRS_DENY_WIN_RE.match(w))
+    n = posixpath.normpath(x)
+    n = "/" + n.lstrip("/")                               # normpath mantém "//" no início
+    return n == "/" or bool(DELETE_DIRS_DENY_LIB_RE.match(n)) or any(
+        n == d or n.startswith(d + "/") for d in DELETE_DIRS_DENY_LINUX)
+
+
+def delete_dirs_ok(v):
+    """agent_config files.delete_dirs (2.31): lista de 1 a 16 pastas absolutas (Linux ou Windows), nunca a raiz nem
+    pasta de sistema (`delete_dir_denied`)."""
+    if not isinstance(v, list) or not 1 <= len(v) <= PULL_DELETE_DIRS_MAX:
+        return False
+    for x in v:
+        if not isinstance(x, str) or len(x) > 400 or not (fs_path_ok(x, False) or fs_path_ok(x, True)):
+            return False
+        if delete_dir_denied(x):
+            return False
+    return True
+
+
+# 2.31.1 (SNT F1): apagar relativo a descritores de pasta, sem resolver o caminho de novo (Linux/macOS)
+DELETE_AT_OK = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd)
+
+
+def unlink_beneath(path, check):
+    """Apaga `path` (absoluto, já normalizado) descendo de / componente a componente com O_DIRECTORY|O_NOFOLLOW;
+    `check(stat)` (lstat relativo ao descritor da pasta) decide e o unlink usa o MESMO descritor. Uma pasta do
+    caminho trocada por link a qualquer momento = recusa (ELOOP/ENOTDIR), nunca apaga outro arquivo. Só onde há
+    dir_fd (`DELETE_AT_OK`); o Windows segue com lstat + dev/ino + remove (sem dir_fd no Python)."""
+    parts = [x for x in path.split("/") if x]
+    if not path.startswith("/") or not parts or any(x in (".", "..") for x in parts):
+        raise FileError("apagar_nao_permitido", "caminho inválido para apagar: %s" % clip(path, 200))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open("/", flags)
+    try:
+        for name in parts[:-1]:
+            try:
+                nfd = os.open(name, flags, dir_fd=fd)
+            except OSError as ex:
+                if ex.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise FileError("arquivo_mudou", "uma pasta do caminho virou link (não apagado): %s"
+                                    % clip(path, 200))
+                raise
+            os.close(fd)
+            fd = nfd
+        check(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False))
+        os.unlink(parts[-1], dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def fs_path_ok(path, windows=None):
@@ -18017,6 +18114,23 @@ class PullBody:
         return b
 
 
+class CappedWriter:
+    """Saída do gzip do tar (2.31): escreve no arquivo e recusa (FileError `tamanho`) passar de `cap` bytes."""
+    mode = "wb"
+
+    def __init__(self, f, cap):
+        self.f, self.cap, self.n = f, cap, 0
+
+    def write(self, b):
+        self.n += len(b)
+        if self.n > self.cap:
+            raise FileError("tamanho", "o tar passou de %d MB" % (self.cap >> 20))
+        return self.f.write(b)
+
+    def flush(self):
+        self.f.flush()
+
+
 class FileReceiver:
     """Thread 'arquivos' (v2.19, docs/ENVIO_ARQUIVOS.md). Pedidos em db_requests/{sid}/file/{fid}: entregues pela escuta
     do DbAgent quando ela está ativa; sem ela (db_access desligado, escuta caída) lê o nó a cada FILE_POLL e quando a
@@ -18045,6 +18159,8 @@ class FileReceiver:
         self.pull_box = None              # espelho de db_requests/{sid}/pull
         self.pull_retry = {}              # fid -> (falhas, próxima tentativa) das subidas
         self.tx = None                    # (início, bytes, limite B/s) da subida em andamento
+        self.ack_box = None               # espelho de db_requests/{sid}/pull_ack (2.31)
+        self.ack_seen = set()             # (fid, esig) já tratados neste processo (a escuta reentrega o nó inteiro)
         # listagens (thread 'arquivos-lista'): estado só dela
         self.fs_ev = threading.Event()
         self.fs_thread = None
@@ -18075,6 +18191,8 @@ class FileReceiver:
         for k in ("jobs", "done", "pulls", "pulled"):
             v = d.get(k)
             st[k] = {f: x for f, x in v.items() if FILE_ID_RE.match(f) and isinstance(x, dict)} if isinstance(v, dict) else {}
+        v = d.get("nonces")                               # 2.31: nonces de c2-pull-ack-v1 já usados
+        st["nonces"] = {n: t for n, t in v.items() if PULL_ACK_NONCE_RE.match(n) and is_num(t)} if isinstance(v, dict) else {}
         return st
 
     def save(self):
@@ -18106,6 +18224,12 @@ class FileReceiver:
         """Thread 'banco': filho db_requests/{sid}/pull inteiro (v2.22)."""
         with self.mx:
             self.pull_box = dict(box)
+        self.wake_ev.set()
+
+    def inbox_ack(self, box):
+        """Thread 'banco': filho db_requests/{sid}/pull_ack inteiro (2.31)."""
+        with self.mx:
+            self.ack_box = dict(box)
         self.wake_ev.set()
 
     def inbox_fs(self, box):
@@ -18146,10 +18270,14 @@ class FileReceiver:
         with self.mx:
             box, self.box = self.box, None
             pbox, self.pull_box = self.pull_box, None
+            abox, self.ack_box = self.ack_box, None
         if box is not None:
             self.take(box)
         if pbox is not None:
             self.take_pull(pbox)
+        if abox is not None:
+            self.take_acks(abox)
+        self.del_expire()
         if now >= self.flush_next:
             self.flush()
         wait = self.work()
@@ -18164,12 +18292,14 @@ class FileReceiver:
         try:
             d = self.live.get("db_requests/%s/%s" % (self.sid, FILE_INBOX))
             p = self.live.get("db_requests/%s/%s" % (self.sid, PULL_INBOX))
+            a = self.live.get("db_requests/%s/%s" % (self.sid, PULL_ACK_INBOX))
         except CloudError:
             self.poll_next = time.time() + FILE_RETRY
             return
         with self.mx:
             self.box = d if isinstance(d, dict) else {}
             self.pull_box = p if isinstance(p, dict) else {}
+            self.ack_box = a if isinstance(a, dict) else {}
 
     # ---- pedidos ----
     def take(self, box):
@@ -18290,7 +18420,7 @@ class FileReceiver:
             if not self.flush_one(fid):
                 return
         for fid in sorted(self.st["pulled"]):
-            if not self.pull_flush_one(fid):
+            if not self.pull_flush_one(fid) or not self.ack_flush_one(fid):
                 return
 
     # ---- download ----
@@ -18516,8 +18646,16 @@ class FileReceiver:
                         os.remove(e.path)
         for k in ("done", "pulled"):
             for fid in [f for f, d in self.st[k].items()
-                        if "doc" not in d and not (is_num(d.get("at")) and d["at"] > now - FILE_DONE_KEEP)]:
+                        if "doc" not in d and not (is_num(d.get("at")) and d["at"] > now - FILE_DONE_KEEP)
+                        and not (d.get("del") or {}).get("out")]:
                 del self.st[k][fid]
+        for n in [n for n, t in self.st["nonces"].items() if t < now - FILE_DONE_KEEP]:
+            del self.st["nonces"][n]
+        with contextlib.suppress(OSError):                # tar sem subida em andamento (2.31)
+            for e in os.scandir(os.path.join(self.cloud.dir, PULL_STAGE_DIR)):
+                if e.name.split(".")[0] not in self.st["pulls"]:
+                    with contextlib.suppress(OSError):
+                        os.remove(e.path)
         self.save()
 
     # ---- bloqueados (v2.22) ----
@@ -18726,12 +18864,15 @@ class FileReceiver:
         já se sabe do arquivo, nome e tamanho, fica em `info` para o pull_status)."""
         if isinstance(d, dict) and "esig" not in d and "sig" in d:
             raise FileError("assinatura", "pedido sem esig (%s)" % ESIG_OLD)
+        if isinstance(d, dict) and ("tar" in d or "apagar" in d) and (
+                "token_eseal" not in d or "token" in d or "token_seal" in d):
+            raise FileError("pedido_invalido", "pedido c2-pull-v2 (tar/apagar) só com o token cifrado (token_eseal)")
         d = file_token_open(d, self.crypto, "pull:%s:%s" % (self.sid, fid))
         if not isinstance(d, dict) or not all(k in d for k in PULL_FIELDS):
             raise FileError("pedido_invalido", "pedido incompleto")
         if not (isinstance(d["path"], str) and isinstance(d["url"], str) and isinstance(d["token"], str)
                 and FILE_TOKEN_RE.match(d["token"]) and is_int(d["expires_at"]) and is_int(d["ts"])
-                and isinstance(d["esig"], str)):
+                and isinstance(d["esig"], str)) or any(k in d and not isinstance(d[k], bool) for k in ("tar", "apagar")):
             raise FileError("pedido_invalido", "pedido com campo inválido")
         if not file_url_ok(d["url"], fid, self.allowed_relays()):
             raise FileError("url_nao_permitida", "endereço do depósito fora da lista de relays deste agente")
@@ -18741,11 +18882,22 @@ class FileReceiver:
         if not fs_path_ok(d["path"]):
             raise FileError("pedido_invalido", "caminho inválido para este servidor: %s" % clip(d["path"], 200))
         real = os.path.realpath(os.path.normpath(d["path"]))
-        info["name"] = os.path.basename(real) or real
+        tar = d.get("tar") is True
+        info["name"] = (os.path.basename(real) or "raiz") + ".tar.gz" if tar else os.path.basename(real) or real
         if self.blocked_any(d["path"]):
             raise FileError("bloqueado", "arquivo bloqueado (segredo): %s" % clip(real, 200))
         job = info
         job.update(path=real, url=d["url"], token=d["token"], expires_at=d["expires_at"])
+        if d.get("apagar") is True:                       # 2.31: só dentro de files.delete_dirs
+            dirs = self.delete_dirs()
+            if not any(path_inside(real, x) or (tar and path_inside(real + os.sep + "x", x)) for x in dirs):
+                raise FileError("apagar_nao_permitido", "apagar a origem só vale dentro de %s (agent_config "
+                                                        "files.delete_dirs): %s" % (", ".join(dirs) or "-", clip(real, 200)))
+            job["apagar"] = True
+        if tar:                                           # 2.31: tar.gz dos arquivos do 1º nível da pasta
+            self.tar_scan(real)
+            job.update(tar=True, src=real, path=self.stage_path(fid))
+            return job
         st = self.pull_stat(job)
         job.update(size=st.st_size, mtime_ns=st.st_mtime_ns)
         return job
@@ -18803,9 +18955,18 @@ class FileReceiver:
     def pull_finish(self, fid, err=None, job=None, nbytes=0, sha=None):
         job = self.st["pulls"].pop(fid, None) or job
         self.pull_retry.pop(fid, None)
+        if isinstance(job, dict) and job.get("tar"):      # o tar montado não fica (2.31)
+            with contextlib.suppress(OSError):
+                os.remove(self.stage_path(fid))
         state = "pronto" if err is None else "recusado" if err.code in PULL_REFUSE else "erro"
         doc = self.pull_doc(state, job, nbytes, err, sha)
         self.st["pulled"][fid] = {"at": time.time(), "state": state, "doc": doc}
+        if err is None and isinstance(job, dict) and job.get("apagar"):   # espera o c2-pull-ack-v1 (2.31)
+            files = [m for m in job.get("members") or [] if not m.get("link")] if job.get("tar") else [
+                {"p": job["path"], "size": job["size"], "mtime_ns": job.get("mtime_ns"), "dev": job.get("dev"),
+                 "ino": job.get("ino")}]
+            self.st["pulled"][fid].update(final=dict(doc), **{"del": {"sha": sha, "until": job["expires_at"],
+                                                                      "files": files}})
         self.save()
         self.say("Arquivos: pedido de arquivo %s %s (%s%s)" % (
             fid, state, doc["name"], ", %s %s" % (err.code, err) if err is not None else ", sha256 %s" % sha))
@@ -18845,6 +19006,14 @@ class FileReceiver:
         """Lê (SHA-256), sobe em pedaços com retomada e fecha a vaga. Devolve o sha256."""
         if job["expires_at"] <= self.live.server_now() * 1000:
             raise FileError("expirado", "pedido expirou antes de terminar o envio")
+        if job.get("tar") and ("sha256" not in job or not os.path.isfile(job["path"])):
+            if job.get("tars", 0) >= 2:
+                raise FileError("arquivo_mudou", "os arquivos mudaram durante a montagem do tar (2 tentativas): %s" %
+                                clip(job["src"], 200))
+            job["tars"] = job.get("tars", 0) + 1
+            job["reads"] = 0
+            job.pop("sha256", None)
+            self.tar_build(fid, job)
         st = self.pull_stat(job)
         if "sha256" not in job or (st.st_size, st.st_mtime_ns) != (job["size"], job.get("mtime_ns")):
             self.pull_read(fid, job)
@@ -18873,9 +19042,244 @@ class FileReceiver:
             except OSError as ex:
                 raise self.fs_error(ex, job["path"], "arquivo")
             if n == s1.st_size and (s2.st_size, s2.st_mtime_ns) == (s1.st_size, s1.st_mtime_ns):
-                job.update(size=n, mtime_ns=s1.st_mtime_ns, sha256=h.hexdigest())
+                job.update(size=n, mtime_ns=s1.st_mtime_ns, sha256=h.hexdigest(), dev=s1.st_dev, ino=s1.st_ino)
                 self.save()
                 return
+
+    # ---- 2.31: tar de uma pasta e apagar a origem (RECEBER_ARQUIVOS.md §7) ----
+    def stage_path(self, fid):
+        return os.path.join(self.cloud.dir, PULL_STAGE_DIR, fid + ".tar.gz")
+
+    def delete_dirs(self):
+        """Pastas onde a central pode mandar apagar: agent_config files.delete_dirs (assinado) ou o padrão; só as
+        que são caminho válido NESTE sistema e sem link em nenhum componente (2.31.1, SNT F1: realpath == caminho
+        normalizado; uma pasta com link no caminho fica de fora, nunca é seguida)."""
+        acfg = getattr(self.cloud, "acfg", None)
+        v = acfg.get("files", "delete_dirs") if acfg is not None else None
+        out = []
+        for x in (v if delete_dirs_ok(v) else PULL_DELETE_DIRS_DEFAULT):
+            if not fs_path_ok(x):
+                continue
+            n = os.path.normpath(x)
+            if os.path.normcase(os.path.realpath(n)) == os.path.normcase(n):
+                out.append(n)
+        return out
+
+    def tar_scan(self, folder):
+        """Arquivos comuns do 1º nível da pasta (subpastas e especiais ficam de fora). Link só para dentro da pasta
+        (fora = recusa link_fora); qualquer entrada bloqueada = recusa. [{n, p (real), link, size, mtime_ns, dev, ino}]."""
+        try:
+            if not stat.S_ISDIR(os.stat(folder).st_mode):
+                raise FileError("nao_e_pasta", "com tar o caminho tem de ser uma pasta: %s" % clip(folder, 200))
+            ents = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError as ex:
+            raise self.fs_error(ex, folder, "pasta")
+        out, raw = [], 0
+        for e in ents:
+            link = e.is_symlink()
+            real = os.path.realpath(e.path)
+            if link and not path_inside(real, folder):
+                raise FileError("link_fora", "link simbólico para fora da pasta: %s -> %s" % (
+                    clip(fs_name(e.name), 120), clip(real, 200)))
+            if self.blocked_any(e.path):
+                raise FileError("bloqueado", "a pasta tem arquivo bloqueado (segredo): %s" % clip(real, 200))
+            try:
+                s = os.stat(real)
+            except OSError:
+                continue                                  # link quebrado ou sumiu
+            if stat.S_ISREG(s.st_mode):
+                out.append({"n": e.name, "p": real, "link": link, "size": s.st_size, "mtime_ns": s.st_mtime_ns,
+                            "dev": s.st_dev, "ino": s.st_ino})
+                raw += s.st_size
+        if not out:
+            raise FileError("vazio", "a pasta não tem arquivos: %s" % clip(folder, 200))
+        if len(out) > PULL_TAR_MAX_FILES or raw > PULL_TAR_RAW_MAX:
+            raise FileError("tamanho", "pasta grande demais para o tar (%d arquivos, %d MB; máximo %d e %d MB)" % (
+                len(out), raw >> 20, PULL_TAR_MAX_FILES, PULL_TAR_RAW_MAX >> 20))
+        return out
+
+    def tar_build(self, fid, job):
+        """Monta SYNC_DIR/pull_staging/<fid>.tar.gz (gzip com mtime fixo = accepted_at: refeito com os mesmos arquivos
+        dá os mesmos bytes). Saída acima de 200 MB = recusa `tamanho`."""
+        ents = self.tar_scan(job["src"])
+        path = self.stage_path(fid)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        need = min(sum(e["size"] for e in ents), FILE_MAX) + FILE_FREE_MARGIN
+        free = shutil.disk_usage(os.path.dirname(path)).free
+        if free < need:
+            raise FileError("espaco_insuficiente", "espaço livre insuficiente para montar o tar (%d MB livres; precisa "
+                                                   "de %d MB)" % (free >> 20, need >> 20))
+        self.pull_status(fid, "lendo", 0)
+        tmp, members = path + ".tmp", []
+        try:
+            with open(tmp, "wb") as raw:
+                cap = CappedWriter(raw, FILE_MAX)
+                with gzip.GzipFile(filename="", mode="wb", fileobj=cap, compresslevel=6,
+                                   mtime=int(job.get("accepted_at") or 0)) as gz:
+                    with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                        for e in ents:
+                            if self.stop_ev.is_set():
+                                raise FileError("leitura", "agente parando", final=False)
+                            members.append(self.tar_add(tf, e))
+            os.replace(tmp, path)
+        except FileError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+        except OSError as ex:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise FileError("leitura", "não consegui montar o tar (%s)" % (str(ex)[:160] or type(ex).__name__))
+        job.update(path=path, members=members)
+        self.save()
+
+    def tar_add(self, tf, e):
+        """Um arquivo no tar, aberto sem seguir link e conferido (mesmo dev/ino da varredura; não mudou durante a
+        cópia). Mudou = arquivo_mudou (não final: o tar é montado de novo uma vez)."""
+        changed = FileError("arquivo_mudou", "o arquivo mudou durante a montagem do tar: %s" % clip(e["p"], 200),
+                            final=False)
+        try:
+            fd = os.open(e["p"], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        except OSError:
+            raise changed
+        with os.fdopen(fd, "rb") as f:
+            s1 = os.fstat(f.fileno())
+            if not stat.S_ISREG(s1.st_mode) or (s1.st_dev, s1.st_ino) != (e["dev"], e["ino"]):
+                raise changed
+            ti = tarfile.TarInfo(e["n"])
+            ti.size, ti.mtime, ti.mode, ti.type = s1.st_size, int(s1.st_mtime), s1.st_mode & 0o777, tarfile.REGTYPE
+            try:
+                tf.addfile(ti, f)
+            except OSError:
+                if os.fstat(f.fileno()).st_size < s1.st_size:     # encolheu no meio
+                    raise changed
+                raise
+            s2 = os.fstat(f.fileno())
+        if (s2.st_size, s2.st_mtime_ns) != (s1.st_size, s1.st_mtime_ns):
+            raise changed
+        return {"n": e["n"], "p": e["p"], "link": e["link"], "size": s1.st_size, "mtime_ns": s1.st_mtime_ns,
+                "dev": s1.st_dev, "ino": s1.st_ino}
+
+    def del_pending(self):
+        return any((d.get("del") or {}).get("files") is not None for d in self.st["pulled"].values())
+
+    @staticmethod
+    def del_doc(state, n, total, err=None):
+        doc = {"state": state, "n": int(n), "total": int(total), "at": {".sv": "timestamp"}}
+        if err is not None:
+            doc["error_code"], doc["error"] = err.code, clip(str(err), 300)
+        return doc
+
+    def take_acks(self, box):
+        """Ordens c2-pull-ack-v1: só para pull pronto com apagar. Sem pendência = só remove a ordem."""
+        now_ms = self.live.server_now() * 1000
+        for fid in sorted(box):
+            d = box[fid]
+            e = d.get("esig") if isinstance(d, dict) else None
+            key = (fid, e if isinstance(e, str) else None)
+            if fid in self.st["pulls"] or key in self.ack_seen:   # ainda enviando / já tratada
+                continue
+            self.ack_seen.add(key)
+            ent = self.st["pulled"].get(fid) if FILE_ID_RE.match(fid) else None
+            dl = (ent or {}).get("del")
+            if not dl or dl.get("files") is None:
+                self.say("Arquivos: ordem de apagar %r ignorada (nada a apagar)" % fid[:40])
+                with contextlib.suppress(CloudError):
+                    self.live.patch("", {"db_requests/%s/%s/%s" % (self.sid, PULL_ACK_INBOX, fid): None})
+                continue
+            try:
+                self.ack_check(fid, d, dl, now_ms)
+            except FileError as e:
+                self.say("Arquivos: ordem de apagar %s recusada (%s: %s)" % (fid, e.code, e))
+                self.ack_result(fid, self.del_doc("recusado", 0, len(dl["files"]), e))
+                continue
+            res = self.delete_files(dl["files"])
+            self.say("Arquivos: origem de %s: %s (%d de %d apagados)" % (fid, res["state"], res["n"], res["total"]))
+            dl["files"], dl["state"] = None, res["state"]
+            self.ack_result(fid, res)
+
+    def ack_check(self, fid, d, dl, now_ms):
+        if not isinstance(d, dict):
+            raise FileError("pedido_invalido", "ordem fora do formato")
+        if "esig" not in d:
+            raise FileError("assinatura", "ordem sem esig")
+        if not all(k in d for k in PULL_ACK_FIELDS) or not (
+                isinstance(d["sha256"], str) and FILE_SHA_RE.match(d["sha256"]) and is_int(d["ts"])
+                and isinstance(d["nonce"], str) and PULL_ACK_NONCE_RE.match(d["nonce"]) and isinstance(d["esig"], str)):
+            raise FileError("pedido_invalido", "ordem incompleta ou com campo inválido")
+        order_esig_check(d, pull_ack_canon(self.sid, fid, d))
+        if d["nonce"] in self.st["nonces"]:
+            raise FileError("repetido", "ordem repetida (nonce já usado)")
+        self.st["nonces"][d["nonce"]] = time.time()      # uso único: gravado antes de apagar
+        self.save()
+        if d["ts"] < now_ms - PULL_ACK_MAX_AGE or d["ts"] > now_ms + PULL_ACK_SKEW:
+            raise FileError("expirado", "ordem de apagar fora da validade")
+        if d["sha256"] != dl["sha"]:
+            raise FileError("sha256", "o SHA-256 da ordem não é o do arquivo enviado: nada apagado")
+
+    def delete_files(self, files):
+        """Apaga os arquivos do pull (nunca a pasta): de novo dentro de files.delete_dirs, não bloqueado, não link e
+        o mesmo arquivo enviado (dev/ino/tamanho/mtime)."""
+        dirs, n, why = self.delete_dirs(), 0, None
+        for f in files:
+            p = f.get("p")
+            try:
+                if not isinstance(p, str) or not any(path_inside(p, x) for x in dirs):
+                    raise FileError("apagar_nao_permitido", "fora de files.delete_dirs: %s" % clip(str(p), 200))
+                if self.blocked_any(p):
+                    raise FileError("bloqueado", "arquivo bloqueado (segredo): %s" % clip(p, 200))
+                def check(s, p=p, f=f):
+                    if not stat.S_ISREG(s.st_mode) or [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns] != [
+                            f.get("dev"), f.get("ino"), f.get("size"), f.get("mtime_ns")]:
+                        raise FileError("arquivo_mudou", "o arquivo mudou depois do envio (não apagado): %s"
+                                        % clip(p, 200))
+                if DELETE_AT_OK:                          # 2.31.1 (SNT F1): pelo descritor da pasta
+                    unlink_beneath(os.path.normpath(p), check)
+                else:                                     # Windows: sem dir_fd; dev/ino conferidos antes
+                    check(os.lstat(p))
+                    os.remove(p)
+                n += 1
+            except FileError as e:
+                why = why or e
+            except OSError as ex:
+                why = why or self.fs_error(ex, p, "arquivo")
+        return self.del_doc("apagado" if n == len(files) else "parcial" if n else "erro", n, len(files), why)
+
+    def ack_result(self, fid, deldoc):
+        """pull_status/{sid}/{fid} = documento final do pull + deleted; remove a ordem. Falhou = reenviado no flush."""
+        ent = self.st["pulled"][fid]
+        ent["del"]["out"] = {"pull_status/%s/%s" % (self.sid, fid): dict(ent.get("final") or {}, deleted=deldoc),
+                             "db_requests/%s/%s/%s" % (self.sid, PULL_ACK_INBOX, fid): None}
+        self.save()
+        self.ack_flush_one(fid)
+
+    def ack_flush_one(self, fid):
+        dl = (self.st["pulled"].get(fid) or {}).get("del") or {}
+        if not dl.get("out"):
+            return True
+        try:
+            self.live.patch("", dl["out"])
+        except CloudError:
+            self.flush_next = time.time() + FILE_RETRY
+            return False
+        dl.pop("out", None)
+        self.save()
+        return True
+
+    def del_expire(self):
+        """Pull com apagar sem ordem válida até o expires_at: nada é apagado (deleted.state = expirado)."""
+        now_ms = None
+        for fid, ent in list(self.st["pulled"].items()):
+            dl = ent.get("del") or {}
+            if dl.get("files") is None:
+                continue
+            now_ms = now_ms or self.live.server_now() * 1000
+            if dl.get("until", 0) <= now_ms:
+                total = len(dl["files"])
+                dl["files"], dl["state"] = None, "expirado"
+                self.say("Arquivos: %s: sem ordem de apagar até o prazo; origem mantida" % fid)
+                self.ack_result(fid, self.del_doc("expirado", 0, total,
+                                                  FileError("expirado", "sem ordem de apagar até o prazo")))
 
     def throttle(self, n):
         t0, sent, rate = self.tx
@@ -27990,4 +28394,4 @@ def svc_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.30.0:20261130T022743Z:NefEIBpN6qdlZh09EfaQ3iIedEGsSXDZ0tAZleWSeuIuo6z0oyRRIttxUnAb3kcsp/Kqm3mNjSAWnwD88gj8YA==
+# c2sig:v1:c2rel-2026a:2.31.0:20261130T195224Z:eRah9tUNNb8mx7g33rNU3Ps59NEBaQs6qjb3QBbDRoJghtQTrY7CezNJOkIPkIkJ6BBfoFXAlPpnLqR2lcu77A==
