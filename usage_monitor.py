@@ -62,6 +62,7 @@ import hmac
 import html
 import http.client
 import io
+import ipaddress
 import json
 import locale
 import math
@@ -100,6 +101,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import weakref
+import zipfile
 import zlib
 try:
     import winreg                  # só Windows: versão do sistema, CPU, fuso, MachineGuid
@@ -108,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.32.0"
+VERSION = "2.33.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -501,7 +503,8 @@ DIAG_OS_LAST = {}                     # op -> diag_mono() da última chamada ace
 DIAG_OS_LOCK = threading.Lock()
 DIAG_CMDLINE_MAX = 200
 DIAG_PROC_COLS = ["pid", "nome", "usuario", "cpu_pct", "rss_mb", "swap_mb", "leitura_kbs", "escrita_kbs",
-                  "estado", "inicio", "cmdline", "qtd"]
+                  "estado", "inicio", "cmdline", "qtd", "ppid", "sessao"]   # 2.33: ppid e sessao no fim (agrupado: do
+#                                                                             processo que mais usa CPU no grupo)
 DIAG_MEM_COLS = ["chave", "valor", "unidade"]
 DIAG_PERF_COLS = ["ts", "recurso", "chave", "valor"]
 DIAG_PARAM_COLS = ["chave", "valor"]
@@ -616,14 +619,14 @@ def diag_users():
 
 
 def diag_proc_stat(pid):
-    """(comm, estado, ppid, ticks utime+stime, starttime) de /proc/<pid>/stat, ou None."""
+    """(comm, estado, ppid, ticks utime+stime, starttime, sessão) de /proc/<pid>/stat, ou None."""
     raw = read_text("%s/%s/stat" % (PROC, pid), 4096)
     i, j = raw.find("("), raw.rfind(")")
     if i < 0 or j < i:
         return None
     f = raw[j + 1:].split()
     try:
-        return raw[i + 1:j], f[0], int(f[1]), int(f[11]) + int(f[12]), int(f[19])
+        return raw[i + 1:j], f[0], int(f[1]), int(f[11]) + int(f[12]), int(f[19]), int(f[3])
     except (IndexError, ValueError):
         return None
 
@@ -684,7 +687,7 @@ def diag_processos_read(prev, users, tck, btime):
         st = diag_proc_stat(pid)
         if st is None:
             continue
-        comm, state, _ppid, ticks, start = st
+        comm, state, ppid, ticks, start, sess = st
         status = {}
         for line in read_text("%s/%d/status" % (PROC, pid), 16384).splitlines():
             k, _, v = line.partition(":")
@@ -719,7 +722,8 @@ def diag_processos_read(prev, users, tck, btime):
         rows.append({"pid": pid, "nome": comm, "usuario": users.get(uid, str(uid) if uid is not None else None),
                      "cpu_pct": cpu, "rss_mb": kb("VmRSS") / 1024.0, "swap_mb": kb("VmSwap") / 1024.0,
                      "leitura_kbs": rd, "escrita_kbs": wr, "estado": state, "inicio": ini, "cmdline": cmd,
-                     "qtd": 1, "pg": diag_pg_state(raw) if comm in ("postgres", "postmaster") else None})
+                     "qtd": 1, "pg": diag_pg_state(raw) if comm in ("postgres", "postmaster") else None,
+                     "ppid": ppid, "sessao": sess})
     return rows, partial
 
 
@@ -776,7 +780,7 @@ def diag_op_processos(ctx, args, emit):
         line = [r["pid"], r["nome"], r["usuario"], round(r["cpu_pct"], 1), round(r["rss_mb"], 1),
                 round(r["swap_mb"], 1), None if r["leitura_kbs"] is None else round(r["leitura_kbs"], 1),
                 None if r["escrita_kbs"] is None else round(r["escrita_kbs"], 1), r["estado"], r["inicio"],
-                r["cmdline"], r["qtd"]]
+                r["cmdline"], r["qtd"], r["ppid"], r["sessao"]]
         if emit(line) is False:
             break
     extra = {"total_processos": total, "cpus": cpu_count()}
@@ -1350,7 +1354,7 @@ WIN_EPOCH_100NS = 116444736000000000          # 1601-01-01 -> 1970-01-01 em unid
 WIN_DIAG_ERR = "58000"                        # API do Windows falhou (system_error do SQLSTATE)
 WIN_DIAG_COLS = {
     "processos": ["pid", "nome", "usuario", "cpu_pct", "rss_mb", "swap_mb", "leitura_kbs", "escrita_kbs", "estado",
-                  "inicio", "cmdline", "qtd"],
+                  "inicio", "cmdline", "qtd", "ppid", "sessao"],          # 2.33: ppid/sessao (null no agrupado)
     "memoria": ["chave", "valor", "unidade"],
     "desempenho": ["ts", "recurso", "chave", "valor"],
     "parametros": ["chave", "valor"],
@@ -1525,7 +1529,8 @@ def win_proc_rows(p1, p2, den, dt, ncpu, order="cpu", limit=30, group=False, fil
         if p["pid"] == 0 or (f and f not in p["name"].lower()):
             continue                                   # Idle = CPU livre, já aparece no desempenho
         q = before.get((p["pid"], p["create"])) or {"cpu": 0, "rb": 0, "wb": 0}   # novo: tudo foi no intervalo
-        rows.append({"pid": p["pid"], "nome": p["name"], "create": p["create"],
+        rows.append({"pid": p["pid"], "nome": p["name"], "create": p["create"], "ppid": p.get("ppid"),
+                     "sessao": p.get("session"),
                      "cpu": 100.0 * max(0, p["cpu"] - q["cpu"]) / den if den > 0 else 0.0,
                      "rss": p["ws"] / 1048576.0, "swap": p["pf"] / 1048576.0,
                      "rk": max(0, p["rb"] - q["rb"]) / dt / 1024.0 if dt > 0 else 0.0,
@@ -1540,7 +1545,7 @@ def win_proc_rows(p1, p2, den, dt, ncpu, order="cpu", limit=30, group=False, fil
             a = g[k]
             for c in ("cpu", "rss", "swap", "rk", "wk", "qtd"):
                 a[c] += r[c]
-            a["pid"] = None
+            a["pid"] = a["ppid"] = a["sessao"] = None
             cs = [x for x in (a["create"], r["create"]) if x > WIN_EPOCH_100NS]
             a["create"] = min(cs) if cs else 0
         rows = list(g.values())
@@ -1548,12 +1553,49 @@ def win_proc_rows(p1, p2, den, dt, ncpu, order="cpu", limit=30, group=False, fil
            "swap": lambda r: r["swap"]}[order]
     rows.sort(key=lambda r: (-key(r), r["nome"].lower(), r["pid"] if r["pid"] is not None else -1))
     return [[r["pid"], r["nome"], None, rnd(r["cpu"], 1), rnd(r["rss"], 1), rnd(r["swap"], 1), rnd(r["rk"], 1),
-             rnd(r["wk"], 1), None, win_filetime_iso(r["create"]), None, r["qtd"]] for r in rows[:limit]]
+             rnd(r["wk"], 1), None, win_filetime_iso(r["create"]), None, r["qtd"], r["ppid"], r["sessao"]]
+            for r in rows[:limit]]
+
+
+def win_proc_cmdline(k, nt, pid, psize=None):
+    """Linha de comando de um processo (2.33): OpenProcess(QUERY_LIMITED_INFORMATION) + NtQueryInformationProcess
+    (ProcessCommandLineInformation = 60, Windows 8.1/2012 R2+) -> UNICODE_STRING no próprio buffer (o ponteiro é
+    lido só dentro dele, como no win_proc_parse). None sem permissão/sem suporte. Só nas linhas emitidas (≤ 100)."""
+    if k is None or nt is None or not pid:
+        return None
+    with contextlib.suppress(AttributeError, TypeError):
+        k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        size = 8192
+        for _ in range(3):
+            buf, ret = ctypes.create_string_buffer(size), ctypes.c_uint32()
+            rc = nt.NtQueryInformationProcess(ctypes.c_void_p(h), 60, buf, size, ctypes.byref(ret))
+            if rc == 0:
+                break
+            if rc & 0xFFFFFFFF not in (STATUS_INFO_LENGTH_MISMATCH, 0x80000005, 0xC0000023) or size >= 1 << 20:
+                return None
+            size = min(1 << 20, max(size * 2, ret.value + 64))
+        else:
+            return None
+        ps = psize or WIN_PSIZE
+        raw, base = buf.raw, ctypes.addressof(buf)
+        n = struct.unpack_from("<H", raw, 0)[0]
+        ptr = struct.unpack_from("<Q" if ps == 8 else "<I", raw, ps)[0]
+        o = (ptr - base) & ((1 << (8 * ps)) - 1)
+        if not ptr or n % 2 or o + n > len(raw):
+            return None
+        return diag_clip(raw[o:o + n].decode("utf-16-le", "replace"), DIAG_CMDLINE_MAX)
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
 
 
 def diag_win_processos(ctx, args, emit):
-    """Processos por duas fotos do NtQuerySystemInformation(5). usuario/estado/cmdline = null (exigiriam OpenProcess
-    em cada processo); rss_mb = working set, swap_mb = PagefileUsage (commit privado)."""
+    """Processos por duas fotos do NtQuerySystemInformation(5). usuario/estado = null (exigiriam OpenProcess em cada
+    processo); cmdline (2.33) só nas linhas emitidas (win_proc_cmdline, null sem permissão); rss_mb = working set,
+    swap_mb = PagefileUsage (commit privado); ppid/sessao da própria foto."""
     order = args.get("ordenar") or "cpu"
     if order not in ("cpu", "mem", "io", "swap"):
         raise diag_erro("C2021", "ordenar: cpu, mem, io ou swap")
@@ -1582,7 +1624,9 @@ def diag_win_processos(ctx, args, emit):
     else:
         dt = max(m2 - m1, float(secs))
         den = dt * 1e7 * ncpu
+    k32 = getattr(src, "k32", None)
     for row in win_proc_rows(p1, p2, den, dt, ncpu, order, limit, group, filt):
+        row[10] = win_proc_cmdline(k32, src.ntdll, row[0])        # 2.33: só nas linhas emitidas; null sem permissão
         if emit(row) is False:
             break
     return {"total_processos": sum(1 for p in p2 if p["pid"] != 0), "cpus": ncpu, "cpu_escala": "maquina"}
@@ -2794,6 +2838,7 @@ class Monitor:
         self.files = None               # FileReceiver (arquivos enviados pela central, v2.19)
         self.mesh = None                # MeshKeeper (acesso remoto pelo MeshCentral, v2.24)
         self.svc = None                 # ServiceKeeper (controle de serviços com Autorizo, v2.28)
+        self.mw = None                  # MwKeeper (instalação do C2 Manager Web pela central, 2.32)
 
     def say(self, s):
         if self.out:
@@ -3183,6 +3228,8 @@ class Monitor:
             self.mesh.stop()
         if self.svc is not None:
             self.svc.stop()
+        if getattr(self, "mw", None) is not None:
+            self.mw.stop()
         if self.sql is not None:
             self.sql.stop()
         if self.db is not None:
@@ -4027,6 +4074,90 @@ def win_ia_secure(path):
     return None
 
 
+# 2.33 (Sentinela M1): conferência SEM alterar (a pasta do Manager precisa continuar legível pelo LocalService): dono
+# SYSTEM/Administradores, nenhuma ACE de permissão com escrita para outro SID e nada de reparse point.
+WIN_DACL_INFO = 0x00000004                        # DACL_SECURITY_INFORMATION
+WIN_TRUSTED_SIDS = WIN_OWNERS_OK + ("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",)  # TrustedInstaller
+WIN_SDDL_SIDS = {"SY": "S-1-5-18", "BA": "S-1-5-32-544"}
+WIN_SDDL_RIGHTS = {"GA": 0x10000000, "GR": 0x80000000, "GW": 0x40000000, "GX": 0x20000000, "RC": 0x20000,
+                   "SD": 0x10000, "WD": 0x40000, "WO": 0x80000, "RP": 0x10, "WP": 0x20, "CC": 0x1, "DC": 0x2,
+                   "LC": 0x4, "SW": 0x8, "LO": 0x80, "DT": 0x40, "CR": 0x100, "FA": 0x1F01FF, "FR": 0x120089,
+                   "FW": 0x120116, "FX": 0x1200A0, "KA": 0xF003F, "KR": 0x20019, "KW": 0x20006, "KX": 0x20019}
+# FILE_WRITE_DATA|APPEND_DATA|WRITE_EA|DELETE_CHILD|WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_ALL|GENERIC_WRITE
+WIN_WRITE_MASK = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+WIN_ACE_RE = re.compile(r"\(([^;()]*);([^;()]*);([^;()]*);[^;()]*;[^;()]*;([^;()]*)(?:;[^()]*)?\)")
+
+
+def win_dacl_sddl(path, advapi=None, k32=None):
+    """DACL de path em SDDL ('D:...') ou None (não leu)."""
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    k32 = k32 if k32 is not None else win_dll("kernel32")
+    if advapi is None:
+        return None
+    dacl, psd, txt = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_wchar_p()
+    try:
+        if advapi.GetNamedSecurityInfoW(ctypes.c_wchar_p(os.path.abspath(path)), WIN_SE_FILE_OBJECT, WIN_DACL_INFO,
+                                        None, None, ctypes.byref(dacl), None, ctypes.byref(psd)) != 0:
+            return None
+        try:
+            if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(psd, 1, WIN_DACL_INFO,
+                                                                             ctypes.byref(txt), None):
+                return None
+            v = txt.value
+            if k32 is not None:
+                k32.LocalFree(txt)
+            return v
+        finally:
+            if k32 is not None:
+                k32.LocalFree(psd)
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def win_dacl_writers(sddl):
+    """SIDs fora de WIN_TRUSTED_SIDS com permissão de escrita na DACL (ACEs de permissão que valem para o próprio
+    objeto; IO = só herança, fica de fora). DACL nula/ilegível = ['*'] (todos escrevem). Direito desconhecido = escrita."""
+    if not isinstance(sddl, str) or not sddl.startswith("D:") or "NO_ACCESS_CONTROL" in sddl:
+        return ["*"]
+    out = []
+    for typ, flags, rights, sid in WIN_ACE_RE.findall(sddl):
+        if typ not in ("A", "OA", "XA", "ZA") or "IO" in [flags[i:i + 2] for i in range(0, len(flags), 2)]:
+            continue
+        sid = WIN_SDDL_SIDS.get(sid, sid)
+        if sid in WIN_TRUSTED_SIDS or sid == "OW":       # OW = o dono (já conferido: SYSTEM/Administradores)
+            continue
+        if rights.lower().startswith("0x"):
+            try:
+                mask = int(rights, 16)
+            except ValueError:
+                mask = WIN_WRITE_MASK
+        else:
+            mask = 0
+            for t in (rights[i:i + 2] for i in range(0, len(rights), 2)):
+                mask |= WIN_SDDL_RIGHTS.get(t, WIN_WRITE_MASK)
+        if mask & WIN_WRITE_MASK:
+            out.append(sid)
+    return out
+
+
+def win_obj_trusted(path, reparse_ok=False):
+    """None = path existe, não é reparse point (salvo reparse_ok), dono SYSTEM/Administradores e só eles (ou o
+    TrustedInstaller) escrevem; senão o motivo. Só lê (não troca dono nem ACL)."""
+    try:
+        st = os.lstat(path)
+    except OSError as ex:
+        return "não consegui conferir %s (%s)" % (path, str(ex)[:120] or type(ex).__name__)
+    if not reparse_ok and (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & WIN_REPARSE):
+        return "é junção/link: %s" % path
+    own = win_owner_sid(path)
+    if own not in WIN_OWNERS_OK:
+        return "o dono de %s não é SYSTEM nem Administradores (%s)" % (path, own or "desconhecido")
+    bad = win_dacl_writers(win_dacl_sddl(path))
+    if bad:
+        return "%s tem gravação para %s" % (path, ", ".join(sorted(set(bad))[:3]))
+    return None
+
+
 def protect_private(path, directory=False):
     """Restringe um segredo do monitor já existente: Linux 600 (pasta 700) e, rodando como root, dono = root (um
     arquivo deixado por outro usuário, ex. postgres, não fica legível por ele); Windows ACL de win_private_acl.
@@ -4473,13 +4604,15 @@ SYNC_DEFAULTS = {
     "order_stats": True,         # v2.26: estatísticas de pedidos (esquema c2stat no banco -> stats/<sid>; exige db_access)
     "diag": True,                # v2.28: diagnóstico pelo canal do editor SQL (modo diag; docs/DIAGNOSTICO.md)
     "service_control": True,     # v2.28: serviços/reinício com Autorizo da central (só alvos de svc_config assinado)
+    "web_proxy": True,           # 2.32: túnel web do C2 Manager Web (liga só com agent_config web.enabled assinado)
+    "manager_web_install": True,  # 2.32: instalar/atualizar o C2 Manager Web por ordem assinada da central (MwKeeper)
 }
 HIST_MIN_GAP = 600               # mudança de estado só antecipa o histórico se o último envio tiver > 10 min
 HB_POLL = 5                      # s entre verificações da thread do heartbeat
 HB_BACKOFF, HB_BACKOFF_MAX = 15, 60   # espera após falha do heartbeat: 15 s, 30 s, 60 s, 60 s...
 HB_SUFFIX = ".hb"                 # live_path(log) + HB_SUFFIX, em RAM (/dev/shm): último heartbeat / falhas (para o --view)
 SIGNAL_KEYS = ("release", "config_at", "catalog_at", "agent_config_at", "rename_at",
-               "file_at", "mesh_at", "svc_at", "crypto_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11;
+               "file_at", "mesh_at", "svc_at", "crypto_at", "mw_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11;
                                                                 # v2.14; v2.19; v2.24; v2.28; 2.29)
 RENAME_REFRESH = 6 * 3600        # s entre releituras de garantia de rename/<sid> (o aviso signals/<sid>/rename_at antecipa)
 RENAME_RETRY = 300               # s até tentar de novo uma leitura/confirmação de renome que falhou
@@ -5076,6 +5209,8 @@ class CloudSync:
         self.dir = os.path.join(self.base, SYNC_DIR)
         self.acfg = AgentConfig(os.path.join(self.dir, AGENT_CFG_FILE))   # frequências da central (v2.11)
         self.sql_info = {}                # editor SQL (v2.12): sql_cert_fp/sql_proto vão junto se info/<sid> for regravado
+        self.mw_info = {}                 # 2.32: mw_versao (MwKeeper) vai junto se info/<sid> for regravado
+        self.mw_central_port = None       # 2.32: porta da central do Manager instalado (MwKeeper; alvo do túnel web)
         self.ia_tmp = None                # 2.32: pasta temporária da IA pronta (FileReceiver) → info/<sid>/ia_tmp
         self.queues = None               # QueueReader (v2.18): detalhe das filas e limites no status (só no coletor)
         self.spool = os.path.join(self.dir, "spool")
@@ -5770,6 +5905,7 @@ class CloudSync:
         h = hashlib.sha1(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         doc["updated_at_ms"] = {".sv": "timestamp"}
         doc.update(self.sql_info)                     # info/<sid> é sobrescrito inteiro: a impressão digital vai junto
+        doc.update(getattr(self, "mw_info", None) or {})   # 2.32: versão do Manager Web (card da central)
         return doc, h
 
     def heartbeat(self, running=True):
@@ -5806,6 +5942,8 @@ class CloudSync:
                 d = None
             elif d is not None:
                 c.acfg_seen(target, d["ts"], d["esig"])
+                sq = d.get("sql")
+                c.sess_lock_see(d["ts"], sq.get("sess_esig") if isinstance(sq, dict) else None)
             out.append(d)
         acfg = getattr(self, "acfg", None)
         if acfg is not None and refused != getattr(acfg, "refused", []):
@@ -5966,7 +6104,11 @@ AGENT_CFG_INTS = {("biz", "heartbeat_s"): (30, 3600), ("biz", "status_s"): (60, 
                   # diagnóstico (v2.28): só reduz o orçamento por chamada (teto = DIAG_MAX_BYTES / DIAG_MAX_S)
                   ("diag", "max_bytes"): (1, 256 << 20), ("diag", "max_s"): (1, 30),
                   # conexões ao banco (2.28): intervalo entre amostras de pg_stat_activity (padrão DBCONN_SAMPLE)
-                  ("dbconn", "sample_s"): (5, 300)}
+                  ("dbconn", "sample_s"): (5, 300),
+                  # 2.32 túnel web (C2 Manager Web): alvo e limites por sessão (padrões em WEB_DEFAULTS)
+                  ("web", "port"): (1, 65535), ("web", "max_streams"): (1, 32), ("web", "max_kbps"): (0, 10 ** 6),
+                  ("web", "idle_s"): (60, 86400), ("web", "session_max_s"): (300, 28800),
+                  ("web", "max_bytes"): (1 << 20, 4 << 30)}
 AGENT_CFG_STRS = (("schedule", "days"), ("schedule", "hours"), ("collect", "biz_hours"), ("update", "window"))
 HOURS_RE = re.compile(r"^([0-9]|1[0-9]|2[0-3])-([0-9]|1[0-9]|2[0-4])$")
 
@@ -6006,6 +6148,7 @@ def agent_cfg_clean(merged, sample=5):
             if (sec, k) in AGENT_CFG_INTS:
                 lo, hi = AGENT_CFG_INTS[(sec, k)]
                 ok = is_int(v) and lo <= v <= hi and (sec != "collect" or (v % max(1, sample) == 0 and 3600 % v == 0))
+                ok = ok and ((sec, k) != ("web", "port") or web_port_ok(v))    # 2.32: nunca uma porta proibida
             elif (sec, k) == ("schedule", "days"):
                 ok = isinstance(v, str) and re.match(r"^[1-7]{1,7}$", v) is not None and len(set(v)) == len(v)
             elif (sec, k) == ("update", "window"):
@@ -6017,6 +6160,8 @@ def agent_cfg_clean(merged, sample=5):
             elif (sec, k) == ("stats", "enabled"):      # estatísticas de pedidos (v2.26): ligadas pela central
                 ok = isinstance(v, bool)
             elif (sec, k) == ("mesh", "on_demand"):     # 2.30: Mesh sob demanda, só por este campo assinado
+                ok = isinstance(v, bool)
+            elif (sec, k) in (("web", "enabled"), ("web", "tls"), ("sql", "sess_esig")):   # 2.32 túnel web / SQL
                 ok = isinstance(v, bool)
             elif (sec, k) == ("files", "delete_dirs"):  # 2.31: pastas onde a central pode mandar apagar a origem
                 ok = delete_dirs_ok(v)
@@ -6187,6 +6332,7 @@ class SyncManager:
         self.files = None                             # FileReceiver (v2.19): signals/<sid>/file_at
         self.mesh = None                              # MeshKeeper (v2.24): signals/<sid>/mesh_at
         self.svc = None                               # ServiceKeeper (v2.28): signals/<sid>/svc_at
+        self.mw = None                                # MwKeeper (2.32): signals/<sid>/mw_at
         self.signals_seen, self.signals_at = None, 0.0   # últimos valores lidos (None = ainda não leu) e quando
         self.signals_lock = threading.Lock()          # a escuta (thread 'avisos') e o heartbeat aplicam os avisos
         self.signals_listener = None                  # v2.25: escuta SSE de signals/<sid> (sync.signals_stream)
@@ -6437,6 +6583,9 @@ class SyncManager:
         if cur["crypto_at"] != prev["crypto_at"]:
             self.check_crypto()
             woke.append("crypto")
+        if cur["mw_at"] != prev["mw_at"] and getattr(self, "mw", None) is not None:
+            self.mw.wake()
+            woke.append("mw")
         return woke
 
     def check_rename(self):
@@ -8151,6 +8300,8 @@ class DbAgent(SseListen):
         if self.sql is not None:                          # editor SQL (v2.12): pedidos em db_requests/{sid}/sql
             inbox = self.pending.get(SQL_INBOX)
             self.sql.inbox(dict(inbox) if isinstance(inbox, dict) else {})
+            inbox = self.pending.get(WEB_INBOX)           # 2.32: túnel web (db_requests/{sid}/web)
+            self.sql.inbox_web(dict(inbox) if isinstance(inbox, dict) else {})
         if self.prof is not None:                         # profile do banco (v2.16): db_requests/{sid}/prof
             inbox = self.pending.get(PROF_INBOX)
             self.prof.inbox(dict(inbox) if isinstance(inbox, dict) else {})
@@ -8167,7 +8318,7 @@ class DbAgent(SseListen):
             if self.stop_ev.is_set():
                 break
             if rid not in self.done and rid not in (SQL_INBOX, PROF_INBOX, FILE_INBOX, PULL_INBOX, FS_INBOX,
-                                                    PULL_ACK_INBOX):
+                                                    PULL_ACK_INBOX, WEB_INBOX):
                 self.handle(rid, self.pending[rid])
 
     def answer(self, rid, op_id, params, at):
@@ -10054,9 +10205,11 @@ class SqlSession:
     como servidor, confere o sess_key (o pedido traz só o hash) e atende os quadros. Leitura em fluxo: portal com
     Execute limitado repetido só com crédito da Central; cancelamento por CancelRequest. Toda saída libera a vaga."""
 
+    modo = "sql"
+
     def __init__(self, ed, sess, req, relays):
         self.ed, self.sess, self.req, self.relays = ed, sess, req, relays
-        self.by, self.fmt = req["by"], req["formato"]
+        self.by, self.fmt = req["by"], req.get("formato")
         self.mx = threading.Lock()
         self.execs, self.pool = {}, []
         self.chan = self.tcp = None
@@ -10157,6 +10310,12 @@ class SqlSession:
 
     # ---- abertura ----
     def open(self):
+        h, proto, tls = self.dial()
+        self.open_sql(h, proto, tls)
+
+    def dial(self, modo=None):
+        """Perna até o relay (na ordem do pedido), TLS interno como servidor e o hello da Central conferido (sess,
+        sess_key; modo, quando pedido: o túnel web exige modo "web"). Devolve (hello, proto, camada TLS)."""
         ctx = sql_relay_ctx()
         try:
             bearer = self.ed.live.token()
@@ -10216,6 +10375,12 @@ class SqlSession:
         if not is_int(proto) or proto < 1:
             self.err(None, "08P01", "versão de protocolo não suportada")
             raise SqlClosed("hello com proto inválido", "sem_hello")
+        if modo is not None and h.get("modo") != modo:
+            self.err(None, "08P01", "hello sem o modo %s" % modo)
+            raise SqlClosed("hello sem o modo %s" % modo, "sem_hello")
+        return h, proto, tls
+
+    def open_sql(self, h, proto, tls):
         diag_on = self.ed.ident.sync_cfg().get("diag", True)
         version = None
         try:
@@ -11290,6 +11455,13 @@ class SqlEditor:
         self.wseen_path = os.path.join(cloud.dir, SQL_WRITES_SEEN_FILE)
         self.wseen = None                    # exec_id de escrita -> instante (lido do disco na 1ª escrita)
         self.wlock = threading.Lock()
+        # 2.32 túnel web (C2 Manager Web): mesmo controle, certificado e escuta; vagas e estado próprios
+        self.web_enabled, self.web_why, self.web_port = False, "", None
+        self.web_seen = {}                   # sess -> instante (pedidos web tratados)
+        self.nonces = {}                     # nonce de pedido de sessão assinado -> vence em (uso único, RAM)
+        self.web_audit_path = os.path.join(cloud.base, WEB_AUDIT_FILE)
+        self.web_info_on = False             # web_proto/web_port já publicados (desligar = apagar)
+        self.web_stats = {"sessoes": 0, "recusadas": 0}
         db.sql = self
 
     def say(self, msg):
@@ -11351,6 +11523,9 @@ class SqlEditor:
         if kind == "inbox":
             self.check()                                  # estado atual antes de decidir
             self.on_inbox(v)
+        elif kind == "inbox_web":
+            self.check()
+            self.on_inbox_web(v)
         elif kind == "patch":
             self.send_patch(v)
 
@@ -11373,7 +11548,8 @@ class SqlEditor:
             want, why = False, "acesso ao banco ainda não configurado"
         else:
             want, why = True, ""
-        if want and self.server_ctx is None and time.time() >= self.cert_next:
+        web_on, web_why = self.web_state(cfg)
+        if (want or web_on) and self.server_ctx is None and time.time() >= self.cert_next:
             try:
                 self.fp, self.server_ctx = sql_cert(self.cert_path, self.key_path, self.sid)
                 self.cert_error = ""
@@ -11383,20 +11559,41 @@ class SqlEditor:
                 if str(e) != self.cert_error:
                     self.say("Editor SQL: sem certificado (%s)." % e)
                 self.cert_error = str(e)
-        if want and self.server_ctx is None:
-            want, why = False, "sem certificado do canal (%s)" % self.cert_error
+        if self.server_ctx is None:
+            if want:
+                want, why = False, "sem certificado do canal (%s)" % self.cert_error
+            if web_on:
+                web_on, web_why = False, "sem certificado do canal (%s)" % self.cert_error
         if want != self.enabled:
             self.enabled = want
             if not want:
                 for s in self.session_list():
-                    s.end("desligado", why)
+                    if s.modo == "sql":
+                        s.end("desligado", why)
+        if web_on != self.web_enabled or (web_on and self.web_port != web_why):
+            if not web_on or (self.web_enabled and self.web_port != web_why):
+                for s in self.session_list():          # desligado ou porta trocada: as sessões web saem
+                    if s.modo == "web":
+                        s.end("desligado", web_why if not web_on else "porta do Manager trocada")
+            self.web_enabled = web_on
         self.why = why
-        info = (self.fp, SQL_PROTO) if want else (None, None)
-        self.cloud.sql_info = {"sql_cert_fp": self.fp, "sql_proto": SQL_PROTO} if want else {}
+        self.web_why = "" if web_on else web_why
+        self.web_port = web_why if web_on else None    # ligado: web_state devolve a porta no lugar do motivo
+        # 2.32: o certificado (sql_cert_fp) vale para o editor OU o túnel web (§14 item 12)
+        info = (self.fp if (want or web_on) else None, SQL_PROTO if want else None,
+                WEB_PROTO if web_on else None, self.web_port)
+        si = {"sql_cert_fp": self.fp, "sql_proto": SQL_PROTO} if want else {}
+        if web_on:
+            si.update(sql_cert_fp=self.fp, web_proto=WEB_PROTO, web_port=self.web_port)
+        self.cloud.sql_info = si
         if info != self.info_sent and time.time() >= self.info_next:
+            doc = {"sql_cert_fp": info[0], "sql_proto": info[1]}
+            if web_on or self.web_info_on:              # agentes sem o túnel ligado nunca tocam nos campos novos
+                doc.update(web_proto=info[2], web_port=info[3])
             try:
-                self.live.patch("info/" + self.sid, {"sql_cert_fp": info[0], "sql_proto": info[1]}, timeout=15)
+                self.live.patch("info/" + self.sid, doc, timeout=15)
                 self.info_sent = info
+                self.web_info_on = web_on
             except CloudError:
                 self.info_next = time.time() + 60
 
@@ -11404,6 +11601,64 @@ class SqlEditor:
         acfg = getattr(self.cloud, "acfg", None)
         v = acfg.get("sql", "relays") if acfg is not None else None
         return sql_relays_parse(v) or sql_relays_parse(SQL_RELAYS_DEFAULT)
+
+    # ---- 2.32 túnel web: configuração e alvo ----
+    def web_cfg(self):
+        """Seção web do agent_config assinado (já validada por agent_cfg_clean) sobre os padrões."""
+        acfg = getattr(self.cloud, "acfg", None)
+        sec = (acfg.cfg.get("web") or {}) if acfg is not None else {}
+        return dict(WEB_DEFAULTS, **sec)
+
+    def web_target(self):
+        """(porta, '') ou (None, motivo). Porta: a declarada no agent_config assinado (web.port) ou, sem ela, a porta
+        CENTRAL do Manager instalado (cloud.mw_central_port, do MwKeeper: C2_PORTA_CENTRAL) ou 8089; lista fechada
+        (8089 + essas), nunca a porta da LAN, uma porta proibida nem a do PostgreSQL do db_config."""
+        acfg = getattr(self.cloud, "acfg", None)
+        declared = acfg.get("web", "port") if acfg is not None else None
+        mw = getattr(self.cloud, "mw_central_port", None)
+        port = declared if is_int(declared) else mw if is_int(mw) else WEB_DEFAULTS["port"]
+        allowed = set(WEB_PORTS_FIXED) | {x for x in (declared, mw) if is_int(x)}
+        dbp = (self.db.cfg or {}).get("port") if isinstance(getattr(self.db, "cfg", None), dict) else None
+        if not web_port_ok(port) or port == dbp:
+            return None, "porta %s proibida para o túnel web" % port
+        if port not in allowed:
+            return None, "porta %s fora da lista fechada" % port
+        return port, ""
+
+    def web_state(self, cfg):
+        """(True, porta) se o túnel web está ligado; senão (False, motivo)."""
+        if ssl is None:
+            return False, "este Python não tem TLS (módulo ssl)"
+        if not cfg.get("web_proxy", True):
+            return False, "túnel web desligado neste servidor (sync.web_proxy)"
+        if self.web_cfg()["enabled"] is not True:
+            return False, "túnel web desligado pela central (agent_config web.enabled)"
+        port, why = self.web_target()
+        return (True, port) if port is not None else (False, why)
+
+    def sess_signed(self, tag_canon, sess, req, now_ms):
+        """Pedido de sessão assinado (c2-web-sess-v1 / c2-sql-sess-v1): None = aceito; (código, mensagem) = recusa.
+        ts/expires_at (≤ ts + 120 s, não vencido, ts não à frente do relógio), nonce de uso único (RAM) e o esig."""
+        if req.get("esig") is None:
+            return "assinatura", "pedido de sessão sem esig (%s)" % ESIG_OLD
+        ts, exp, nonce, es = req.get("ts"), req.get("expires_at"), req.get("nonce"), req.get("esig")
+        if not (is_int(ts) and is_int(exp) and isinstance(nonce, str) and SESS_NONCE_RE.match(nonce)
+                and isinstance(es, str) and ESIG_RE.fullmatch(es)):
+            return "pedido_invalido", "pedido assinado incompleto (ts, expires_at, nonce e esig do contrato)"
+        if not ts < exp <= ts + SESS_EXPIRE_MAX * 1000:
+            return "pedido_invalido", "validade do pedido fora do contrato (expires_at ≤ ts + %d s)" % SESS_EXPIRE_MAX
+        if now_ms > exp:
+            return "expirado", "pedido vencido (%d s depois de expires_at)" % ((now_ms - exp) // 1000)
+        if ts > now_ms + SESS_FUTURE_MAX * 1000:
+            return "pedido_invalido", "ts à frente do relógio do Firebase"
+        if not esig_verify(tag_canon(self.sid, sess, req), es):
+            return "assinatura", "assinatura (esig) do pedido de sessão não confere"
+        for k in [k for k, v in self.nonces.items() if v < now_ms]:
+            del self.nonces[k]
+        if nonce in self.nonces:
+            return "repetido", "nonce já usado: pedido repetido"
+        self.nonces[nonce] = exp + 60000
+        return None
 
     # ---- pedidos de sessão ----
     def inbox(self, d):
@@ -11445,9 +11700,19 @@ class SqlEditor:
         if not self.enabled:
             code = "sem_certificado" if self.why.startswith("sem certificado") else "desligado"
             return self.refuse(sess, code, self.why or "editor SQL desligado")
-        age = self.live.server_now() * 1000 - req["at"]
+        now_ms = self.live.server_now() * 1000
+        age = now_ms - req["at"]
         if age > SQL_EXPIRE * 1000:
             return self.refuse(sess, "expirado", "pedido expirado (%d s na fila)" % (age // 1000))
+        # 2.32 (§14 item 1): pedido assinado (c2-sql-sess-v1) sempre conferido; sem assinatura só na transição, até a
+        # central ligar sql.sess_esig no agent_config assinado (centrais ≤ 1.6 não assinam)
+        acfg = getattr(self.cloud, "acfg", None)
+        lock = getattr(self.cloud, "crypto", None)        # I1: trava local (só desliga com doc assinado mais novo)
+        if any(k in req for k in SESS_SIG_FIELDS) or (acfg is not None and acfg.get("sql", "sess_esig") is True) or (
+                lock is not None and lock.sess_lock_on()):
+            bad = self.sess_signed(sql_sess_canon, sess, req, now_ms)
+            if bad:
+                return self.refuse(sess, *bad)
         if req.get("nivel") != "leitura":
             return self.refuse(sess, "nivel_recusado", "este agente só abre sessões de leitura")
         if req["proto"] < 1:
@@ -11458,7 +11723,7 @@ class SqlEditor:
             return self.refuse(sess, "relay_nao_permitido", "nenhum relay do pedido está na lista permitida "
                                                             "(agent_config sql.relays)")
         with self.mx:
-            if len(self.sessions) >= SQL_MAX_SESSIONS:
+            if sum(1 for x in self.sessions if x.modo == "sql") >= SQL_MAX_SESSIONS:
                 full = True
             else:
                 full = False
@@ -11470,16 +11735,19 @@ class SqlEditor:
         s.thread = threading.Thread(target=s.run, name="sql-sessao", daemon=True)
         s.thread.start()
 
-    def release(self, s, doc):
+    def release(self, s, doc, inbox=SQL_INBOX, audit=None):
         with self.mx:
             self.sessions.discard(s)
-        self.respond(s.sess, doc, drop=True)
+        self.respond(s.sess, doc, drop=True, inbox=inbox, audit=audit)
 
-    def respond(self, sess, doc, drop=False):
-        """sql_responses/{sid}/{sess} (e a remoção do pedido) num PATCH só, pela thread de controle (em ordem)."""
+    def respond(self, sess, doc, drop=False, inbox=SQL_INBOX, audit=None):
+        """sql_responses/{sid}/{sess} (e a remoção do pedido) num PATCH só, pela thread de controle (em ordem).
+        audit (2.32, túnel web): o registro só-acréscimo web_audit/{sid}/{sess} vai no mesmo PATCH."""
         patch = {"sql_responses/%s/%s" % (self.sid, sess): dict(doc, at={".sv": "timestamp"}, agent_version=VERSION)}
         if drop:
-            patch["db_requests/%s/%s/%s" % (self.sid, SQL_INBOX, sess)] = None
+            patch["db_requests/%s/%s/%s" % (self.sid, inbox, sess)] = None
+        if audit is not None:
+            patch["web_audit/%s/%s" % (self.sid, sess)] = audit
         self.q.put(("patch", patch))
 
     def send_patch(self, patch):
@@ -11491,6 +11759,81 @@ class SqlEditor:
                 if getattr(e, "code", 0) in (400, 401) or self.stop_ev.wait(1 + i):
                     break
         return False
+
+    # ---- 2.32 túnel web: pedidos ----
+    def inbox_web(self, d):
+        """Chamado pela thread 'banco' com o espelho de db_requests/{sid}/web (só enfileira)."""
+        self.q.put(("inbox_web", d))
+
+    def on_inbox_web(self, d):
+        now = time.time()
+        for sess in sorted(d):
+            if sess in self.web_seen:
+                continue
+            self.web_seen[sess] = now
+            if SQL_ID_RE.match(sess):
+                self.consider_web(sess, d[sess])
+            else:                                         # chave fora do formato: só remove (nada a responder)
+                self.q.put(("patch", {"db_requests/%s/%s/%s" % (self.sid, WEB_INBOX, sess): None}))
+        for sess in [k for k, t in self.web_seen.items() if k not in d and now - t > 600]:
+            del self.web_seen[sess]
+
+    def refuse_web(self, sess, code, msg):
+        self.web_stats["recusadas"] += 1
+        self.respond(sess, {"state": "recusado", "ok": False, "error_code": code, "error": clip(msg, 500),
+                            "proto": WEB_PROTO, "modo": "web"}, drop=True, inbox=WEB_INBOX)
+        self.web_line({"ev": "sessao_recusada", "sess": sess, "error_code": code, "error": clip(msg, 500)})
+
+    def consider_web(self, sess, req):
+        """Pedido c2-web-sess-v1 (docs/PROPOSTA_MANAGER_WEB.md §5.2, §14): formato, ligado, assinatura (sid, sess,
+        nonce, porta, relay_token...), porta = a do agente, relays permitidos, 2 sessões web por agente."""
+        if not isinstance(req, dict):
+            return self.refuse_web(sess, "pedido_invalido", "pedido malformado")
+        relays = req.get("relays")
+        if isinstance(relays, dict):
+            relays = [relays[k] for k in sorted(relays, key=lambda x: int(x) if str(x).isdigit() else 99)]
+        ok = (isinstance(req.get("by"), str) and is_num(req.get("at")) and is_int(req.get("proto"))
+              and req["proto"] >= 1 and is_int(req.get("port"))
+              and isinstance(req.get("relay_token"), str) and SQL_TOKEN_RE.match(req["relay_token"])
+              and isinstance(req.get("sess_key_sha256"), str) and SQL_HEX64_RE.match(req["sess_key_sha256"])
+              and isinstance(relays, list) and 1 <= len(relays) <= 4
+              and all(isinstance(r, str) and SQL_RELAY_RE.match(r) for r in relays))
+        if not ok:
+            return self.refuse_web(sess, "pedido_invalido", "pedido malformado (campos do contrato §5.2)")
+        if self.stop_ev.is_set():
+            return self.refuse_web(sess, "parando", "o agente está parando (reinício ou atualização)")
+        if not self.web_enabled:
+            code = "sem_certificado" if self.web_why.startswith("sem certificado") else "web_desligado"
+            return self.refuse_web(sess, code, self.web_why or "túnel web desligado")
+        now_ms = self.live.server_now() * 1000
+        if now_ms - req["at"] > SQL_EXPIRE * 1000:
+            return self.refuse_web(sess, "expirado", "pedido expirado (%d s na fila)" % ((now_ms - req["at"]) // 1000))
+        bad = self.sess_signed(web_sess_canon, sess, req, now_ms)
+        if bad:
+            return self.refuse_web(sess, *bad)
+        if req["port"] != self.web_port:
+            return self.refuse_web(sess, "alvo_diferente", "a porta do pedido (%d) não é a do agente (%d)"
+                                   % (req["port"], self.web_port))
+        allowed = {sql_relay_norm(r) for r in self.allowed_relays()}
+        use = [sql_relay_norm(r) for r in relays if sql_relay_norm(r) in allowed and not relay_host_banned(r)]
+        if not use:
+            return self.refuse_web(sess, "relay_nao_permitido", "nenhum relay do pedido está na lista permitida "
+                                                                "(agent_config sql.relays)")
+        with self.mx:
+            full = sum(1 for x in self.sessions if x.modo == "web") >= WEB_MAX_SESSIONS
+            if not full:
+                s = WebSession(self, sess, req, use, self.web_port, self.web_cfg())
+                self.sessions.add(s)
+        if full:
+            return self.refuse_web(sess, "sessoes_demais", "sessões web simultâneas demais (máximo %d)"
+                                   % WEB_MAX_SESSIONS)
+        self.web_stats["sessoes"] += 1
+        s.thread = threading.Thread(target=s.run, name="web-sessao", daemon=True)
+        s.thread.start()
+
+    def web_line(self, doc):
+        """Registro local do túnel web (server_monitor_web_audit.log, 600): sessões e cada fluxo, sem conteúdo."""
+        return self.audit_line(doc, path=self.web_audit_path)
 
     # ---- execuções: estado e exec_id repetido ----
     def exec_count(self):
@@ -11562,11 +11905,11 @@ class SqlEditor:
             return True
 
     # ---- auditoria ----
-    def audit_line(self, doc, sync=False):
+    def audit_line(self, doc, sync=False, path=None):
         """Uma linha JSON no arquivo local (600). sync = fsync antes de voltar (escrita). False = não gravou."""
         line = json.dumps(dict({"at": iso_now()}, **doc), ensure_ascii=False)
         try:
-            fd = os.open(self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+            fd = os.open(path or self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
             try:
                 if hasattr(os, "fchmod"):
                     os.fchmod(fd, 0o600)
@@ -11655,9 +11998,759 @@ class SqlEditor:
     def panel(self):
         """Texto curto do estado (diagnóstico e painel)."""
         if self.enabled:
-            n = len(self.sessions)
-            return "Editor SQL: pronto" + (" · %d sessão(ões) aberta(s)" % n if n else "")
-        return "Editor SQL: " + (self.why or "desligado")
+            n = sum(1 for s in self.sessions if s.modo == "sql")
+            txt = "Editor SQL: pronto" + (" · %d sessão(ões) aberta(s)" % n if n else "")
+        else:
+            txt = "Editor SQL: " + (self.why or "desligado")
+        if self.web_enabled:
+            n = sum(1 for s in self.sessions if s.modo == "web")
+            txt += " · túnel web: porta %s%s" % (self.web_port, " · %d sessão(ões)" % n if n else "")
+        return txt
+
+
+# ---- 2.32 túnel web (C2 Manager Web; docs/PROPOSTA_MANAGER_WEB.md §5, decisões §14) ----
+# Modo "web" do túnel do editor SQL: a central abre uma sessão assinada (db_requests/{sid}/web/{sess}, c2-web-sess-v1)
+# e multiplexa nela as conexões TCP da janela do Manager; o agente liga cada fluxo em 127.0.0.1:<porta do nginx do
+# Manager> e copia bytes. O alvo é fixo (agent_config assinado, seção web, ou a porta do Manager instalado), numa
+# lista fechada, nunca uma porta proibida, e o processo que escuta nela precisa ser o nginx no caminho esperado. O
+# 1º trecho de cada fluxo é conferido (linha HTTP com método da lista, caminho "/..." e Host de loopback; com
+# web.tls, um ClientHello). Crédito por fluxo, envio em rodízio entre os fluxos, limites e registro por sessão.
+WEB_INBOX = "web"                  # db_requests/{sid}/web/{sess}: pedidos de sessão do túnel web (mesma escuta)
+WEB_PROTO = 1                      # info/{sid}/web_proto
+WEB_SESS_TAG = "c2-web-sess-v1"    # texto assinado (esig) do pedido de sessão web
+SQL_SESS_TAG = "c2-sql-sess-v1"    # 2.32: o pedido de sessão do editor SQL também assinado (mesmo formato)
+SESS_SIG_FIELDS = ("ts", "expires_at", "nonce", "esig")
+SESS_EXPIRE_MAX = 120              # s: expires_at <= ts + 120 s
+SESS_FUTURE_MAX = 60               # s: ts mais de 1 min à frente do relógio do Firebase = recusado
+SESS_NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
+WEB_MAX_SESSIONS = 2               # sessões web simultâneas por agente (separadas das 2 do SQL)
+WEB_PORT_CENTRAL = 8089            # C2_PORTA_CENTRAL do Manager: bloco do nginx só da central (127.0.0.1, identidade
+                                   # injetada pela central); NUNCA a porta da LAN (80/443), onde os X-C2-* são apagados
+WEB_PORTS_FIXED = (WEB_PORT_CENTRAL,)   # lista fechada (mais a porta declarada no agent_config assinado / a do Manager)
+# sempre proibidas: SSH, PostgREST/admin (o túnel passa pelo nginx), RDP, PostgreSQL, WinRM, MeshAgent (16990-16995)
+WEB_PORTS_BANNED = frozenset((22, 3000, 3001, 3389, 5432, 5985, 5986, 16990, 16991, 16992, 16993, 16994, 16995))
+WEB_NGINX_LINUX = ("/usr/sbin/nginx",)                                    # nginx do apt (instalador do Manager)
+WEB_NGINX_WINDOWS = ("%SystemDrive%\\c2manager\\nginx\\nginx.exe",)       # nginx embutido no pacote do Manager
+WEB_DEFAULTS = {"enabled": False, "port": WEB_PORT_CENTRAL, "tls": False, "max_streams": 12, "max_kbps": 0, "idle_s": 1800,
+                "session_max_s": 28800, "max_bytes": 2 << 30}
+WEB_WINDOW = 256 << 10             # janela de recepção do agente por fluxo (central -> agente)
+WEB_CHUNK = 64 << 10               # dados por quadro do agente
+WEB_CREDIT_MAX = 16 << 20          # crédito acumulado máximo de um fluxo (agente -> central)
+WEB_STREAM_OUT = 2 * WEB_CHUNK     # bytes na fila do rodízio por fluxo antes de parar de ler o socket local
+WEB_OUT_MAX = 1 << 20              # teto total enfileirado no TCP do canal (rodízio só por cima dele)
+WEB_CONNECT_TIMEOUT = 5            # s: conexão local ao nginx
+WEB_HEAD_MAX = 8192                # bytes do 1º trecho até a linha HTTP + Host
+WEB_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+WEB_HOSTS = ("127.0.0.1", "localhost")   # Host esperado: a origem de loopback do proxy local da central
+WEB_PROC_TTL = 2                   # s que a conferência completa vale (por sessão; PID dono reconferido a cada conexão)
+WEB_AUDIT_FILE = "server_monitor_web_audit.log"   # local: abertura/fecho de cada fluxo e de cada sessão (600)
+WEB_MOTIVOS = ("central", "ocioso", "prazo", "morto", "desligado", "parando", "canal", "bytes")
+# quadros do modo web: central -> agente 0x10-0x14, agente -> central 0x90-0x95 (ping/fechar/hello iguais ao SQL)
+WEB_C_ABRIR, WEB_C_DADOS, WEB_C_JANELA, WEB_C_FIM, WEB_C_RESET = range(0x10, 0x15)
+WEB_A_ABERTO, WEB_A_DADOS, WEB_A_JANELA, WEB_A_RECUSADO, WEB_A_FIM, WEB_A_RESET = range(0x90, 0x96)
+WEB_F = struct.Struct("!I")
+
+
+def sess_canon(tag, sid, sess, req, extra):
+    """Texto assinado do pedido de sessão (c2-web-sess-v1 / c2-sql-sess-v1): tag, sid, sess, by, relay_token,
+    sess_key_sha256, relays (na ordem, unidos por ","), os campos próprios do modo, ts, expires_at e nonce."""
+    relays = req.get("relays")
+    if isinstance(relays, dict):
+        relays = [relays[k] for k in sorted(relays, key=lambda x: int(x) if str(x).isdigit() else 99)]
+    return "\n".join([tag, sid, sess, str(req.get("by")), str(req.get("relay_token")), str(req.get("sess_key_sha256")),
+                      ",".join(str(r) for r in relays or ())] + [str(x) for x in extra]
+                     + [str(req.get("ts")), str(req.get("expires_at")), str(req.get("nonce"))])
+
+
+def web_sess_canon(sid, sess, req):
+    return sess_canon(WEB_SESS_TAG, sid, sess, req, (req.get("port"),))
+
+
+def sql_sess_canon(sid, sess, req):
+    return sess_canon(SQL_SESS_TAG, sid, sess, req, (req.get("nivel"), req.get("formato")))
+
+
+def web_port_ok(v):
+    return is_int(v) and 1 <= v <= 65535 and v not in WEB_PORTS_BANNED
+
+
+def web_nginx_paths():
+    if IS_WINDOWS:
+        drive = os.environ.get("SystemDrive") or "C:"
+        return [mesh_norm(p.replace("%SystemDrive%", drive)) for p in WEB_NGINX_WINDOWS]
+    return [os.path.realpath(p) for p in WEB_NGINX_LINUX]
+
+
+# só loopback: o bloco da central escuta em 127.0.0.1; a mesma porta aberta em 0.0.0.0/:: = exposta na LAN com a
+# identidade injetada -> recusa (o processo pode até ser o nginx)
+WEB_V4_LOCAL = ("0100007F",)                                         # /proc/net/tcp: 127.0.0.1
+WEB_V6_LOCAL = ("0" * 24 + "01000000", "0000000000000000FFFF00000100007F")   # ::1, ::ffff:127.0.0.1
+WEB_V4_ANY, WEB_V6_ANY = "00000000", "0" * 32
+
+
+def web_listen_inodes(port):
+    """Linux: {'socket:[inode]'} das escutas (0A) em 127.0.0.1/::1:port; 'any' = escuta em 0.0.0.0/::; None = não leu."""
+    inodes = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(PROC, "net", name)) as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            if name == "tcp":
+                return None
+            continue
+        for line in lines:
+            p = line.split()
+            if len(p) <= 9 or p[3] != "0A":
+                continue
+            addr, _, hp = p[1].rpartition(":")
+            try:
+                lport = int(hp, 16)
+            except ValueError:
+                continue
+            if lport == port and addr.upper() in (WEB_V4_ANY, WEB_V6_ANY):
+                return "any"
+            if lport == port and addr.upper() in (WEB_V4_LOCAL if name == "tcp" else WEB_V6_LOCAL) and p[9] != "0":
+                inodes.add("socket:[%s]" % p[9])
+    return inodes
+
+
+def web_listeners(port):
+    """[(pid, caminho da imagem)] dos processos que ESCUTAM em port (loopback ou todas as interfaces), ou None se não
+    deu para ler. Linux: /proc/net/tcp[6] (estado 0A) -> inode -> /proc/<pid>/fd -> /proc/<pid>/exe; Windows:
+    GetExtendedTcpTable (estado LISTEN = 2) -> pid -> QueryFullProcessImageNameW. Só 127.0.0.1/::1; escuta em
+    0.0.0.0/:: na porta = [(-1, '')] (recusa)."""
+    out = []
+    if IS_WINDOWS:
+        ip, k = mesh_dll("iphlpapi"), mesh_dll("kernel32")
+        if ip is None or k is None or ctypes is None:
+            return None
+        pids = set()
+        for af, size in ((2, 24), (23, 56)):
+            raw = win_tcp_table(ip, af)
+            if raw is None:
+                if af == 2:
+                    return None
+                continue
+            cnt = struct.unpack_from("<I", raw, 0)[0] if len(raw) >= 4 else 0
+            for i in range(min(cnt, (len(raw) - 4) // size)):
+                o = 4 + i * size
+                if af == 2:
+                    st, addr, lp, pid = (struct.unpack_from("<I", raw, o)[0], raw[o + 4:o + 8],
+                                         struct.unpack_from("<I", raw, o + 8)[0], struct.unpack_from("<I", raw, o + 20)[0])
+                    local, anyif = addr == b"\x7f\0\0\x01", addr == b"\0\0\0\0"
+                else:
+                    addr, lp = raw[o:o + 16], struct.unpack_from("<I", raw, o + 20)[0]
+                    st, pid = struct.unpack_from("<I", raw, o + 48)[0], struct.unpack_from("<I", raw, o + 52)[0]
+                    local, anyif = addr == b"\0" * 15 + b"\x01", addr == b"\0" * 16
+                if st == 2 and socket.ntohs(lp & 0xFFFF) == port:
+                    if anyif:
+                        return [(-1, "")]
+                    if local:
+                        pids.add(pid)
+        for pid in sorted(pids):
+            out.append((pid, win_proc_image(k, pid)))
+        return out
+    inodes = web_listen_inodes(port)
+    if inodes is None or inodes == "any":
+        return None if inodes is None else [(-1, "")]    # "any": escuta em todas as interfaces (não é a da central)
+    if not inodes:
+        return out
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return None
+    for n in names:
+        if not n.isdigit():
+            continue
+        d = os.path.join(PROC, n, "fd")
+        try:
+            fds = os.listdir(d)
+        except OSError:
+            continue
+        hit = False
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                if os.readlink(os.path.join(d, fd)) in inodes:
+                    hit = True
+                    break
+        if hit:
+            try:
+                t = os.readlink(os.path.join(PROC, n, "exe"))
+            except OSError:
+                t = ""                                    # sem permissão: não conferido (recusa)
+            out.append((int(n), os.path.realpath(t[:-10] if t.endswith(" (deleted)") else t) if t else ""))
+    return out
+
+
+def web_target_pids(port):
+    """(motivo, pids): motivo '' se quem escuta em 127.0.0.1:port é só o nginx do Manager no caminho esperado (pids =
+    os donos da escuta conferidos); senão o motivo (sem conferir = recusa: nada escutando, sem permissão de ler o
+    processo, outro programa) e pids vazio."""
+    procs = web_listeners(port)
+    if procs is None:
+        return "não deu para ler as conexões do sistema", ()
+    if not procs:
+        return "nada escuta em 127.0.0.1:%d" % port, ()
+    want = web_nginx_paths()
+    if procs[0][0] == -1:
+        return "a porta %d escuta em todas as interfaces (o bloco da central é só 127.0.0.1)" % port, ()
+    for pid, path in procs:
+        if not path:
+            return "sem permissão para conferir o processo %d na porta %d" % (pid, port), ()
+        if (mesh_norm(path) if IS_WINDOWS else path) not in want:
+            return "a porta %d é de outro programa (%s), não do nginx do Manager" % (port, clip(path, 200)), ()
+    return "", tuple(sorted(pid for pid, _ in procs))
+
+
+def web_target_check(port):
+    return web_target_pids(port)[0]
+
+
+def web_owner_same(port, pids):
+    """Conferência rápida dentro do cache (Sentinela B2): quem escuta em 127.0.0.1:port ainda são os pids conferidos,
+    ainda rodando o nginx do Manager. Windows: GetExtendedTcpTable (pid de cada escuta) + imagem; Linux: inodes das
+    escutas em /proc/net/tcp[6], todos em /proc/<pid>/fd dos pids conferidos, e o exe deles ainda o nginx."""
+    if not pids:
+        return False
+    if IS_WINDOWS:
+        return web_target_pids(port) == ("", tuple(pids))
+    inodes = web_listen_inodes(port)
+    if not inodes or inodes == "any":
+        return False
+    want, seen = web_nginx_paths(), set()
+    for pid in pids:
+        try:
+            t = os.readlink(os.path.join(PROC, str(pid), "exe"))
+            fds = os.listdir(os.path.join(PROC, str(pid), "fd"))
+        except OSError:
+            return False
+        if os.path.realpath(t) not in want:
+            return False
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                ln = os.readlink(os.path.join(PROC, str(pid), "fd", fd))
+                if ln in inodes:
+                    seen.add(ln)
+    return seen == inodes
+
+
+def web_head_check(head, tls):
+    """1º trecho de um fluxo: None = ainda incompleto, '' = aceito, texto = recusado (o fluxo é fechado)."""
+    if tls:
+        if len(head) < 6:
+            return None
+        ok = head[0] == 0x16 and head[1] == 3 and head[2] <= 4 and head[5] == 1
+        return "" if ok else "o fluxo não começa por um TLS ClientHello"
+    nl = head.find(b"\r\n")
+    first = head if nl < 0 else head[:nl]
+    sp = first.find(b" ")
+    meth = (first if sp < 0 else first[:sp]).decode("latin-1")
+    if (sp < 0 and not any(m.startswith(meth) for m in WEB_METHODS)) or (sp >= 0 and meth not in WEB_METHODS):
+        return "o fluxo não começa por uma requisição HTTP com método da lista"
+    if nl >= 0 and not re.match(r"^[A-Z]+ /[^ ]* HTTP/1\.[01]$", first.decode("latin-1")):
+        return "linha HTTP fora do permitido (caminho /..., HTTP/1.x)"
+    end = head.find(b"\r\n\r\n")
+    if end < 0:
+        return "cabeçalho HTTP maior que %d bytes" % WEB_HEAD_MAX if len(head) >= WEB_HEAD_MAX else None
+    lines = head[:end].decode("latin-1").split("\r\n")
+    hosts = [ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.split(":", 1)[0].strip().lower() == "host"]
+    if len(hosts) != 1:
+        return "requisição sem um Host (ou com mais de um)"
+    hm = re.match(r"^([A-Za-z0-9.]+)(:[0-9]{1,5})?$", hosts[0])
+    if not hm or hm.group(1).lower() not in WEB_HOSTS:
+        return "Host fora do esperado (%s)" % clip(hosts[0], 80)
+    return ""
+
+
+class WebStream:
+    """Um fluxo TCP do túnel web: socket local até o nginx, crédito de envio (agente -> central, dado pela central),
+    janela de recepção (central -> agente, WEB_WINDOW), fila para o rodízio e meio-fechamento nos dois sentidos.
+    Uma thread por fluxo (conecta, lê o socket local só com crédito e escreve o que a central mandou)."""
+
+    def __init__(self, sess, f, credit):
+        self.s, self.f = sess, f
+        self.sock = None
+        self.state = "abrindo"
+        self.credit = min(credit, WEB_CREDIT_MAX)
+        self.rx_left = WEB_WINDOW
+        self.head, self.checked, self.first = bytearray(), False, ""
+        self.pending = bytearray()      # central -> local, ainda não escritos
+        self.ack = 0                    # escritos no local e ainda não devolvidos como janela
+        self.out, self.out_bytes = collections.deque(), 0   # (tipo, conteúdo) para o rodízio (guardado por s.mcv)
+        self.r_eof = self.w_fin = self.w_done = False
+        self.closed = False
+        self.why = ""
+        self.bin = self.bout = 0
+        self.t0 = time.monotonic()
+        self.wr, self.ww = socket.socketpair()
+        self.wr.setblocking(False)
+        self.ww.setblocking(False)
+        self.mx = threading.Lock()
+        self.thread = None
+
+    def wake(self):
+        with contextlib.suppress(OSError):
+            self.ww.send(b"x")
+
+    # ---- chamados pela thread do canal ----
+    def on_data(self, d):
+        """Dados da central: '' = aceito, texto = motivo do reset."""
+        with self.mx:
+            if len(d) > self.rx_left:
+                return "janela_excedida"
+            self.rx_left -= len(d)
+            self.bin += len(d)
+            if not self.checked:
+                self.head += d
+                why = web_head_check(bytes(self.head), self.s.tls_cfg)
+                if why is None:
+                    return ""
+                if why:
+                    return "inicio_invalido: " + why
+                self.checked = True
+                if not self.s.tls_cfg:
+                    first = bytes(self.head).split(b"\r\n", 1)[0].decode("latin-1").split(" ")
+                    self.first = "%s %s" % (first[0], first[1].split("?", 1)[0][:200])
+                self.pending += self.head
+                self.head = bytearray()
+            else:
+                self.pending += d
+        self.wake()
+        return ""
+
+    def on_window(self, n):
+        with self.mx:
+            self.credit = min(WEB_CREDIT_MAX, self.credit + n)
+        self.wake()
+
+    def on_fin(self):
+        with self.mx:
+            self.w_fin = True
+        self.wake()
+
+    def close(self, why=""):
+        self.why = self.why or why
+        self.closed = True
+        self.wake()
+
+    # ---- thread do fluxo ----
+    def run(self):
+        why = ""
+        try:
+            why = self.connect()
+            if why:
+                return
+            while not self.closed and not self.s.closing_now():
+                with self.mx:
+                    want_w = bool(self.pending)
+                with self.s.mcv:
+                    room = self.out_bytes < WEB_STREAM_OUT
+                    empty = not self.out
+                with self.mx:
+                    want_r = self.credit > 0 and not self.r_eof and room
+                    done = self.r_eof and self.w_done and empty
+                if done:
+                    self.why = self.why or "fim"
+                    break
+                r, w, _ = select.select([self.wr] + ([self.sock] if want_r else []), [self.sock] if want_w else [],
+                                        [], SQL_TICK)
+                if self.wr in r:
+                    with contextlib.suppress(OSError):
+                        self.wr.recv(4096)
+                if self.sock in w:
+                    self.flush()
+                if self.sock in r:
+                    self.pull()
+                with self.mx:
+                    shut = self.w_fin and not self.pending and not self.w_done
+                    if shut:
+                        self.w_done = True
+                if shut:
+                    with contextlib.suppress(OSError):
+                        self.sock.shutdown(socket.SHUT_WR)
+        except (OSError, ValueError) as e:
+            why = "local: %s" % (e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__)
+            self.s.stream_reset(self, "local", why)
+        finally:
+            for x in (self.sock, self.wr, self.ww):
+                if x is not None:
+                    with contextlib.suppress(OSError):
+                        x.close()
+            self.s.stream_closed(self, why)
+
+    def connect(self):
+        """Conferência do alvo (processo) e conexão a 127.0.0.1:porta. '' = aberto; senão o motivo (recusado)."""
+        bad = self.s.target_ok()
+        if bad:
+            self.s.stream_refuse(self, "alvo_invalido", bad)
+            return bad
+        try:
+            sock = socket.create_connection(("127.0.0.1", self.s.port), WEB_CONNECT_TIMEOUT)
+        except socket.timeout:
+            self.s.stream_refuse(self, "prazo", "nginx não aceitou a conexão em %d s" % WEB_CONNECT_TIMEOUT)
+            return "prazo"
+        except OSError as e:
+            self.s.stream_refuse(self, "conexao_recusada", str(e))
+            return "conexao_recusada"
+        sock.setblocking(False)
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = sock
+        if self.closed:                                  # reset da central durante a abertura
+            return "reset"
+        self.state = "aberto"
+        self.s.stream_opened(self)
+        return ""
+
+    def flush(self):
+        with self.mx:
+            data = bytes(self.pending[:WEB_CHUNK * 4])
+        try:
+            n = self.sock.send(data)
+        except (BlockingIOError, InterruptedError):
+            return
+        with self.mx:
+            del self.pending[:n]
+            self.ack += n
+            give = self.ack if (self.ack >= WEB_WINDOW // 4 or not self.pending) else 0
+            if give:
+                self.ack -= give
+                self.rx_left += give
+        if give:
+            self.s.ctl(WEB_A_JANELA, {"f": self.f, "bytes": give})
+
+    def pull(self):
+        with self.mx:
+            n = min(self.credit, WEB_CHUNK)
+        try:
+            d = self.sock.recv(n)
+        except (BlockingIOError, InterruptedError):
+            return
+        if not d:
+            with self.mx:
+                self.r_eof = True
+            self.s.enqueue(self, WEB_A_FIM, json.dumps({"f": self.f}).encode())
+            return
+        with self.mx:
+            self.credit -= len(d)
+            self.bout += len(d)
+        self.s.enqueue(self, WEB_A_DADOS, WEB_F.pack(self.f) + d)
+
+
+class WebSession(SqlSession):
+    """Sessão do túnel web (modo "web"): mesma abertura do editor SQL (relay, TLS interno com pin, hello com sess_key),
+    sem PostgreSQL; fluxos multiplexados com crédito por fluxo e envio em rodízio (thread 'web-envio')."""
+
+    modo = "web"
+
+    def __init__(self, ed, sess, req, relays, port, cfg):
+        super().__init__(ed, sess, req, relays)
+        self.port, self.cfg = port, cfg
+        self.tls_cfg = bool(cfg["tls"])
+        self.streams = {}
+        self.last_f = 0
+        self.nflows = 0
+        self.bytes_in = self.bytes_out = 0
+        self.mcv = threading.Condition()
+        self.rr = collections.deque()           # fluxos com fila, em rodízio
+        self.target = (0.0, "", ())             # (instante, motivo, pids donos) da última conferência do processo
+        self.tmx = threading.Lock()
+        self.started_ms = int(time.time() * 1000)
+        self.pumper = None
+        self.rate_t, self.rate_b = time.monotonic(), 0.0
+
+    def closing_now(self):
+        return self.state == "fechada" or bool(self.closing)
+
+    # ---- abertura ----
+    def open(self):
+        h, proto, tls = self.dial("web")
+        bad = self.target_ok()                  # conferido já na abertura (a central mostra o motivo no hello_ok)
+        self.send(SQL_A_HELLO_OK, {
+            "proto": min(proto, WEB_PROTO), "agente": VERSION, "sess": self.sess, "modo": "web", "port": self.port,
+            "https": self.tls_cfg, "tls": tls.version(), "alvo": {"ok": not bad, "erro": clip(bad, 300)} if bad
+            else {"ok": True},
+            "limites": {"max_streams": self.cfg["max_streams"], "janela": WEB_WINDOW, "quadro_max": SQL_FRAME_IN_MAX,
+                        "dados_max": WEB_CHUNK, "ping_s": SQL_PING_S, "morto_s": SQL_DEAD_S,
+                        "ocioso_s": self.cfg["idle_s"], "sessao_max_s": self.cfg["session_max_s"],
+                        "max_bytes": self.cfg["max_bytes"], "max_kbps": self.cfg["max_kbps"]}})
+        self.tcp.deadline = None
+        self.last_rx = self.last_act = time.monotonic()
+        self.state = "aberta"
+        self.pumper = threading.Thread(target=self.pump, name="web-envio", daemon=True)
+        self.pumper.start()
+
+    def announce(self, relay):
+        if relay == self.announced:
+            return
+        self.announced = relay
+        self.ed.respond(self.sess, {"state": "conectando", "ok": True, "relay": relay, "proto": WEB_PROTO,
+                                    "modo": "web"}, drop=True, inbox=WEB_INBOX)
+
+    def target_ok(self):
+        """'' se o alvo confere; senão o motivo. Antes de CADA conexão (Sentinela B2): a conferência completa vale no
+        máximo WEB_PROC_TTL s e, dentro dela, os donos da escuta são reconferidos (web_owner_same: mesmo PID, ainda o
+        nginx); mudou = conferência completa de novo."""
+        with self.tmx:
+            t, why, pids = self.target
+            if t and time.monotonic() - t < WEB_PROC_TTL and (why or web_owner_same(self.port, pids)):
+                return why
+            why, pids = web_target_pids(self.port)
+            self.target = (time.monotonic(), why, pids)
+            return why
+
+    # ---- quadros ----
+    def ctl(self, t, obj):
+        """Quadro de controle direto (fora do rodízio); canal fechado = ignorado (a sessão já está saindo)."""
+        with contextlib.suppress(SqlClosed):
+            self.send(t, obj)
+
+    def enqueue(self, st, t, payload):
+        with self.mcv:
+            if st.closed or self.streams.get(st.f) is not st:
+                return
+            st.out.append((t, payload))
+            st.out_bytes += len(payload)
+            if st not in self.rr:
+                self.rr.append(st)
+            self.mcv.notify_all()
+
+    def pump(self):
+        """Envio em rodízio: um quadro de cada fluxo com fila por vez; o TCP do canal limita o total (room)."""
+        try:
+            while not self.closing_now():
+                with self.mcv:
+                    while not self.rr and not self.closing_now():
+                        self.mcv.wait(SQL_TICK)
+                    if not self.rr:
+                        continue
+                    st = self.rr.popleft()
+                    if not st.out:
+                        continue
+                    t, payload = st.out.popleft()
+                    st.out_bytes -= len(payload)
+                    if st.out:
+                        self.rr.append(st)
+                self.pace(len(payload))
+                self.tcp.room(WEB_OUT_MAX)
+                self.send(t, payload)
+                if t == WEB_A_DADOS:
+                    self.bytes_out += len(payload) - 4
+                    self.last_act = time.monotonic()
+                    self.over_bytes()
+                st.wake()
+        except SqlClosed:
+            pass
+
+    def pace(self, n):
+        kbps = self.cfg["max_kbps"]
+        if not kbps:
+            return
+        rate = kbps * 125.0                     # kbit/s -> bytes/s
+        now = time.monotonic()
+        self.rate_b = max(0.0, self.rate_b - (now - self.rate_t) * rate) + n
+        self.rate_t = now
+        wait = self.rate_b / rate - 0.25        # até 250 ms de rajada
+        if wait > 0:
+            time.sleep(min(wait, 5.0))
+
+    def over_bytes(self):
+        if self.bytes_in + self.bytes_out > self.cfg["max_bytes"] and not self.closing:
+            self.end("bytes", "limite de bytes da sessão (%d MB)" % (self.cfg["max_bytes"] >> 20))
+            return True
+        return False
+
+    def handle(self, t, p):
+        if t == WEB_C_DADOS:
+            if len(p) < 4:
+                self.err(None, "08P01", "quadro dados curto")
+                return True
+            f = WEB_F.unpack_from(p)[0]
+            st = self.streams.get(f)
+            if st is None:                      # fluxo já fechado/resetado: a central ainda não sabia
+                return True
+            self.bytes_in += len(p) - 4
+            self.last_act = time.monotonic()
+            why = st.on_data(p[4:])
+            if why:
+                self.stream_reset(st, why.split(":", 1)[0], why)
+            self.over_bytes()
+            return True
+        if t not in (SQL_C_PING, SQL_C_FECHAR, WEB_C_ABRIR, WEB_C_JANELA, WEB_C_FIM, WEB_C_RESET):
+            self.err(None, "08P01", "quadro desconhecido no modo web (tipo %d)" % t)
+            return True
+        try:
+            d = json.loads(p.decode("utf-8")) if p else {}
+            if not isinstance(d, dict):
+                raise ValueError
+        except ValueError:
+            self.err(None, "08P01", "quadro com JSON inválido (tipo %d)" % t)
+            return True
+        if t == SQL_C_PING:
+            self.ctl(SQL_A_PONG, dict(d, t=int(time.time() * 1000), fluxos=len(self.streams)))
+            return True
+        if t == SQL_C_FECHAR:
+            self.closing = "central"
+            return False
+        f = d.get("f")
+        if not is_int(f) or not 0 < f < 2 ** 32:
+            self.err(None, "08P01", "fluxo inválido (f)")
+            return True
+        if t == WEB_C_ABRIR:
+            self.open_stream(f, d.get("janela"))
+            return True
+        st = self.streams.get(f)
+        if st is None:
+            return True
+        if t == WEB_C_JANELA:
+            n = d.get("bytes")
+            if is_int(n) and n > 0:
+                st.on_window(n)
+        elif t == WEB_C_FIM:
+            st.on_fin()
+        else:                                   # reset da central: fecha já, sem resposta
+            self.drop(st)
+            st.close("reset_central")
+        return True
+
+    # ---- fluxos ----
+    def open_stream(self, f, janela):
+        self.last_act = time.monotonic()
+        if f <= self.last_f:
+            return self.ctl(WEB_A_RECUSADO, {"f": f, "erro": "fluxo_repetido"})
+        self.last_f = f
+        if not is_int(janela) or janela < 0:
+            return self.ctl(WEB_A_RECUSADO, {"f": f, "erro": "janela_invalida"})
+        if self.closing:
+            return self.ctl(WEB_A_RECUSADO, {"f": f, "erro": "encerrando"})
+        if self.bytes_in + self.bytes_out >= self.cfg["max_bytes"]:
+            return self.ctl(WEB_A_RECUSADO, {"f": f, "erro": "bytes_demais"})
+        with self.mcv:
+            full = len(self.streams) >= self.cfg["max_streams"]
+            if not full:
+                st = self.streams[f] = WebStream(self, f, janela)
+        if full:
+            return self.ctl(WEB_A_RECUSADO, {"f": f, "erro": "fluxos_demais"})
+        self.nflows += 1
+        st.thread = threading.Thread(target=st.run, name="web-fluxo", daemon=True)
+        st.thread.start()
+
+    def drop(self, st):
+        with self.mcv:
+            if self.streams.get(st.f) is st:
+                del self.streams[st.f]
+            st.out.clear()
+            st.out_bytes = 0
+            with contextlib.suppress(ValueError):
+                self.rr.remove(st)
+
+    def stream_opened(self, st):
+        self.ctl(WEB_A_ABERTO, {"f": st.f})
+
+    def stream_refuse(self, st, code, msg):
+        self.drop(st)
+        st.closed, st.why = True, code
+        self.ctl(WEB_A_RECUSADO, {"f": st.f, "erro": code, "msg": clip(msg, 300)})
+
+    def stream_reset(self, st, code, msg=""):
+        if st.closed:
+            return
+        self.drop(st)
+        st.close(code)
+        self.ctl(WEB_A_RESET, {"f": st.f, "motivo": code, "msg": clip(msg or code, 300)})
+
+    def stream_closed(self, st, why=""):
+        self.drop(st)
+        if st.state == "abrindo" and not st.sock:
+            motivo = st.why or why or "recusado"
+        else:
+            motivo = st.why or why or "fim"
+        self.last_act = time.monotonic()
+        self.ed.web_line({"ev": "fluxo", "sess": self.sess, "by": self.by, "f": st.f, "port": self.port,
+                          "inicio": st.first or None, "motivo": clip(motivo, 200),
+                          "bytes_in": st.bin, "bytes_out": st.bout, "ms": round((time.monotonic() - st.t0) * 1000)})
+
+    # ---- vigia e fim ----
+    def check(self, now):
+        if self.state != "aberta":
+            return
+        if self.closing:
+            if self.t_end is not None and now - self.t_end > 5:
+                self.kill(self.closing)
+            return
+        if now - self.last_rx > SQL_DEAD_S:
+            self.kill("morto")
+        elif not self.streams and now - self.last_act > self.cfg["idle_s"]:
+            self.end("ocioso", "sessão web sem uso há %d min" % (self.cfg["idle_s"] // 60))
+        elif now - self.t0 > self.cfg["session_max_s"]:
+            self.end("prazo", "duração máxima da sessão web (%d h)" % (self.cfg["session_max_s"] // 3600))
+
+    def run(self):
+        code, msg, opened = "", "", False
+        try:
+            self.open()
+            opened = True
+            self.ed.web_line({"ev": "sessao_aberta", "sess": self.sess, "by": self.by, "relay": self.relay,
+                              "port": self.port})
+            self.serve()
+        except SqlClosed as e:
+            code, msg = e.code, str(e)
+        except Exception as e:                            # defeito inesperado: registra e não vaza a vaga
+            code, msg = "interno", "erro interno: %s" % type(e).__name__
+        finally:
+            self.finish(opened, code, msg)
+
+    def finish(self, opened, code, msg):
+        self.state = "fechada"
+        with self.mcv:
+            streams = list(self.streams.values())
+            self.mcv.notify_all()
+        for st in streams:
+            st.close("sessao")
+        if self.tcp is not None:
+            self.tcp.finish(2.0)
+        for st in streams:
+            if st.thread is not None:
+                st.thread.join(3)
+        if self.pumper is not None:
+            self.pumper.join(3)
+        ms = round((time.monotonic() - self.t0) * 1000)
+        if opened:
+            motivo = self.closing or "canal"
+            doc = {"state": "encerrada", "ok": True, "motivo": motivo, "modo": "web", "fluxos": self.nflows,
+                   "bytes_in": self.bytes_in, "bytes_out": self.bytes_out, "ms": ms}
+            self.ed.web_line({"ev": "sessao_encerrada", "sess": self.sess, "by": self.by, "motivo": motivo,
+                              "fluxos": self.nflows, "bytes_in": self.bytes_in, "bytes_out": self.bytes_out, "ms": ms})
+            audit = {"by": clip(self.by, 128), "started_at": self.started_ms, "done_at": {".sv": "timestamp"},
+                     "motivo": motivo, "fluxos": self.nflows, "bytes_in": self.bytes_in, "bytes_out": self.bytes_out,
+                     "port": self.port, "relay": self.relay}
+        else:
+            if self.closing in ("parando", "desligado"):
+                code, msg = self.closing, "sessão encerrada pelo agente durante a abertura (%s)" % self.closing
+            code = code if code in SQL_ERROR_CODES + WEB_ERROR_CODES else "interno"
+            doc = {"state": "falhou", "ok": False, "error_code": code, "error": clip(msg or code, 500), "ms": ms,
+                   "modo": "web"}
+            self.ed.web_line({"ev": "sessao_falhou", "sess": self.sess, "by": self.by, "error_code": code,
+                              "error": clip(msg, 500)})
+            audit = None
+        self.ed.release(self, doc, inbox=WEB_INBOX, audit=audit)
+
+
+WEB_ERROR_CODES = ("web_desligado", "alvo_diferente", "alvo_invalido", "assinatura", "repetido")
+
+
+def web_report(ident, ac, out=print):
+    """Linha "Túnel web" do --diagnostico: interruptores, porta e a conferência do processo (só lê)."""
+    cfg = ident.sync_cfg()
+    on = ac.get("web", "enabled") is True
+    port = ac.get("web", "port", WEB_DEFAULTS["port"])
+    state = ("DESLIGADO (sync.web_proxy)" if not cfg.get("web_proxy", True) else
+             "ligado pela central" if on else "desligado pela central (agent_config web.enabled)")
+    why = web_target_check(port) if web_port_ok(port) else "porta proibida"
+    out("Túnel web (C2 Manager Web): %s | alvo 127.0.0.1:%s | nginx conferido: %s" % (
+        state, port, "sim" if not why else "NÃO (%s)" % why))
+# ---- fim 2.32 túnel web ----
 
 
 # --------------------------------------------------------------------------
@@ -21681,6 +22774,9 @@ class AgentCrypto:
                    "acfg_esig": {k: v for k, v in (d.get("acfg_esig") or {}).items()
                                  if k in ("default", "server") and isinstance(v, str)}
                    if isinstance(d.get("acfg_esig"), dict) else {}}
+        sl = d.get("sess_lock")
+        if isinstance(sl, dict) and isinstance(sl.get("on"), bool) and is_int(sl.get("ts")):
+            self.st["sess_lock"] = {"on": sl["on"], "ts": sl["ts"]}
 
     def say(self, s):
         if self.out:
@@ -21777,6 +22873,27 @@ class AgentCrypto:
             if esig is not None:
                 ce[key] = esig
             self.save()
+
+    # ---- 2.33 (Sentinela I1): trava local do pedido de sessão SQL assinado ----
+    def sess_lock_on(self):
+        """True depois de um agent_config assinado com sql.sess_esig = true, até um assinado MAIS NOVO dizer false
+        (documento ausente, recusado ou sem a chave não desliga). A assinatura vira obrigatória no código na 2.34."""
+        return bool((self.st.get("sess_lock") or {}).get("on"))
+
+    def sess_lock_see(self, ts, val):
+        """Documento assinado e aceito (ts) com sql.sess_esig = val (None = sem a chave: nada muda)."""
+        if not isinstance(val, bool) or not is_int(ts):
+            return
+        cur = self.st.get("sess_lock") or {"on": False, "ts": 0}
+        if val and (not cur["on"] or ts > cur["ts"]):
+            self.st["sess_lock"] = {"on": True, "ts": max(ts, cur["ts"])}
+        elif not val and cur["on"] and ts > cur["ts"]:
+            self.st["sess_lock"] = {"on": False, "ts": ts}
+        else:
+            return
+        self.save()
+        self.say("Editor SQL: pedido de sessão assinado %s (agent_config assinado de %d)" % (
+            "obrigatório (trava local ligada)" if val else "volta a ser opcional (trava local desligada)", ts))
 
     # ---- segredos ----
     def register(self, src):
@@ -22221,6 +23338,11 @@ MESH_FLAP_S = 120                       # s: start que deu certo e caiu antes di
 MESH_STEPS = ("iniciar", "reiniciar", "matar_orfao", "reinstalar")
 MESH_HALT_CODES = ("bloqueado", "sem_permissao", "sem_suporte", "chave_ausente", "assinatura", "download")
 MESH_DLLS = {}                          # testes: {"kernel32": falsa, "iphlpapi": falsa}
+# 2.33 (incidente Cescom-Windows: 255 MeshAgent.exe travados, vazamento de GDI numa sessão KVM): vigia dos processos
+# do executável fixo, fora do limite de MESH_REC_HOUR/DAY; nunca o processo do serviço
+MESH_PROCS_MAX = 5                      # acima disto, filhos do serviço mais velhos que MESH_CHILD_MAX_S são terminados
+MESH_CHILD_MAX_S = 600                  # s: idade do filho (que não é o da sessão atual = o mais novo) para terminar
+MESH_PROCS_ALERT = 20                   # acima disto: recovery.alerta = true (a central avisa)
 
 
 def mesh_ctl_canon(sid, d):
@@ -22395,6 +23517,175 @@ def mesh_kill(pid, path):
         if fd is not None:
             os.close(fd)
     return ""
+
+
+def mesh_family(pids):
+    """2.33: {pid: {"ppid", "age" (s), "sess", "name"}} dos processos pids e de todos os que a foto traz (Windows: a
+    foto inteira do NtQuerySystemInformation(5), CreateTime; Linux: /proc/<pid>/stat dos pids e dos pais, starttime).
+    Só lê (sem processo novo, sem OpenProcess). Sem foto = {}."""
+    out = {}
+    if IS_WINDOWS:
+        photo = win_procs(source())
+        now = time.time() * 1e7 + WIN_EPOCH_100NS
+        for e in photo or ():
+            out[e["pid"]] = {"ppid": e["ppid"], "age": max(0.0, (now - e["create"]) / 1e7) if e["create"] else 1e12,
+                             "sess": e["session"], "name": e["name"]}
+        return out
+    try:
+        up = float(read_text(os.path.join(PROC, "uptime"), 200).split()[0])
+    except (ValueError, IndexError):
+        return out
+    tck = diag_clk_tck()
+    todo = list(pids)
+    while todo and len(out) < 4 * len(pids) + 64:
+        pid = todo.pop()
+        if pid in out or pid <= 0:
+            continue
+        st = diag_proc_stat(pid)
+        if st is None:
+            continue
+        out[pid] = {"ppid": st[2], "age": max(0.0, up - st[4] / float(tck)), "sess": st[5], "name": st[0]}
+        todo.append(st[2])
+    return out
+
+
+def win_service_pid(name, advapi=None):
+    """PID do serviço pelo SCM (QueryServiceStatusEx, SERVICE_STATUS_PROCESS.dwProcessId) ou None (Sentinela B1)."""
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    if advapi is None:
+        return None
+    try:
+        for f in ("OpenSCManagerW", "OpenServiceW"):
+            with contextlib.suppress(AttributeError, TypeError):
+                getattr(advapi, f).restype = ctypes.c_void_p
+        scm = advapi.OpenSCManagerW(None, None, 0x0001)              # SC_MANAGER_CONNECT
+        if not scm:
+            return None
+        try:
+            svc = advapi.OpenServiceW(ctypes.c_void_p(scm), ctypes.c_wchar_p(name), 0x0004)   # SERVICE_QUERY_STATUS
+            if not svc:
+                return None
+            try:
+                buf, need = ctypes.create_string_buffer(36), ctypes.c_uint32(0)
+                if not advapi.QueryServiceStatusEx(ctypes.c_void_p(svc), 0, buf, 36, ctypes.byref(need)):
+                    return None
+                pid = struct.unpack_from("<I", buf.raw, 28)[0]
+                return pid if pid > 0 else None
+            finally:
+                advapi.CloseServiceHandle(ctypes.c_void_p(svc))
+        finally:
+            advapi.CloseServiceHandle(ctypes.c_void_p(scm))
+    except (AttributeError, OSError, ValueError, TypeError, struct.error):
+        return None
+
+
+def win_proc_user_sid(pid, k32=None, advapi=None):
+    """SID (texto) do usuário do token do processo ou None (OpenProcess/OpenProcessToken negados)."""
+    k32 = k32 if k32 is not None else mesh_dll("kernel32")
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    if k32 is None or advapi is None:
+        return None
+    try:
+        with contextlib.suppress(AttributeError, TypeError):
+            k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, pid)                     # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        tok = ctypes.c_void_p()
+        try:
+            if not advapi.OpenProcessToken(ctypes.c_void_p(h), 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
+                return None
+            try:
+                buf, need = ctypes.create_string_buffer(256), ctypes.c_uint32(0)
+                if not advapi.GetTokenInformation(tok, 1, buf, 256, ctypes.byref(need)):     # TokenUser
+                    return None
+                txt = ctypes.c_wchar_p()
+                if not advapi.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(buf).value, ctypes.byref(txt)):
+                    return None
+                v = txt.value
+                k32.LocalFree(txt)
+                return v
+            finally:
+                k32.CloseHandle(tok)
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def mesh_proc_privileged(pid):
+    """True = processo de root (todos os uids de /proc/<pid>/status = 0; o dono de /proc/<pid> não serve: processo
+    não-dumpable aparece como root) ou SYSTEM (token S-1-5-18); False = de outro usuário; None = não leu."""
+    if IS_WINDOWS:
+        sid = win_proc_user_sid(pid)
+        return None if sid is None else sid == "S-1-5-18"
+    for line in read_text(os.path.join(PROC, str(pid), "status"), 4096).splitlines():
+        if line.startswith("Uid:"):
+            ids = line.split()[1:]
+            return bool(ids) and all(x == "0" for x in ids)
+    return None
+
+
+def mesh_cgroup_unit(pid):
+    """Nome da unidade systemd (.service) do cgroup do processo ('' = nenhuma / não leu)."""
+    for line in read_text(os.path.join(PROC, str(pid), "cgroup"), 8192).splitlines():
+        path = line.split(":", 2)[-1] if line.count(":") >= 2 else ""
+        if line.startswith("0::") or ":name=systemd:" in line:
+            base = path.rstrip("/").rsplit("/", 1)[-1]
+            if base.endswith(".service"):
+                return base
+    return ""
+
+
+def mesh_service_pid(service, pids, fam=None):
+    """PID do processo principal do serviço do MeshAgent pela fonte autoritativa (Sentinela B1), nunca pelo "topo mais
+    novo": Windows = SCM (QueryServiceStatusEx); Linux = o único dos pids no cgroup <service>.service com pai 1 e de
+    root (só lê /proc) e, sem isso, systemctl show -p MainPID. None = não identificado (nada é terminado)."""
+    if IS_WINDOWS:
+        return win_service_pid(service)
+    fam = fam or {}
+    unit = service + ".service"
+    hit = [p for p in pids if mesh_cgroup_unit(p) == unit and (fam.get(p) or {}).get("ppid") == 1
+           and mesh_proc_privileged(p) is True]
+    if len(hit) == 1:
+        return hit[0]
+    rc, out = mesh_exec([SYSTEMCTL, "show", "-p", "MainPID", unit], timeout=30)
+    m = re.search(r"^MainPID=(\d+)\s*$", out or "", re.M) if rc == 0 else None
+    return int(m.group(1)) if m and int(m.group(1)) > 0 else None
+
+
+def mesh_excess_plan(fam, ms, svc):
+    """2.33: (pid do serviço ou None, [(pid, motivo)] a terminar) entre os processos ms do executável fixo (só os de
+    root/SYSTEM: proc_guard já tirou os de outro usuário). svc = o processo do serviço pela fonte autoritativa
+    (mesh_service_pid: SCM/MainPID/cgroup; Sentinela B1). Órfão = processo cuja linha de pais (entre os MeshAgent, pai
+    vivo e mais velho que o filho: sem reuso de PID) não chega ao serviço. Com mais de MESH_PROCS_MAX no total, também
+    os filhos/netos do serviço com mais de MESH_CHILD_MAX_S, menos o mais novo (o da sessão atual). Serviço não
+    identificado ou fora de ms = nada (a escada da recuperação cuida)."""
+    ms = {p for p in ms if p in fam}
+    if svc is None or svc not in ms:
+        return None, []
+
+    def parent(c):
+        pp = fam[c]["ppid"]
+        q = fam.get(pp)
+        return pp if q is not None and pp != c and q["age"] >= fam[c]["age"] else None
+
+    kill, kids = [], []
+    for p in sorted(ms):
+        if p == svc:
+            continue
+        q, seen = p, 0
+        while q in ms and q != svc and seen < 64:
+            q, seen = parent(q), seen + 1
+        if q == svc:
+            kids.append(p)
+        else:
+            kill.append((p, "orfao"))
+    if len(ms) > MESH_PROCS_MAX and kids:
+        newest = min(kids, key=lambda p: (fam[p]["age"], -p))
+        kill += [(p, "antigo") for p in sorted(kids, key=lambda p: -fam[p]["age"])
+                 if p != newest and fam[p]["age"] > MESH_CHILD_MAX_S]
+    return svc, kill
 
 
 def win_tcp_table(ip, af):
@@ -22601,6 +23892,7 @@ class MeshKeeper:
         self.confirm_at = 0.0                 # v2.25: ciclo extra depois de instalar (confirma o nodeid)
         self.clock = time.time                # 2.30: relógio do keepalive/backoff (testes trocam)
         self.nocon_since = 0.0                # 2.30: desde quando o MeshAgent roda sem conexão TCP (0 = conectado)
+        self.proc_other = []                  # 2.33 (B1): MeshAgent de outro usuário já registrados (log só na mudança)
         self.next_full = 0.0                  # 2.30: próximo ciclo completo (entre eles, só watch() local)
         self.ctl_res = {}                     # 2.30: resultado de cada ordem mesh_ctl (reenvio se o PATCH falhou)
         self.rec_log = []                     # 2.30: passos da recuperação deste ciclo ("passo=resultado")
@@ -23167,7 +24459,10 @@ class MeshKeeper:
         loc = MeshLocal()
         if not loc.os or loc.unsupported():
             return
-        pids = [pid for pid, _ in loc.procs(self.tmp, exe_only=True)]   # sem processo novo (só /proc ou APIs)
+        procs = loc.procs(self.tmp, exe_only=True)        # sem processo novo (só /proc ou APIs)
+        if len(procs) > 1:
+            procs = self.proc_guard(procs)
+        pids = [pid for pid, _ in procs]
         if want and pids:
             n = self.conn_check(loc)
             if n is None or n > 0 or self.clock() - self.nocon_since < MESH_STUCK_S:
@@ -23180,6 +24475,53 @@ class MeshKeeper:
                 self.wake_ev.set()
         elif pids and (self.st["central_stop"] or (on and self.on_demand())):
             self.wake_ev.set()                            # passou do prazo / parado pela central: para (SNT-MSD-01)
+
+    def proc_guard(self, procs):
+        """2.33: termina (mesh_kill, pelo caminho real da imagem) os MeshAgent órfãos e, com mais de MESH_PROCS_MAX,
+        os filhos antigos (mesh_excess_plan); nunca o processo do serviço. Fora do limite de 3/h da recuperação.
+        Registro no log e em mesh_status.recovery (motivo excesso_processos, quantos, pids, total; alerta com mais de
+        MESH_PROCS_ALERT) e o ciclo é acordado para publicar. -> processos que sobraram."""
+        fam = mesh_family([p for p, _ in procs])
+        priv = {p for p, _ in procs if mesh_proc_privileged(p) is True}
+        other = sorted(p for p, _ in procs if p not in priv)
+        if other != self.proc_other:                      # Sentinela B1: de outro usuário = só registra (nunca mata)
+            self.proc_other = other
+            if other:
+                self.say("Acesso remoto: %d processo(s) do MeshAgent de outro usuário ignorados (%s)" % (
+                    len(other), ",".join(map(str, other[:10]))))
+        svc, kill = mesh_excess_plan(fam, priv, mesh_service_pid(MeshLocal().service, sorted(priv), fam))
+        if not kill:
+            return procs
+        paths, done, fails = dict(procs), [], []
+        for pid, why in kill:
+            e = mesh_kill(pid, paths[pid])
+            self.say_kill(pid, paths[pid], e if e is None or e else "terminado (%s)" % why)
+            if e == "":
+                done.append(pid)
+            elif e:
+                fails.append(pid)
+        total = len(priv)
+        ids = ""
+        for i, p in enumerate(done):
+            nxt = (ids + "," if ids else "") + str(p)
+            if len(nxt) > 190:
+                ids += "+%d" % (len(done) - i)
+                break
+            ids = nxt
+        hour, day = self.rec_count()
+        res = "excesso_processos: %d de %d terminados (serviço %d)%s" % (
+            len(done), total, svc, "; %d recusados" % len(fails) if fails else "")
+        self.st["rec_last"] = {"passo": "-", "resultado": clip(res, 120), "at": int(self.clock() * 1000),
+                               "origem": "auto", "esgotada": False, "hora": hour, "dia": day,
+                               "motivo": "excesso_processos", "quantos": len(done), "total": total, "pids": ids,
+                               "alerta": total > MESH_PROCS_ALERT}
+        self.rec_log.append("excesso_processos=%d/%d" % (len(done), total))
+        self.say("Acesso remoto: %s%s" % (res, " — ALERTA: %d processos do MeshAgent" % total
+                                            if total > MESH_PROCS_ALERT else ""))
+        self.save()
+        self.wake_ev.set()                                # o ciclo publica mesh_status (recovery) já
+        gone = set(done)
+        return [(p, x) for p, x in procs if p not in gone]
 
     # ---- 2.30: ordens c2-mesh-ctl-v1 ----
     def ctl_check(self, d, on, key, now_ms):
@@ -23479,8 +24821,8 @@ class MeshKeeper:
                       "keep_until": self.st["keep_until"]}
         rl = self.st["rec_last"]
         if isinstance(rl, dict):
-            doc["recovery"] = {k: rl[k] for k in ("passo", "resultado", "at", "origem", "esgotada", "hora", "dia")
-                               if k in rl}
+            doc["recovery"] = {k: rl[k] for k in ("passo", "resultado", "at", "origem", "esgotada", "hora", "dia",
+                                                  "motivo", "quantos", "total", "pids", "alerta") if k in rl}
         now_ms = int(time.time() * 1000)
         if doc["state"] != self.st["state"] or not self.st["changed_at"]:
             self.st.update(state=doc["state"], changed_at=now_ms)
@@ -27159,9 +28501,11 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
     except OSError as e:
         out("Banco local (%s:%s): porta fechada ou inacessível (%s)" % (d["host"], d["port"], e))
     run_sql_diagnostics(ident, cfg, ac, out)
+    web_report(ident, ac, out)
     order_stats_report(ident, out)
     mesh_report(ident, out)
     svc_report(ident, out)
+    mw_report(ident, out)
     if IS_WINDOWS:
         sysdir = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
         out("Windows: Universal C Runtime (%s): %s" % (UCRT_DLL, "presente" if any(os.path.exists(os.path.join(sysdir, f)) for f in ("ucrtbase.dll", UCRT_DLL))
@@ -27502,6 +28846,7 @@ def main():
             mon.mesh = MeshKeeper(cloud, out=mon.say, ready=lambda: sync.last_hb > 0)   # MeshAgent (v2.24)
             mon.svc = ServiceKeeper(cloud, out=mon.say, ready=lambda: sync.last_hb > 0,
                                     busy=lambda: svc_mon_busy(mon))   # serviços/reinício com Autorizo (v2.28)
+            mon.mw = MwKeeper(cloud, db=mon.db, out=mon.say, ready=lambda: sync.last_hb > 0)   # Manager Web (2.32)
             # filas ERP (v2.18): uma leitura por janela, com a configuração do DbAgent e os limites da central
             mon.queues = cloud.queues = QueueReader(mon.db, mon.next_boundary, cloud.acfg, out=mon.say,
                                                     path=os.path.join(cloud.dir, QUEUE_SEEN_FILE))
@@ -27516,6 +28861,7 @@ def main():
         sync.updater, sync.db, sync.files = mon.updater, mon.db, mon.files   # avisos da central (signals/<sid>)
         sync.mesh = mon.mesh
         sync.svc = mon.svc
+        sync.mw = mon.mw
         sync.on_restart = lambda: mon.updater.request_restart("Coleta alterada pela central")
         sync.on_rename = lambda: mon.say("Renomeado pela central: empresa %s, servidor %s" % (
             ident.company or "-", ident.name or "-"))
@@ -27563,6 +28909,8 @@ def main():
             print("Acesso remoto (MeshCentral): %s." % ("conforme a central (geral e por servidor)"
                                                       if ident.sync_cfg()["remote_access"]
                                                       else "DESLIGADO (sync.remote_access)"))
+        if mon.mw is not None:
+            mon.mw.start()
         if mon.svc is not None:
             mon.svc.start()
             print("Controle de serviços (Autorizo da central): %s." % (
@@ -28525,8 +29873,8 @@ class ServiceKeeper:
             for aid in sorted(reqs):
                 if self.stop_ev.is_set():
                     break
-                if isinstance(reqs[aid], dict) and reqs[aid].get("tipo") == "mesh_ctl":
-                    continue                              # 2.30: ordem do Mesh (c2-mesh-ctl-v1) é do MeshKeeper
+                if isinstance(reqs[aid], dict) and reqs[aid].get("tipo") in ("mesh_ctl", "mw_install"):
+                    continue                              # 2.30/2.32: ordens do Mesh e do Manager Web têm dono próprio
                 if SVC_AID_RE.match(aid):
                     self.handle(aid, reqs[aid], key)
         self.prune()
@@ -28963,6 +30311,1408 @@ def svc_report(ident, out=print):
         len(seen) if isinstance(seen, dict) else 0, os.path.join(ident.base, SVC_AUDIT_FILE)))
 
 
+# --------------------------------------------------------------------------
+# 2.32 C2 Manager Web: instalação, atualização, reinstalação, verificação, desativação e volta de versão pela central
+# (MwKeeper, thread 'manager-web'; docs/PROPOSTA_MANAGER_WEB.md §15/§16/§17). Padrão do MeshKeeper/ServiceKeeper:
+# ordem c2-mw-install-v1 (tipo "mw_install") em action_requests/{sid}/{aid}, esig da chave de ordens, nonce de uso
+# único (guardado com fsync antes de agir), expires_at ≤ ts + 15 min. Dupla conferência do pacote: a ordem (esig) diz
+# QUAL pacote (sha256 + tamanho por passo) e o manifesto manifesto-manager-web.json (c2-mw-manifest-v1, linha c2sig da
+# chave de release da mestra) diz que ele é da C2; SHA-256 e tamanho conferidos no arquivo baixado ANTES de extrair, e
+# a extração lê o mesmo descritor. Downloads só https dos hosts de MW_HOSTS (Storage privado da central), sem
+# redirecionamento para fora da lista. Staging 0700 (Windows: ACL SYSTEM + Administradores) em SYNC_DIR/mw_tmp/<aid>.
+# O instalador do pacote roda sem shell, com os parâmetros pelo AMBIENTE (MW_INST = interface do deploy/README.md do
+# Manager; verify/remove/rollback pelo instalador guardado em atual/); as chaves do legado chegam seladas para o
+# agente (seal_to v2, aad mw:<sid>:<aid>:chaves) e viram um chaves.env 0600 apagado no finally.
+# Toda saída passa por mw_scrub antes de action_status/mw_logs. Interface com IP público = não abre a LAN (loopback,
+# mw_status.error ip_publico). Anti-rollback pela versão de 4 dígitos (N.N.N.N): update só em degraus +1 (todos na
+# mesma ordem, aplicados em sequência), a mesma só com reinstall, menor só pelo rollback para uma release guardada.
+# --------------------------------------------------------------------------
+MW_TAG = "c2-mw-install-v1"
+MW_MANIFEST_NAME = "manifesto-manager-web.json"     # nome da mensagem c2-release-v1 (não vale por outro arquivo)
+MW_MANIFEST_FMT = "c2-mw-manifest-v1"
+MW_KEY_PREFIX = "c2rel-m-"                          # só a chave de release derivada da senha mestra (Sentinela §16)
+MW_HOSTS = ("firebasestorage.googleapis.com", "storage.googleapis.com")   # Storage privado da central (só https)
+MW_ACTIONS = ("install", "update", "reinstall", "rollback", "verify", "remove")
+MW_DOWNLOAD = ("install", "update", "reinstall")    # ações que baixam pacote (com passos)
+MW_PLATFORMS = ("linux-x86_64", "linux-aarch64", "windows-x64")
+MW_BINDS = ("loopback", "lan")
+MW_TTL = 15 * 60 * 1000             # ms: expires_at ≤ ts + isto (o download pode esperar a fila)
+MW_SKEW = 5 * 60 * 1000             # ms: ts aceito até isto à frente do relógio do Firebase
+MW_NONCE_KEEP = 3600 * 1000         # ms depois do expires_at em que o nonce ainda é guardado
+MW_RES_KEEP = 8 * 86400             # s em que o resultado de cada aid fica guardado (reenvio se o PATCH falhou)
+MW_VER_RE = re.compile(r"^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){3}$")    # versão de liberação N.N.N.N
+MW_BUILD_RE = re.compile(r"^[0-9]{12}-[0-9a-f]{7,40}$")                      # AAAAMMDDhhmm-<sha>
+MW_SEAL_RE = re.compile(r"^v2\.[A-Za-z0-9_-]{151,3000}$")
+MW_STEPS_MAX = 20                   # degraus numa ordem de update
+MW_PKG_MAX = 400 << 20              # bytes: pacote baixado
+MW_EXTRACT_MAX = 400 << 20          # bytes: soma dos membros extraídos
+MW_MEMBERS_MAX = 20000
+MW_MANIFEST_MAX = 64 << 10
+MW_URL_MAX = 2000
+MW_SPACE_MIN = 1 << 30              # bytes livres exigidos na staging e na pasta de instalação
+MW_RUN_TIMEOUT = 1800               # s: prazo do instalador
+MW_DL_TIMEOUT = 60                  # s sem resposta do Storage
+MW_HTTP_TIMEOUT = 3                 # s: GET 127.0.0.1:<porta>/versao.txt (responde)
+MW_CHECK = 3600                     # s entre leituras de garantia (o aviso signals/{sid}/mw_at antecipa)
+MW_RETRY = 300
+MW_FIRST_WAIT = 600                 # s esperando o 1º heartbeat
+MW_STATUS_EVERY = 6 * 3600          # s: mw_status sem mudança
+MW_OUT_MAX = 2000                   # caracteres de saida em action_status (regras)
+MW_LOG_LINES = 40                   # últimas linhas do log em mw_logs e no erro
+MW_LOG_MAX = 4000                   # caracteres de mw_logs/{sid}/{aid}/linhas
+MW_LOG_KEEP = 30 * 86400            # s: logs locais em SYNC_DIR/mw_logs
+MW_ANTERIORES_MAX = 5
+MW_PORTS_DENY = (22, 3389, 5432, 5985, 5986)        # §14: SSH, RDP, PostgreSQL, WinRM (+ db_config.port)
+MW_FILE = "mw.json"                 # SYNC_DIR/mw.json: nonces, resultados, versões instaladas pelo agente
+MW_TMP = "mw_tmp"                   # SYNC_DIR/mw_tmp/<aid>: staging (apagada no fim)
+MW_LOGS = "mw_logs"                 # SYNC_DIR/mw_logs/<aid>.log: saída filtrada do instalador
+MW_LINUX_DIR = "/opt/c2manager"
+MW_WIN_DIR = "C:\\c2manager"
+MW_LINUX_CONF = "/etc/c2manager/instalacao.env"
+MW_REFUSE = ("assinatura", "formato", "chave_ausente", "vencido", "repetido", "desligado", "sem_suporte",
+             "plataforma", "versao_antiga", "porta", "sem_permissao", "rollback", "nao_instalado", "ja_instalado")
+MW_STATES = ("ausente", "instalado", "instalando", "erro", "parado", "sem_suporte", "desligado")
+
+# ---- Interface do instalador do Manager (Manager deploy/README.md, "Instalador pela central do C2 Server Monitor",
+# desde o Manager Web 1.0.0.2; mesmas opções, variáveis e códigos nos dois sistemas). Tudo o que o agente sabe do
+# pacote/instalador está só aqui: mudou lá = muda esta tabela + tests/test_manager_web_install.py. ----
+MW_INST = {
+    "raiz": "c2manager",                                   # pasta raiz única do pacote (tar.gz/zip)
+    # instalador na raiz do pacote; a release ativa guarda o seu em /opt/c2manager/atual/instalar.sh e
+    # C:\c2manager\atual\instalar.cmd (o .cmd chama o instalar.ps1 ao lado), usado no verify/remove/rollback
+    "instalador_linux": ("instalar.sh",),
+    "instalador_windows": ("instalar.cmd",),
+    "instalador_windows_ps1": ("instalar.ps1",),         # chamado pelo .cmd: conferido (dono/DACL) e com SHA-256 guardado
+    # opção por ação (instalar/atualizar/reinstalar = sem opção; o pacote traz VERSAO e BUILD)
+    "opcoes_linux": {"verify": ("--verificar",), "remove": ("--remover",), "rollback": ("--voltar",)},
+    "opcoes_windows": {"verify": ("-Verificar",), "remove": ("-Remover",), "rollback": ("-Voltar",)},
+    # variáveis (precedência no instalador: ambiente > instalacao.env do servidor > chaves.env > padrão). O agente
+    # envia só as da ordem; C2_PGBIN, C2_AUTH_SENHA, C2_REDE, C2_PORTA_CENTRAL, C2_SOBRESCREVER e C2_TLS_* ficam com o
+    # instalacao.env do servidor ou o padrão do instalador (nunca sobrescreve a configuração local).
+    "env_porta": "C2_HTTP_PORT",                           # porta do bloco dos usuários (padrão 80)
+    "env_bind": "C2_BIND",                                 # lan | loopback
+    "env_chaves": "C2_CHAVES_ARQ",                         # chaves.env 0600 fora do pacote (apagado no fim)
+    "env_pghost": "C2_PGHOST", "env_pgport": "C2_PGPORT", "env_pgdatabase": "C2_PGDATABASE",
+    "env_pguser": "C2_PGUSER", "env_pgpassword": "C2_PGPASSWORD",   # só Windows (credencial do db_config)
+    "env_porta_central": "C2_PORTA_CENTRAL",               # só lida do instalacao.env (alvo do túnel, 127.0.0.1)
+    "env_nao_enviadas": ("C2_PGBIN", "C2_AUTH_SENHA", "C2_REDE", "C2_SOBRESCREVER", "C2_TLS_CERT", "C2_TLS_KEY",
+                         "C2_HTTPS_PORT"),
+    "porta_central": 8089,                                 # padrão do instalador; a porta da LAN não pode ser ela
+    # código de saída -> error.code de action_status (0 = ok; 3 = instalado e verificado sem abrir a LAN)
+    "codigos": {1: "instalador", 2: "instalador", 4: "ocupado", 10: "sem_chaves", 11: "versao_antiga",
+                12: "migracao", 13: "porta_ocupada", 14: "verificacao", 15: "verificacao", 16: "rollback",
+                17: "sem_credencial"},
+    "codigo_lan_nao_aberta": 3,
+    "arq_versao": "VERSAO",                                # <release>/VERSAO = N.N.N.N
+    "arq_build": "BUILD",                                  # <release>/BUILD = AAAAMMDDhhmm-sha
+    "linha_ok": "OK: C2 Manager Web ",                     # última linha de quem deu certo (instalar, voltar, remover)
+    "linha_lan": "LAN: nao_aberta ",                       # saída 3: "LAN: nao_aberta ip_publico|sem_rede_privada - ..."
+    "linha_erro": re.compile(r"^ERRO\[(\d{1,3})\]: ?(.*)$"),  # "ERRO[n]: <mensagem>"
+    "conf_porta": "C2_HTTP_PORT", "conf_bind": "C2_BIND",  # chaves do instalacao.env
+    "servicos_linux": (("postgrest", "c2manager-postgrest"), ("nginx", "nginx")),
+    "servicos_windows": (("postgrest", "c2manager-postgrest"), ("nginx", "c2manager-nginx")),
+}
+MW_LAN_MOTIVOS = ("ip_publico", "sem_rede_privada")
+MW_ERR_CODE_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")     # mw_status.error.code (igual à regra e ao action_status)
+MW_REL_RE = re.compile(r"^((?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){3})-([0-9]{12}-[0-9a-f]{7,40})$")
+MW_SECRET_KEYS = re.compile(r"(?i)\b([A-Za-z0-9_]*(?:senha|password|passwd|pwd|chave|secret|segredo|token|key)"
+                            r"[A-Za-z0-9_]*)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
+MW_SECRET_URI = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]+):([^\s@/]+)@")
+
+
+class MwError(Exception):
+    """Ordem recusada ou ação que falhou: code = error.code de action_status (PROPOSTA_MANAGER_WEB.md §15.4)."""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---- versões ----
+def mw_ver(v):
+    """'1.0.0.12' -> (1, 0, 0, 12); fora do formato N.N.N.N (sem zeros à esquerda) -> None."""
+    return tuple(int(x) for x in v.split(".")) if isinstance(v, str) and MW_VER_RE.match(v) else None
+
+
+def mw_next(v):
+    """Próxima versão aceita pelo banco (+1 no último campo; api_priv.atualiza_versao_manager_web)."""
+    t = mw_ver(v)
+    return ".".join(str(x) for x in t[:3] + (t[3] + 1,))
+
+
+# ---- ordem ----
+def mw_url_ok(url):
+    """https://<host de MW_HOSTS>[:porta]/..., sem usuário/senha nem fragmento (a consulta leva o token do Storage)."""
+    if not isinstance(url, str) or not 1 <= len(url) <= MW_URL_MAX or any(c in url for c in " \t\r\n"):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        u.port
+    except (ValueError, TypeError):
+        return False
+    return (u.scheme == "https" and not (u.fragment or u.username or u.password)
+            and (u.hostname or "").lower() in MW_HOSTS)
+
+
+def mw_steps(d):
+    """passos da ordem como lista (o RTDB devolve lista ou {"0": ..., "1": ...})."""
+    p = d.get("passos")
+    if p is None:
+        return []
+    if isinstance(p, dict):
+        if not all(isinstance(k, str) and k.isdigit() for k in p) or sorted(int(k) for k in p) != list(range(len(p))):
+            return None
+        p = [p[str(i)] for i in range(len(p))]
+    return p if isinstance(p, list) else None
+
+
+def mw_step_line(p):
+    return "\t".join(["passo", p["versao"], p["build"], p["url"], p["manifesto_url"], p["sha256"], str(p["tamanho"])])
+
+
+def mw_canon(sid, aid, d):
+    """Texto assinado (esig) da ordem c2-mw-install-v1 (uma linha por campo; um passo por linha, campos com TAB)."""
+    lines = [MW_TAG, sid, aid, d["action"], d.get("versao") or "", d.get("build") or "", d["plataforma"],
+             str(d["porta"]), d["bind"], svc_sha(d.get("chaves_seal") or ""), str(d["ts"]), str(d["expires_at"]),
+             d["nonce"], d["by"], d.get("ref") or "", svc_sha(d.get("motivo") or "")]
+    return "\n".join(lines + [mw_step_line(p) for p in (mw_steps(d) or [])])
+
+
+def mw_step_valid(p):
+    return (isinstance(p, dict) and set(p) <= {"versao", "build", "url", "manifesto_url", "sha256", "tamanho"}
+            and mw_ver(p.get("versao")) is not None and isinstance(p.get("build"), str)
+            and MW_BUILD_RE.match(p["build"]) is not None and mw_url_ok(p.get("url"))
+            and mw_url_ok(p.get("manifesto_url")) and isinstance(p.get("sha256"), str)
+            and MESH_SIG_RE.match(p["sha256"]) is not None and mesh_int(p.get("tamanho"))
+            and 1 <= p["tamanho"] <= MW_PKG_MAX)
+
+
+def mw_valid(d):
+    """Ordem no formato do contrato (antes de conferir a assinatura)."""
+    if not (isinstance(d, dict) and d.get("tipo") == "mw_install" and d.get("action") in MW_ACTIONS
+            and d.get("plataforma") in MW_PLATFORMS and mesh_int(d.get("porta")) and 1 <= d["porta"] <= 65535
+            and d.get("bind") in MW_BINDS and mesh_int(d.get("ts")) and d["ts"] >= 1
+            and mesh_int(d.get("expires_at")) and d["ts"] < d["expires_at"] <= d["ts"] + MW_TTL
+            and isinstance(d.get("nonce"), str) and MESH_NONCE_RE.fullmatch(d["nonce"]) is not None
+            and isinstance(d.get("esig"), str) and ESIG_RE.fullmatch(d["esig"]) is not None
+            and svc_text_ok(d.get("by"), 128, False)
+            and (d.get("by_name") is None or svc_text_ok(d["by_name"], 128))
+            and (d.get("motivo") is None or (isinstance(d["motivo"], str) and len(d["motivo"]) <= 500))
+            and (d.get("ref") in (None, "") or (isinstance(d["ref"], str) and SVC_AID_RE.match(d["ref"])))
+            and (d.get("chaves_seal") is None or (isinstance(d["chaves_seal"], str)
+                                                 and MW_SEAL_RE.fullmatch(d["chaves_seal"]) is not None))):
+        return False
+    steps = mw_steps(d)
+    if steps is None:
+        return False
+    act = d["action"]
+    if act in ("verify", "remove"):
+        return not steps and d.get("versao") in (None, "") and d.get("build") in (None, "") \
+            and d.get("chaves_seal") is None
+    if mw_ver(d.get("versao")) is None or not (isinstance(d.get("build"), str) and MW_BUILD_RE.match(d["build"])):
+        return False
+    if act == "rollback":
+        return not steps
+    if not 1 <= len(steps) <= (1 if act == "reinstall" else MW_STEPS_MAX) or not all(mw_step_valid(p) for p in steps):
+        return False
+    for a, b in zip(steps, steps[1:]):                   # degraus: cada passo é o +1 do anterior
+        if b["versao"] != mw_next(a["versao"]):
+            return False
+    return steps[-1]["versao"] == d["versao"] and steps[-1]["build"] == d["build"]
+
+
+# ---- segredos na saída ----
+def mw_scrub(text, secrets=()):
+    """Tira da saída os segredos conhecidos (valores das chaves do legado, senha do banco) e qualquer KEY=valor com
+    nome de segredo (senha/password/chave/secret/token/key) ou senha em URI (postgres://u:senha@)."""
+    text = str(text)
+    for s in sorted({s for s in secrets if isinstance(s, str) and len(s) >= 4}, key=len, reverse=True):
+        text = text.replace(s, "***")
+    text = MW_SECRET_URI.sub(lambda m: m.group(1) + ":***@", text)
+    return MW_SECRET_KEYS.sub(lambda m: m.group(1) + m.group(2) + "***", text)
+
+
+def mw_chaves_parse(text):
+    """chaves.env aberto da ordem: linhas nome=valor, como o deploy/chaves.env do Manager (chave_senha, chave_licenca,
+    chave_instalacao, url_apk_instalacao, email_solicitacao_licenca; no Windows também C2_PGUSER/C2_PGPASSWORD):
+    nome [A-Za-z][A-Za-z0-9_]* (minúsculas como o instalador lê, maiúsculas aceitas), valor sem quebra/controle.
+    -> {nome: valor} (sem duplicados)."""
+    out = {}
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        k, sep, v = line.partition("=")
+        if not sep or not re.match(r"^[A-Za-z][A-Za-z0-9_]{0,63}$", k) or any(ord(c) < 32 or ord(c) == 127 for c in v) \
+                or k in out:
+            raise MwError("sem_chaves", "chaves do legado fora do formato nome=valor")
+        out[k] = v
+    if not any(out.values()):
+        raise MwError("sem_chaves", "chaves do legado vazias")
+    return out
+
+
+# ---- rede ----
+MW_PRIVATE_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")      # só RFC1918 é "rede local" (§16)
+MW_CGNAT = "100.64.0.0/10"
+
+
+def mw_ip_public(ip):
+    """IPv4 fora de RFC1918 (inclusive CGNAT 100.64/10: outros assinantes do provedor, Sentinela B5), menos
+    link-local, loopback e os reservados não roteáveis = público (§16 LAN). Decisão do usuário (2026-11-30): só IPv4
+    público bloqueia a LAN; IPv6 global/Teredo NÃO (o firewall libera só redes IPv4 privadas)."""
+    try:
+        a = ipaddress.ip_address(ip.split("%", 1)[0].split("/", 1)[0])
+    except ValueError:
+        return False
+    if a.version != 4 or a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast:
+        return False
+    if any(a in ipaddress.ip_network(n) for n in MW_PRIVATE_NETS):
+        return False
+    return a.is_global or a in ipaddress.ip_network(MW_CGNAT)
+
+
+def mw_lan_net(addr):
+    """Rede de 'ip/prefixo' só se ela inteira cabe numa faixa RFC1918 (10/8, 172.16/12, 192.168/16; Sentinela B3:
+    máscara larga como 10.1.2.3/7 ou /0 não vale); senão None."""
+    try:
+        n = ipaddress.ip_interface(addr.split("%", 1)[0]).network
+    except ValueError:
+        return None
+    if n.version != 4:
+        return None
+    for f in MW_PRIVATE_NETS:
+        f = ipaddress.ip_network(f)
+        if n.prefixlen >= f.prefixlen and n.subnet_of(f):
+            return n
+    return None
+
+
+def mw_local_addrs():
+    """'ip/prefixo' (ou só 'ip') das interfaces (Linux: ip -o addr; Windows: Get-NetIPAddress). Falha = lista vazia."""
+    if IS_WINDOWS:
+        rc, out = mesh_exec(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                             "Get-NetIPAddress | ForEach-Object { $_.IPAddress + '/' + $_.PrefixLength }"], timeout=30)
+        return [l.strip() for l in out.splitlines() if l.strip()] if rc == 0 else []
+    rc, out = mesh_exec([svc_tool("ip") or "ip", "-o", "addr", "show"], timeout=15)
+    if rc != 0:
+        return []
+    return [m.group(1) for m in re.finditer(r"\binet6?\s+([0-9A-Fa-f:.]+/\d+)", out)]
+
+
+def mw_local_ips():
+    return [a.split("/", 1)[0] for a in mw_local_addrs()]
+
+
+def mw_public_ips():
+    return sorted({ip for ip in mw_local_ips() if mw_ip_public(ip)})
+
+
+def mw_lan_nets():
+    """(redes RFC1918 das interfaces, leu alguma interface?) — sem leitura o instalador decide (como antes)."""
+    addrs = mw_local_addrs()
+    return sorted({str(n) for n in (mw_lan_net(a) for a in addrs if "/" in a) if n is not None}), bool(addrs)
+
+
+class MwRedirect(HttpsOnlyRedirect):
+    """Redirecionamento só para https e só para um host de MW_HOSTS (Sentinela §16)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not mw_url_ok(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "redirecionamento para fora de MW_HOSTS recusado",
+                                         headers, fp)
+        return HttpsOnlyRedirect.redirect_request(self, req, fp, code, msg, headers, newurl)
+
+
+def mw_opener():
+    return urllib.request.build_opener(MwRedirect, urllib.request.HTTPSHandler(context=sql_relay_ctx()))
+
+
+def mw_get(url, limit, path=None, size=None, progress=None, stop=None):
+    """GET https de MW_HOSTS. path=None: devolve os bytes (≤ limit). path: grava em path (retoma um .part menor com
+    Range; 200 = recomeça), até size bytes, progress(pct) a cada 25%. MwError('download') com o motivo, sem a URL
+    (que leva o token do Storage)."""
+    if not mw_url_ok(url):
+        raise MwError("download", "URL fora de MW_HOSTS")
+    have = 0
+    if path is not None:
+        with contextlib.suppress(OSError):
+            have = os.path.getsize(path)
+        if size is not None and have >= size:
+            have = 0
+    headers = {"User-Agent": "usage-monitor/" + VERSION}
+    if have:
+        headers["Range"] = "bytes=%d-" % have
+    try:
+        with mw_opener().open(urllib.request.Request(url, headers=headers), timeout=MW_DL_TIMEOUT) as r:
+            if path is None:
+                data = r.read(limit + 1)
+                if len(data) > limit:
+                    raise MwError("download", "resposta maior que %d KB" % (limit >> 10))
+                return data
+            if have and getattr(r, "status", 200) != 206:
+                have = 0
+            mark = [25, 50, 75]
+            with open(path, "ab" if have else "wb") as f:
+                n = have
+                while True:
+                    if stop is not None and stop.is_set():
+                        raise MwError("download", "agente parando")
+                    b = r.read(FILE_CHUNK)
+                    if not b:
+                        break
+                    n += len(b)
+                    if n > (size if size is not None else limit):
+                        raise MwError("download", "pacote maior que o tamanho da ordem")
+                    f.write(b)
+                    done = [m for m in mark if size and n * 100 // size >= m]
+                    if done and progress is not None:
+                        del mark[:len(done)]
+                        progress(done[-1])
+            return n
+    except urllib.error.HTTPError as e:
+        raise MwError("download", "Storage respondeu HTTP %d" % e.code)
+    except ssl.SSLError as e:
+        raise MwError("download", "TLS: %s" % sql_tls_reason(e))
+    except (urllib.error.URLError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ssl.SSLError):
+            reason = "TLS: " + sql_tls_reason(reason)
+        raise MwError("download", "sem conexão com o Storage (%s)" % clip(str(reason), 200))
+
+
+# ---- manifesto ----
+def mw_manifest(data, d, step, keys=None):
+    """Confere o manifesto baixado (release_verify, chave da mestra) e devolve o JSON. Exige versão/build da ordem e o
+    sha256/tamanho do pacote da plataforma iguais aos do passo."""
+    try:
+        rel = release_verify(MW_MANIFEST_NAME, data, keys=keys)
+    except ReleaseError as e:
+        raise MwError("manifesto", "manifesto não confere (%s: %s)" % (e.code, e))
+    if not rel["keyid"].startswith(MW_KEY_PREFIX):
+        raise MwError("manifesto", "manifesto assinado com a chave %s (exigida a de release da mestra)" % rel["keyid"])
+    try:
+        m = json.loads(rel["body"].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise MwError("manifesto", "manifesto não é JSON")
+    pk = (m.get("pacotes") or {}).get(d["plataforma"]) if isinstance(m, dict) else None
+    if not (isinstance(m, dict) and m.get("formato") == MW_MANIFEST_FMT and isinstance(pk, dict)):
+        raise MwError("manifesto", "manifesto fora do formato %s ou sem pacote %s" % (MW_MANIFEST_FMT, d["plataforma"]))
+    if m.get("versao") != step["versao"] or rel["version"] != step["versao"] or m.get("build") != step["build"]:
+        raise MwError("manifesto", "manifesto de outra versão (%s %s; ordem %s %s)" % (
+            clip(str(m.get("versao")), 20), clip(str(m.get("build")), 40), step["versao"], step["build"]))
+    if pk.get("sha256") != step["sha256"] or pk.get("tamanho") != step["tamanho"]:
+        raise MwError("manifesto", "sha256/tamanho do manifesto diferentes dos da ordem")
+    if version_tuple(str(m.get("min_agente") or "0")) > version_tuple(VERSION):
+        raise MwError("manifesto", "pacote exige o agente %s" % clip(str(m.get("min_agente")), 20))
+    return m
+
+
+# ---- extração segura ----
+def mw_member_path(name, root):
+    """Nome do membro -> partes relativas seguras (dentro de root/), ou MwError('extrair')."""
+    n = name.replace("\\", "/")
+    if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or "\0" in n:
+        raise MwError("extrair", "caminho absoluto no pacote: %s" % clip(name, 120))
+    parts = [p for p in n.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise MwError("extrair", "caminho com '..' no pacote: %s" % clip(name, 120))
+    if parts[0] != root:
+        raise MwError("extrair", "membro fora de %s/: %s" % (root, clip(name, 120)))
+    if any(p.lower() == "chaves.env" for p in parts):
+        raise MwError("extrair", "pacote com chaves.env (empacotar com --sem-chaves)")
+    if any(any(ord(c) < 32 for c in p) or (IS_WINDOWS and re.search(r'[<>:"|?*]', p)) for p in parts):
+        raise MwError("extrair", "nome inválido no pacote: %s" % clip(repr(name), 120))
+    return parts
+
+
+def mw_write_member(dest, parts, src, mode, budget):
+    """Cria o arquivo (O_EXCL, sem seguir link) com o modo limpo (sem setuid/setgid/sticky; executável mantido)."""
+    path = os.path.join(dest, *parts)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    clean = 0o755 if mode & 0o111 else 0o644
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            while True:
+                b = src.read(FILE_CHUNK)
+                if not b:
+                    break
+                budget[0] -= len(b)
+                if budget[0] < 0:
+                    raise MwError("extrair", "pacote extraído maior que %d MB" % (MW_EXTRACT_MAX >> 20))
+                f.write(b)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    mw_own(path, clean)
+
+
+def mw_own(path, mode):
+    """Modo limpo e dono root (Linux rodando como root); no Windows a pasta já é só SYSTEM + Administradores."""
+    if IS_WINDOWS:
+        return
+    os.chmod(path, mode)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chown(path, 0, 0)
+
+
+def mw_extract(f, dest, windows=None):
+    """Extrai o pacote aberto em f (tar.gz no Linux, zip no Windows) em dest: só arquivos regulares e pastas, sob a
+    raiz MW_INST['raiz']/; recusa absoluto, '..', link simbólico, hardlink, dispositivo, chaves.env; ≤ MW_MEMBERS_MAX
+    membros e ≤ MW_EXTRACT_MAX bytes. -> pasta raiz extraída."""
+    windows = IS_WINDOWS if windows is None else windows
+    root = MW_INST["raiz"]
+    budget = [MW_EXTRACT_MAX]
+    seen = set()
+    f.seek(0)
+    try:
+        if windows:
+            with zipfile.ZipFile(f) as z:
+                infos = z.infolist()
+                if len(infos) > MW_MEMBERS_MAX:
+                    raise MwError("extrair", "pacote com mais de %d membros" % MW_MEMBERS_MAX)
+                for i in infos:
+                    parts = mw_member_path(i.filename, root)
+                    unix = (i.external_attr >> 16) & 0xFFFF
+                    if stat.S_IFMT(unix) not in (0, stat.S_IFREG, stat.S_IFDIR):    # link simbólico, dispositivo...
+                        raise MwError("extrair", "membro que não é arquivo nem pasta: %s" % clip(i.filename, 120))
+                    key = "/".join(parts).lower()
+                    if key in seen:
+                        raise MwError("extrair", "membro repetido: %s" % clip(i.filename, 120))
+                    seen.add(key)
+                    if i.is_dir():
+                        os.makedirs(os.path.join(dest, *parts), mode=0o700, exist_ok=True)
+                        continue
+                    if i.file_size > MW_EXTRACT_MAX:
+                        raise MwError("extrair", "pacote extraído maior que %d MB" % (MW_EXTRACT_MAX >> 20))
+                    with z.open(i) as src:
+                        mw_write_member(dest, parts, src, unix or 0o644, budget)
+        else:
+            with tarfile.open(fileobj=f, mode="r:gz") as t:
+                n = 0
+                for m in t:
+                    n += 1
+                    if n > MW_MEMBERS_MAX:
+                        raise MwError("extrair", "pacote com mais de %d membros" % MW_MEMBERS_MAX)
+                    parts = mw_member_path(m.name, root)
+                    if m.issym() or m.islnk():
+                        raise MwError("extrair", "link no pacote: %s" % clip(m.name, 120))
+                    if not (m.isreg() or m.isdir()):
+                        raise MwError("extrair", "membro que não é arquivo nem pasta: %s" % clip(m.name, 120))
+                    key = "/".join(parts)
+                    if key in seen:
+                        raise MwError("extrair", "membro repetido: %s" % clip(m.name, 120))
+                    seen.add(key)
+                    if m.isdir():
+                        os.makedirs(os.path.join(dest, *parts), mode=0o700, exist_ok=True)
+                        continue
+                    if m.size > MW_EXTRACT_MAX:
+                        raise MwError("extrair", "pacote extraído maior que %d MB" % (MW_EXTRACT_MAX >> 20))
+                    mw_write_member(dest, parts, t.extractfile(m), m.mode, budget)
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, OSError) as e:
+        raise MwError("extrair", "pacote ilegível (%s)" % clip(str(e), 200))
+    top = os.path.join(dest, root)
+    if not os.path.isdir(top):
+        raise MwError("extrair", "pacote sem a pasta %s/" % root)
+    for dp, dns, _ in os.walk(top):                      # pastas: 0755 sem bits especiais, dono root
+        for dn in dns:
+            mw_own(os.path.join(dp, dn), 0o755)
+    mw_own(top, 0o755)
+    return top
+
+
+# ---- máquina ----
+def mw_platform():
+    m = platform.machine().lower()
+    if IS_WINDOWS:
+        return "windows-x64" if m in ("amd64", "x86_64") else None
+    return {"x86_64": "linux-x86_64", "amd64": "linux-x86_64", "aarch64": "linux-aarch64",
+            "arm64": "linux-aarch64"}.get(m)
+
+
+def mw_ps_major():
+    """Versão principal do PowerShell do Windows (0 = não descobriu)."""
+    rc, out = mesh_exec(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                         "$PSVersionTable.PSVersion.Major"], timeout=60)
+    m = re.search(r"\b(\d+)\b", out or "") if rc == 0 else None
+    return int(m.group(1)) if m else 0
+
+
+def mw_dir():
+    return MW_WIN_DIR if IS_WINDOWS else MW_LINUX_DIR
+
+
+def mw_conf_path():
+    return os.path.join(MW_WIN_DIR, "conf", "instalacao.env") if IS_WINDOWS else MW_LINUX_CONF
+
+
+def mw_read_text(path, n=200):
+    try:
+        with open(path, "rb") as f:
+            return f.read(n).decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def mw_installed(base=None):
+    """{build, versao} da release ativa (atual/BUILD e atual/VERSAO do pacote) ou {} se nada instalado."""
+    cur = os.path.join(base or mw_dir(), "atual")
+    build = mw_read_text(os.path.join(cur, MW_INST["arq_build"])).splitlines()[:1]
+    build = build[0].strip() if build else ""
+    if not MW_BUILD_RE.match(build):
+        return {}
+    ver = mw_read_text(os.path.join(cur, MW_INST["arq_versao"])).splitlines()[:1]
+    ver = ver[0].strip() if ver else ""
+    return {"build": build, "versao": ver if mw_ver(ver) else ""}
+
+
+def mw_release_dirs(base=None):
+    """{build: (versao, nome da pasta)} das releases guardadas (releases/<versao>-<build>)."""
+    try:
+        names = os.listdir(os.path.join(base or mw_dir(), "releases"))
+    except OSError:
+        return {}
+    out = {}
+    for n in names:
+        m = MW_REL_RE.match(n)
+        if m:
+            out[m.group(2)] = (m.group(1), n)
+    return out
+
+
+def mw_releases(base=None, current=""):
+    """Builds das releases guardadas no servidor, menos a ativa, da mais nova para a mais velha (≤ 5)."""
+    return sorted((b for b in mw_release_dirs(base) if b != current), reverse=True)[:MW_ANTERIORES_MAX]
+
+
+def mw_conf():
+    """instalacao.env (KEY=valor) do Manager: porta e bind efetivos."""
+    out = {}
+    for line in mw_read_text(mw_conf_path(), 8192).splitlines():
+        k, sep, v = line.strip().partition("=")
+        if sep and k in (MW_INST["conf_porta"], MW_INST["conf_bind"], MW_INST["env_porta_central"]):
+            out[k] = v.strip().strip("\"'")
+    return out
+
+
+def mw_services():
+    """{postgrest, nginx}: rodando | parado | ausente (systemctl show / sc.exe query sem depender do idioma)."""
+    out = {}
+    for key, name in MW_INST["servicos_windows" if IS_WINDOWS else "servicos_linux"]:
+        if IS_WINDOWS:
+            rc, txt = mesh_exec(["sc.exe", "query", name], timeout=30)
+            code = svc_win_code(txt)
+            out[key] = "ausente" if rc == 1060 or not code else ("rodando" if code == "4" else "parado")
+        else:
+            rc, txt = mesh_exec([SYSTEMCTL, "show", name, "--property=LoadState", "--property=ActiveState"],
+                                timeout=30)
+            kv = svc_kv(txt)
+            if rc != 0 or kv.get("LoadState") in (None, "not-found"):
+                out[key] = "ausente"
+            else:
+                out[key] = "rodando" if kv.get("ActiveState") == "active" else "parado"
+    return out
+
+
+def mw_responde(porta, build):
+    """GET http://127.0.0.1:<porta>/versao.txt = "<versao> (<build>)" (ou só o build) da release ativa, sem login."""
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", porta, timeout=MW_HTTP_TIMEOUT)
+        try:
+            c.request("GET", "/versao.txt")
+            r = c.getresponse()
+            body = r.read(200).decode("utf-8", "replace").strip()
+            line = (body.splitlines() or [""])[0].strip()
+            return r.status == 200 and (line == build or line.endswith("(%s)" % build))
+        finally:
+            c.close()
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def mw_port_busy(porta):
+    """A porta já está em uso por alguém (bind em 0.0.0.0 recusado com EADDRINUSE)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if not IS_WINDOWS:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", porta))
+        return False
+    except OSError as e:
+        return e.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048))
+    finally:
+        s.close()
+
+
+def mw_free(path):
+    """Bytes livres no disco de path (ou do 1º pai que existe)."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return MW_SPACE_MIN
+
+
+def mw_win_untrusted(path, top):
+    """Windows (Sentinela M1): motivo de o instalador guardado NÃO ser confiável, ou ''. C:\\c2manager, releases, a
+    junção atual (só ela pode ser reparse point; resolvida por realpath e exigida dentro de releases\\), cada pasta
+    até o instalar.cmd, o instalar.ps1 ao lado e conf\\instalacao.env: dono SYSTEM/Administradores, DACL sem gravação
+    para outro usuário (win_obj_trusted, só lê) e nenhum outro reparse point."""
+    nc = os.path.normcase
+    top, p = os.path.abspath(top), os.path.abspath(path)
+    if not nc(p).startswith(nc(top) + os.sep):
+        return "fora de %s" % top
+    rels = os.path.join(top, "releases")
+    real, rreal = os.path.realpath(p), os.path.realpath(rels)
+    if nc(rreal) != nc(rels) or not nc(real).startswith(nc(rels) + os.sep):
+        return "o instalador não está em %s" % rels
+    checks = [(top, False), (rels, False)]
+    first = os.path.join(top, os.path.relpath(p, top).split(os.sep)[0])
+    if nc(first) != nc(rels):
+        checks.append((first, nc(os.path.basename(first)) == nc("atual")))
+    chain, q = [], real
+    while nc(q) != nc(rels) and os.path.dirname(q) != q:
+        chain.append(q)
+        q = os.path.dirname(q)
+    checks += [(c, False) for c in reversed(chain)]
+    for extra in (os.path.join(os.path.dirname(real), *MW_INST["instalador_windows_ps1"]),
+                  os.path.join(top, "conf"), os.path.join(top, "conf", "instalacao.env")):
+        if os.path.lexists(extra):
+            checks.append((extra, False))
+    for c, rp in checks:
+        why = win_obj_trusted(c, reparse_ok=rp)
+        if why:
+            return why
+    return ""
+
+
+def mw_trusted(path, top):
+    """Linux: o instalador guardado (rollback/verify/remove) e as pastas até top são do root e ninguém mais escreve
+    (o usuário c2manager não pode trocar o que o root vai rodar). Windows: mw_win_untrusted (dono/DACL/reparse)."""
+    if IS_WINDOWS:
+        return not mw_win_untrusted(path, top)
+    top = os.path.realpath(top)
+    p = os.path.realpath(path)                          # atual -> releases/<build>: confere o caminho real
+    if not p.startswith(top + os.sep):
+        return False
+    while True:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+        if p == top or os.path.dirname(p) == p:
+            return p == top
+        p = os.path.dirname(p)
+
+
+def mw_db_cred(db):
+    """Windows (§16): credencial do db_config SÓ se o papel for superusuário ou dono do schema admin. -> (user, senha).
+    MwError('sem_credencial') caso contrário (a senha nunca vai para arquivo: só para o ambiente do filho)."""
+    c = getattr(db, "cfg", None) or {}
+    if not (c.get("user") and c.get("password")):
+        raise MwError("sem_credencial", "sem credencial do banco no db_config (o instalador no Windows exige)")
+    pg = None
+    try:
+        pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user"), c.get("password"),
+                    c.get("sslmode"), app="c2_manager_web")
+        _, _, rows, _, _ = pg.query("SELECT (r.rolsuper OR coalesce(n.nspowner = r.oid, false))::text FROM pg_roles r "
+                                    "LEFT JOIN pg_namespace n ON n.nspname = 'admin' WHERE r.rolname = current_user", [])
+    except (DbError, OSError) as e:
+        raise MwError("sem_credencial", "não conferiu o papel do db_config (%s)" % clip(str(e), 200))
+    finally:
+        if pg is not None:
+            pg.close()
+    if not rows or str(rows[0][0]) not in ("true", "t"):
+        raise MwError("sem_credencial", "o papel do db_config não é superusuário nem dono do schema admin")
+    return c["user"], c["password"]
+
+
+def mw_env(extra):
+    """Ambiente limpo do instalador: PATH fixo (Linux) / variáveis do sistema (Windows) + os C2_* da ordem."""
+    if IS_WINDOWS:
+        keep = ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "ProgramFiles",
+                "ProgramW6432", "ProgramData", "PSModulePath", "Path", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+        src = win_child_env()
+        env = {k: src[k] for k in keep if k in src}
+    else:
+        env = svc_env()
+    env.update(extra)
+    return env
+
+
+def mw_run(argv, env, cwd, timeout, on_line):
+    """Roda o instalador sem shell (stdout+stderr juntos, linha a linha para on_line). -> (código, prazo_estourado)."""
+    try:
+        p = subprocess.Popen(list(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             cwd=cwd, env=env, universal_newlines=True, errors="replace")
+    except OSError as e:
+        on_line("não executou o instalador: %s" % e)
+        return 127, False
+    late = []
+
+    def kill():
+        late.append(1)
+        with contextlib.suppress(OSError):
+            p.kill()
+    t = threading.Timer(timeout, kill)
+    t.daemon = True
+    t.start()
+    try:
+        for line in p.stdout:
+            on_line(line.rstrip("\r\n"))
+        rc = p.wait()
+    finally:
+        t.cancel()
+        p.stdout.close()
+    return rc, bool(late)
+
+
+def mw_installer_argv(path, opts=()):
+    """Linux: bash instalar.sh [--opção]; Windows: cmd.exe /d /c instalar.cmd [-Opção] (o .cmd chama o instalar.ps1
+    com -ExecutionPolicy Bypass). As opções vêm só de MW_INST e de versão/build já validados (sem espaço nem aspas)."""
+    if IS_WINDOWS:
+        return ["cmd.exe", "/d", "/c", path] + list(opts)
+    return ["/bin/bash", path] + list(opts)
+
+
+def mw_installer_rel():
+    return MW_INST["instalador_windows" if IS_WINDOWS else "instalador_linux"]
+
+
+def mw_opts(act, rel=""):
+    """Opções do instalador para a ação (verify/remove/rollback); rollback leva <versao>-<build>."""
+    o = MW_INST["opcoes_windows" if IS_WINDOWS else "opcoes_linux"].get(act, ())
+    return list(o) + ([rel] if act == "rollback" else [])
+
+
+def mw_kept_extra(inst):
+    """{'sha_instalar.ps1': sha} do que o instalador guardado chama ao lado (Windows); Linux = {}."""
+    if not IS_WINDOWS:
+        return {}
+    ps1 = os.path.join(os.path.dirname(inst), *MW_INST["instalador_windows_ps1"])
+    return {"sha_" + MW_INST["instalador_windows_ps1"][-1]: mw_file_sha(ps1)}
+
+
+def mw_file_sha(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+class MwKeeper:
+    """Thread 'manager-web' (2.32, PROPOSTA_MANAGER_WEB.md §15/§16). Depois do 1º heartbeat, a cada MW_CHECK e no aviso
+    signals/{sid}/mw_at: lê action_requests/{sid} (só tipo mw_install), confere e executa uma ordem por vez (nunca
+    reexecuta: nonce e resultado em SYNC_DIR/mw.json) e grava mw_status/{sid} (+ info/{sid}/mw_versao) na mudança e a
+    cada 6 h."""
+
+    def __init__(self, cloud, db=None, out=None, ready=None):
+        self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
+        self.db = db
+        self.sid = self.ident.install_id
+        self.crypto = crypto_of(cloud, out)
+        self.path = os.path.join(cloud.dir, MW_FILE)
+        self.tmp = os.path.join(cloud.dir, MW_TMP)
+        self.logs = os.path.join(cloud.dir, MW_LOGS)
+        self.ready = ready
+        self.stop_ev, self.wake_ev = threading.Event(), threading.Event()
+        self.thread = None
+        self.force = True
+        self.running = ""                     # aid em execução (mw_status.state instalando)
+        self.secrets = []                     # segredos da execução em andamento (mw_scrub)
+        self.sent, self.sent_at = None, 0.0
+        self.info_sent = None
+        self.ps_major = None                  # cache do PowerShell (Windows)
+        self.ip_publico = False
+        self.sem_lan = False                  # Sentinela B3: nenhuma sub-rede RFC1918 nas interfaces (bind loopback)
+        self.lan_closed = ""                  # saída 3 do instalador: ip_publico | sem_rede_privada | lan_nao_aberta
+        self.lan_msg = ""                     # a linha "LAN: nao_aberta ..." do instalador (filtrada)
+        self.lines = []                       # saída (filtrada) do instalador da ordem em andamento
+        self.last = {}
+        self.st = self.load()
+
+    def say(self, s):
+        if self.out:
+            self.out(mw_scrub(s, self.secrets))
+
+    # ---- estado local ----
+    def load(self):
+        d = read_json(self.path)
+        d = d if isinstance(d, dict) else {}
+        st = {"nonces": {}, "res": {}, "inst": {}, "max": "", "ultimo": None, "porta": 0, "bind": ""}
+        if isinstance(d.get("nonces"), dict):
+            st["nonces"] = {n: e for n, e in d["nonces"].items() if MESH_NONCE_RE.fullmatch(n) and mesh_int(e)}
+        if isinstance(d.get("res"), dict):
+            st["res"] = {a: r for a, r in d["res"].items()
+                         if SVC_AID_RE.match(a) and isinstance(r, dict) and mesh_int(r.get("t"))}
+        if isinstance(d.get("inst"), dict):
+            st["inst"] = {b: v for b, v in d["inst"].items() if MW_BUILD_RE.match(b) and isinstance(v, dict)}
+        st["max"] = d["max"] if mw_ver(d.get("max")) else ""
+        if isinstance(d.get("ultimo"), dict):
+            st["ultimo"] = d["ultimo"]
+        st["porta"] = d["porta"] if mesh_int(d.get("porta")) else 0
+        st["bind"] = d["bind"] if d.get("bind") in MW_BINDS else ""
+        if isinstance(d.get("env_sha"), str) and re.match(r"^([0-9a-f]{64})?$", d["env_sha"]):
+            st["env_sha"] = d["env_sha"]               # sha do instalacao.env depois do último instalador ('' = sem)
+        return st
+
+    def save(self):
+        os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
+        write_private(self.path, json.dumps(self.st, separators=(",", ":")), durable=True)
+
+    # ---- ciclo de vida ----
+    def enabled(self):
+        return self.ident.sync_cfg()["manager_web_install"]
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="manager-web", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.wake_ev.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(10)
+
+    def wake(self):
+        """Aviso da central (signals/{sid}/mw_at): ordem nova ou "atualizar status"."""
+        self.force = True
+        self.wake_ev.set()
+
+    def loop(self):
+        t_end = time.time() + MW_FIRST_WAIT
+        while self.ready is not None and not self.stop_ev.is_set() and time.time() < t_end:
+            if self.ready():
+                break
+            self.stop_ev.wait(2)
+        while not self.stop_ev.is_set():
+            try:
+                wait = self.step()
+            except Exception as e:                        # nunca derruba a thread
+                self.say("Manager Web: erro interno (%s: %s)" % (type(e).__name__, e))
+                wait = MW_RETRY
+            self.wake_ev.wait(wait)
+            self.wake_ev.clear()
+
+    def step(self):
+        key = order_keys() or None
+        try:
+            reqs = self.live.get("action_requests/" + self.sid, timeout=15)
+        except CloudError as e:
+            self.say("Manager Web: não leu os pedidos da central (%s)" % e)
+            self.report()
+            return MW_RETRY
+        if isinstance(reqs, dict):
+            now_ms = self.live.server_now() * 1000
+            self.st["nonces"] = {n: e for n, e in self.st["nonces"].items() if e + MW_NONCE_KEEP > now_ms}
+            for aid in sorted(reqs):
+                if self.stop_ev.is_set():
+                    break
+                d = reqs[aid]
+                if isinstance(d, dict) and d.get("tipo") == "mw_install" and SVC_AID_RE.match(aid):
+                    self.handle(aid, d, key)
+        self.prune()
+        self.report()
+        return MW_CHECK
+
+    # ---- ordens ----
+    def check(self, aid, d, key, now_ms):
+        if isinstance(d, dict) and "esig" not in d:
+            raise MwError("assinatura", "ordem sem esig" + (" (%s)" % ESIG_OLD if "sig" in d else ""))
+        if not mw_valid(d):
+            raise MwError("formato", "ordem fora do formato (action %s)" % clip(str(d.get("action")), 20))
+        if key is None:
+            raise MwError("chave_ausente", "agente sem chave de ordens embutida (ORDER_KEYS)")
+        if not esig_verify(mw_canon(self.sid, aid, d), d["esig"]):
+            raise MwError("assinatura", "assinatura (esig) da ordem não confere")
+        if d["expires_at"] <= now_ms:
+            raise MwError("vencido", "ordem vencida (expires_at)")
+        if d["ts"] > now_ms + MW_SKEW:
+            raise MwError("vencido", "ordem com ts à frente do relógio do Firebase")
+        if d["nonce"] in self.st["nonces"]:
+            raise MwError("repetido", "nonce já usado")
+        if not self.enabled():
+            raise MwError("desligado", "instalação do Manager Web desligada neste servidor (sync.manager_web_install)")
+        why = self.unsupported()
+        if why:
+            raise MwError("sem_suporte", why)
+        if d["plataforma"] != mw_platform():
+            raise MwError("plataforma", "pacote %s; este servidor é %s" % (d["plataforma"], mw_platform() or "-"))
+        if not mesh_admin():
+            raise MwError("sem_permissao", "o agente precisa rodar como %s" % ("administrador" if IS_WINDOWS else "root"))
+        dbp = ((getattr(self.db, "cfg", None) or {}).get("port")) if self.db is not None else None
+        if d["porta"] in MW_PORTS_DENY or d["porta"] in (dbp, MW_INST["porta_central"]):
+            raise MwError("porta", "porta %d proibida (SSH, RDP, PostgreSQL, WinRM)" % d["porta"])
+
+    def unsupported(self):
+        if mw_platform() is None:
+            return "arquitetura %s sem pacote do Manager Web" % platform.machine()
+        if not IS_WINDOWS:
+            return "" if systemd_ok() else "Linux sem systemd"
+        if (win_build() or 0) < 14393:
+            return "Windows anterior ao Server 2016/Windows 10"
+        if self.ps_major is None:
+            self.ps_major = mw_ps_major()
+        return "" if self.ps_major >= 5 else "PowerShell %d (exige 5.1)" % self.ps_major
+
+    def handle(self, aid, d, key):
+        prev = self.st["res"].get(aid)
+        if prev is not None:                              # já atendida (o PATCH anterior falhou): reenvia
+            res = prev.get("r") if isinstance(prev.get("r"), dict) else {
+                "state": "erro", "error": {"code": "repetido", "message": "ordem já recebida; a execução anterior foi "
+                                                                         "interrompida"}}
+            self.finish(aid, res, d, store=False)
+            return
+        try:
+            self.check(aid, d, key, self.live.server_now() * 1000)
+        except MwError as e:
+            self.say("Manager Web: ordem %s recusada (%s: %s)" % (aid, e.code, e))
+            self.finish(aid, {"state": "recusado", "error": {"code": e.code, "message": clip(str(e), 300)}}, d,
+                        store=False)
+            return
+        # nonce e aid guardados (fsync) antes de agir: daqui em diante a ordem nunca roda de novo
+        self.st["nonces"][d["nonce"]] = d["expires_at"]
+        self.st["res"][aid] = {"t": int(time.time()), "r": None}
+        self.save()
+        self.say("Manager Web: ordem %s aceita (%s %s, %s)" % (aid, d["action"], d.get("versao") or "",
+                                                                clip(str(d.get("by_name") or "-"), 64)))
+        self.running = aid
+        t0 = time.time()
+        de = (mw_installed() or {}).get("versao", "")
+        self.lines = []
+        try:
+            self.put_state(aid, {"state": "aceito"})
+            self.report(force=True)
+            res = self.execute(aid, d)
+        except MwError as e:
+            res = {"state": "erro", "error": {"code": e.code, "message": clip(mw_scrub(str(e), self.secrets), 300)}}
+        except Exception as e:                            # nunca deixa a ordem sem resposta
+            res = {"state": "erro", "error": {"code": "falhou", "message": clip(mw_scrub(
+                "%s: %s" % (type(e).__name__, e), self.secrets), 300)}}
+        finally:
+            self.running = ""
+        res["ms"] = int((time.time() - t0) * 1000)
+        if self.lines and "saida" not in res:
+            res["saida"] = clip(mw_scrub("\n".join(self.lines[-MW_LOG_LINES:]), self.secrets), MW_OUT_MAX)
+        self.secrets = []
+        self.st["ultimo"] = {"aid": aid, "action": d["action"], "resultado": res["state"], "de": de,
+                             "para": (mw_installed() or {}).get("versao", ""), "at": int(time.time() * 1000)}
+        self.finish(aid, res, d)
+        self.force = True
+
+    def execute(self, aid, d):
+        act = d["action"]
+        bind = d["bind"]
+        self.ip_publico = self.sem_lan = False
+        if bind == "lan" and act != "remove":
+            pub = mw_public_ips()
+            if pub:                                       # §16: IP público na interface = não abre a LAN
+                self.ip_publico = True
+                bind = "loopback"
+                self.say("Manager Web: interface com IP público (%s); instala só em 127.0.0.1" % ", ".join(pub[:3]))
+            else:
+                nets, seen = mw_lan_nets()
+                if seen and not nets:                     # Sentinela B3: só sub-rede dentro de 10/8, 172.16/12, 192.168/16
+                    self.sem_lan = True
+                    bind = "loopback"
+                    self.say("Manager Web: nenhuma rede local privada (10/8, 172.16/12, 192.168/16) nas interfaces; "
+                             "instala só em 127.0.0.1")
+        cur = mw_installed()
+        inst = cur.get("versao") or (self.st["inst"].get(cur.get("build", ""), {}).get("versao", "") if cur else "")
+        if act in MW_DOWNLOAD:
+            steps = mw_steps(d)
+            self.check_versions(act, cur, inst, steps)
+            if act == "install" and mw_port_busy(d["porta"]):
+                raise MwError("porta_ocupada", "porta %d já está em uso neste servidor" % d["porta"])
+            for i, p in enumerate(steps):
+                self.apply_step(aid, d, p, bind, "%d/%d" % (i + 1, len(steps)))
+            res = {"state": "concluido", "versao": d["versao"], "build": d["build"]}
+        elif act == "rollback":
+            res = self.rollback(aid, d, cur, bind)
+        else:
+            if not cur:
+                raise MwError("nao_instalado", "Manager Web não instalado neste servidor")
+            top = mw_dir()
+            self.check_kept(cur)
+            self.run_installer(aid, d, os.path.join(top, "atual"), act, bind, top=top)
+            if act == "remove":
+                self.st.pop("env_sha", None)
+            else:
+                self.st["env_sha"] = mw_file_sha(mw_conf_path())    # o instalador pode ter regravado o env
+            self.save()
+            res = {"state": "concluido"}
+        if self.ip_publico or self.sem_lan:
+            res["bind"] = "loopback"
+        return res
+
+    def check_versions(self, act, cur, inst, steps):
+        first = steps[0]["versao"]
+        if act == "install" and cur:
+            raise MwError("ja_instalado", "Manager Web já instalado (%s); use update/reinstall" % (inst or cur["build"]))
+        if act in ("update", "reinstall") and not cur:
+            raise MwError("nao_instalado", "Manager Web não instalado neste servidor")
+        if act in ("update", "reinstall") and not inst:
+            raise MwError("versao_antiga", "versão instalada desconhecida (sem %s); use install depois de remover" %
+                          MW_INST["arq_versao"])
+        if act == "reinstall" and first != inst:
+            raise MwError("versao_antiga", "reinstall exige a versão instalada (%s)" % inst)
+        if act == "update" and first != mw_next(inst):
+            raise MwError("versao_antiga", "update em degraus: o 1º passo deve ser %s (instalada %s)" % (
+                mw_next(inst), inst))
+        top = self.st["max"]
+        if top and mw_ver(first) < mw_ver(top) and not (act == "reinstall" and first == inst):
+            raise MwError("versao_antiga", "versão %s menor que a %s já instalada por este agente (só rollback)" % (
+                first, top))
+
+    def staging(self, aid):
+        os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.tmp, mode=0o700, exist_ok=True)
+        st_dir = os.path.join(self.tmp, aid)
+        if os.path.lexists(st_dir):
+            shutil.rmtree(st_dir, ignore_errors=True)
+        os.mkdir(st_dir, 0o700)
+        if IS_WINDOWS:
+            win_private_acl(self.tmp, directory=True)
+            win_private_acl(st_dir, directory=True)
+        else:
+            mw_own(self.tmp, 0o700)
+            mw_own(st_dir, 0o700)
+        return st_dir
+
+    def apply_step(self, aid, d, p, bind, passo):
+        st_dir = self.staging(aid)
+        try:
+            if mw_free(st_dir) < MW_SPACE_MIN or mw_free(mw_dir()) < MW_SPACE_MIN:
+                raise MwError("espaco", "menos de %d MB livres" % (MW_SPACE_MIN >> 20))
+            base = {"passo": passo, "versao": p["versao"], "build": p["build"]}
+            self.put_state(aid, dict(base, state="baixando", pct=0))
+            man = mw_get(p["manifesto_url"], MW_MANIFEST_MAX)
+            mw_manifest(man, d, p)
+            pkg = os.path.join(st_dir, "pacote.part")
+            mw_get(p["url"], MW_PKG_MAX, path=pkg, size=p["tamanho"], stop=self.stop_ev,
+                   progress=lambda pct: self.put_state(aid, dict(base, state="baixando", pct=pct)))
+            self.put_state(aid, dict(base, state="conferindo"))
+            with open(pkg, "rb") as f:                    # confere e extrai do MESMO descritor
+                h, n = hashlib.sha256(), 0
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+                    n += len(b)
+                if n != p["tamanho"]:
+                    raise MwError("sha256", "tamanho baixado %d diferente do da ordem %d" % (n, p["tamanho"]))
+                if not hmac.compare_digest(h.hexdigest(), p["sha256"]):
+                    raise MwError("sha256", "SHA-256 do pacote diferente do da ordem e do manifesto")
+                root = mw_extract(f, os.path.join(st_dir, "x"))
+            with contextlib.suppress(OSError):
+                os.remove(pkg)
+            inst_path = os.path.join(root, *mw_installer_rel())
+            if not os.path.isfile(inst_path) or os.path.islink(inst_path):
+                raise MwError("extrair", "pacote sem o instalador %s" % "/".join(mw_installer_rel()))
+            got = [(mw_read_text(os.path.join(root, MW_INST[k])).splitlines() or [""])[0].strip()
+                   for k in ("arq_versao", "arq_build")]
+            if got != [p["versao"], p["build"]]:
+                raise MwError("manifesto", "pacote traz %s %s (ordem %s %s)" % (
+                    clip(got[0], 20) or "-", clip(got[1], 40) or "-", p["versao"], p["build"]))
+            self.run_installer(aid, d, root, d["action"], bind, base=base, staging=st_dir)
+            now = mw_installed()
+            if now.get("build") != p["build"] or (now.get("versao") and now["versao"] != p["versao"]):
+                raise MwError("verificacao", "release ativa %s depois do instalador (esperada %s)" % (
+                    now.get("build") or "-", p["build"]))
+            # impressão do instalador GUARDADO na release (o rollback só roda se ele não mudou depois)
+            kept = os.path.join(mw_dir(), "releases", "%s-%s" % (p["versao"], p["build"]), *mw_installer_rel())
+            self.st["inst"][p["build"]] = dict({"versao": p["versao"], "sha": mw_file_sha(kept),
+                                                "at": int(time.time() * 1000)}, **mw_kept_extra(kept))
+            self.st["env_sha"] = mw_file_sha(mw_conf_path())
+            if not self.st["max"] or mw_ver(p["versao"]) > mw_ver(self.st["max"]):
+                self.st["max"] = p["versao"]
+            self.st["porta"], self.st["bind"] = d["porta"], bind
+            keep = set(mw_releases(current=p["build"])) | {p["build"]}
+            self.st["inst"] = {b: v for b, v in self.st["inst"].items() if b in keep}
+            self.save()
+        finally:
+            shutil.rmtree(st_dir, ignore_errors=True)
+
+    def check_kept(self, cur):
+        """O instalador guardado na release ativa (que roda o verify/remove/rollback) é o mesmo da instalação: o
+        instalar.sh/.cmd, no Windows também o instalar.ps1 que o .cmd chama (Sentinela M1), e o instalacao.env do
+        servidor é o que ficou depois do último instalador (sha guardado; ausente nos dois = ok)."""
+        known = self.st["inst"].get(cur["build"])
+        inst = os.path.join(mw_dir(), "atual", *mw_installer_rel())
+        if known and known.get("sha"):
+            if mw_file_sha(inst) != known["sha"]:
+                raise MwError("rollback", "instalador guardado da release %s foi alterado" % cur["build"])
+            for name, sha in mw_kept_extra(inst).items():
+                if name in known and known[name] != sha:
+                    raise MwError("rollback", "instalador guardado da release %s foi alterado (%s)" % (
+                        cur["build"], name.replace("sha_", "")))
+        if self.st.get("env_sha") is not None and mw_file_sha(mw_conf_path()) != self.st["env_sha"]:
+            raise MwError("rollback", "instalacao.env do servidor foi alterado depois do último instalador")
+
+    def rollback(self, aid, d, cur, bind):
+        """--voltar <versao>-<build> (Windows -Voltar) pelo instalador guardado na release ATIVA (o de uma release já
+        instalada não instala: só volta/verifica/remove). O instalador troca o link atual e volta a versão do banco."""
+        if not cur:
+            raise MwError("nao_instalado", "Manager Web não instalado neste servidor")
+        rels = mw_release_dirs()
+        if d["build"] not in mw_releases(current=cur["build"]) or d["build"] not in rels:
+            raise MwError("rollback", "release %s não está guardada neste servidor" % d["build"])
+        ver, name = rels[d["build"]]
+        known = self.st["inst"].get(d["build"])
+        if ver != d["versao"] or (known and known.get("versao") and known["versao"] != d["versao"]):
+            raise MwError("rollback", "release %s é a versão %s (ordem %s)" % (d["build"], ver, d["versao"]))
+        top = mw_dir()
+        self.check_kept(cur)
+        self.run_installer(aid, d, os.path.join(top, "atual"), "rollback", bind, top=top, rel=name)
+        now = mw_installed()
+        if now.get("build") != d["build"]:
+            raise MwError("verificacao", "release ativa %s depois do rollback (esperada %s)" % (
+                now.get("build") or "-", d["build"]))
+        self.st["porta"], self.st["bind"] = d["porta"], bind
+        self.st["env_sha"] = mw_file_sha(mw_conf_path())
+        self.save()
+        return {"state": "concluido", "versao": d["versao"], "build": d["build"]}
+
+    def chaves_file(self, aid, d, st_dir):
+        """chaves.env 0600 na staging a partir de chaves_seal (v2. com a chave do agente, aad mw:<sid>:<aid>:chaves)."""
+        k = self.crypto.key()
+        text = unseal2(k["d"], "mw:%s:%s:chaves" % (self.sid, aid), d["chaves_seal"], k["pt"]) if k else None
+        if text is None:
+            raise MwError("sem_chaves", "chaves do legado não abriram (seladas para outro agente ou alteradas)")
+        vals = mw_chaves_parse(text)
+        self.secrets.extend(vals.values())
+        path = os.path.join(st_dir, "chaves.env")
+        write_private(path, "".join("%s=%s\n" % kv for kv in vals.items()))
+        return path
+
+    def run_installer(self, aid, d, root, act, bind, base=None, staging=None, top=None, rel=""):
+        """Roda o instalador do pacote (instalar/atualizar, sem opção) ou o guardado em atual/ (verify/remove/rollback
+        com a opção de MW_INST), sem shell, ambiente limpo + C2_*; chaves.env apagado no finally."""
+        inst = os.path.join(root, *mw_installer_rel())
+        if top is not None and not mw_trusted(inst, top):
+            raise MwError("sem_permissao", "instalador guardado fora do controle do %s%s" % (
+                "administrador" if IS_WINDOWS else "root",
+                " (%s)" % clip(mw_win_untrusted(inst, top), 200) if IS_WINDOWS else ""))
+        if not os.path.isfile(inst):
+            raise MwError("instalador", "instalador ausente em %s" % clip(root, 200))
+        installs = act in MW_DOWNLOAD
+        extra = {MW_INST["env_porta"]: str(d["porta"]), MW_INST["env_bind"]: bind}
+        chaves = None
+        own_dir = staging is None
+        st_dir = staging or self.staging(aid)
+        try:
+            if d.get("chaves_seal") and installs:
+                chaves = self.chaves_file(aid, d, st_dir)
+                extra[MW_INST["env_chaves"]] = chaves
+            if IS_WINDOWS and act != "remove":
+                user, pw = mw_db_cred(self.db)
+                self.secrets.append(pw)
+                extra[MW_INST["env_pguser"]], extra[MW_INST["env_pgpassword"]] = user, pw
+                c = getattr(self.db, "cfg", None) or {}
+                for k, n in (("host", "env_pghost"), ("port", "env_pgport"), ("dbname", "env_pgdatabase")):
+                    if c.get(k) not in (None, ""):
+                        extra[MW_INST[n]] = str(c[k])
+            self.put_state(aid, dict(base or {}, state="instalando", fase=""))
+            rc, late = self.exec_installer(aid, inst, mw_opts(act, rel), extra, root, base or {})
+        finally:
+            if chaves is not None:
+                drop_file(chaves)
+            if own_dir:
+                shutil.rmtree(st_dir, ignore_errors=True)
+        last = next((l for l in reversed(self.lines) if l.strip()), "")
+        if late:
+            raise MwError("prazo", "instalador passou de %d min" % (MW_RUN_TIMEOUT // 60))
+        if rc == MW_INST["codigo_lan_nao_aberta"] and (installs or act == "rollback"):
+            lan = next((l for l in reversed(self.lines) if l.startswith(MW_INST["linha_lan"])), "")
+            why = lan[len(MW_INST["linha_lan"]):].split(None, 1)[0] if lan[len(MW_INST["linha_lan"]):].strip() else ""
+            self.lan_closed = why if why in MW_LAN_MOTIVOS else "lan_nao_aberta"   # instalado sem abrir a LAN
+            self.lan_msg = clip(mw_scrub(lan, self.secrets), 300)
+            return
+        if rc != 0:
+            code = MW_INST["codigos"].get(rc, "instalador")
+            err = next((m.group(2) for m in (MW_INST["linha_erro"].match(l) for l in reversed(self.lines)) if m), "")
+            raise MwError(code, "instalador terminou com código %d: %s" % (
+                rc, clip(mw_scrub(err or last, self.secrets), 200)))
+        if installs or act == "rollback":
+            self.lan_closed = ""
+        if act != "verify" and not last.startswith(MW_INST["linha_ok"]):
+            raise MwError("instalador", "instalador sem a linha '%s...' no fim" % MW_INST["linha_ok"].strip())
+
+    def exec_installer(self, aid, inst, opts, extra, cwd, base):
+        os.makedirs(self.logs, mode=0o700, exist_ok=True)
+        log_path = os.path.join(self.logs, aid + ".log")
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+
+        def on_line(line):
+            line = mw_scrub(line, self.secrets)
+            self.lines.append(line)
+            if len(self.lines) > 400:
+                del self.lines[:200]
+            with contextlib.suppress(OSError):
+                os.write(fd, (line + "\n").encode("utf-8", "replace"))
+        try:
+            if IS_WINDOWS:
+                win_private_acl(log_path)
+            return mw_run(mw_installer_argv(inst, opts), mw_env(extra), cwd, MW_RUN_TIMEOUT, on_line)
+        finally:
+            os.close(fd)
+            self.publish_log(aid, log_path)
+
+    def publish_log(self, aid, log_path):
+        doc = {"at": {".sv": "timestamp"}, "linhas": clip(mw_scrub("\n".join(self.lines[-MW_LOG_LINES:]),
+                                                                    self.secrets)[-MW_LOG_MAX:], MW_LOG_MAX),
+               "log_local": clip(log_path, 400)}
+        try:
+            self.live.patch("", {"mw_logs/%s/%s" % (self.sid, aid): doc}, timeout=15)
+        except CloudError as e:
+            self.say("Manager Web: não gravou mw_logs (%s)" % e)
+
+    # ---- action_status ----
+    def put_state(self, aid, doc):
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): dict(doc, at={".sv": "timestamp"})},
+                            timeout=15)
+        except CloudError as e:
+            self.say("Manager Web: não gravou o estado da ordem %s (%s)" % (aid, e))
+
+    def finish(self, aid, res, d, store=True):
+        """Resultado + remoção da ordem num PATCH só (falhou = reenvia o resultado guardado no próximo ciclo)."""
+        if store and aid in self.st["res"]:
+            self.st["res"][aid]["r"] = res
+            self.save()
+        try:
+            self.live.patch("", {"action_status/%s/%s" % (self.sid, aid): dict(res, at={".sv": "timestamp"}),
+                                 "action_requests/%s/%s" % (self.sid, aid): None}, timeout=15)
+        except CloudError as e:
+            self.say("Manager Web: não gravou o resultado da ordem %s (%s)" % (aid, e))
+
+    def prune(self):
+        now = time.time()
+        old = [a for a, v in self.st["res"].items() if now - v["t"] > MW_RES_KEEP]
+        for a in old:
+            del self.st["res"][a]
+        if old:
+            self.save()
+        with contextlib.suppress(OSError):
+            for n in os.listdir(self.logs):
+                p = os.path.join(self.logs, n)
+                if now - os.path.getmtime(p) > MW_LOG_KEEP:
+                    os.remove(p)
+
+    # ---- mw_status/{sid} ----
+    def status_doc(self):
+        doc = {"agent_version": VERSION, "plataforma": mw_platform() or "desconhecida"}
+        why = self.unsupported()
+        cur = mw_installed()
+        if cur:
+            known = self.st["inst"].get(cur["build"])
+            ver = cur.get("versao") or (known or {}).get("versao", "")
+            doc.update(build=cur["build"], origem="agente" if known else "manual")
+            if ver:
+                doc["versao"] = ver
+            conf = mw_conf()
+            porta = conf.get(MW_INST["conf_porta"], "")
+            porta = int(porta) if porta.isdigit() and 1 <= int(porta) <= 65535 else self.st["porta"]
+            bind = conf.get(MW_INST["conf_bind"]) if conf.get(MW_INST["conf_bind"]) in MW_BINDS else self.st["bind"]
+            if porta:
+                doc["porta"] = porta
+                doc["responde"] = mw_responde(porta, cur["build"])
+            if bind:
+                doc["bind"] = bind
+            pc = conf.get(MW_INST["env_porta_central"], "")
+            pc = int(pc) if pc.isdigit() and 1 <= int(pc) <= 65535 else MW_INST["porta_central"]
+            doc["porta_central"] = pc
+            ant = mw_releases(current=cur["build"])
+            if ant:
+                doc["anteriores"] = ant
+        doc["servicos"] = mw_services() if not why else {"postgrest": "ausente", "nginx": "ausente"}
+        if not self.enabled():
+            state = "desligado"
+        elif why:
+            state = "sem_suporte"
+        elif self.running:
+            state = "instalando"
+        elif not cur:
+            state = "ausente"
+        elif any(v != "rodando" for v in doc["servicos"].values()):
+            state = "parado"
+        else:
+            state = "instalado"
+        doc["state"] = state
+        # alvo do túnel web (ramo mw-tunel): porta da central do Manager instalado (C2_PORTA_CENTRAL), só em 127.0.0.1
+        self.cloud.mw_central_port = doc.get("porta_central")
+        u = self.st["ultimo"]
+        if isinstance(u, dict) and SVC_AID_RE.match(str(u.get("aid"))):
+            doc["ultimo"] = {k: u[k] for k in ("aid", "action", "resultado", "de", "para", "at") if u.get(k) not in
+                             (None, "")}
+        if self.ip_publico or self.lan_closed == "ip_publico":
+            doc["error"] = {"code": "ip_publico", "message": self.lan_msg or "interface com IP público: Manager Web "
+                                                                             "só em 127.0.0.1 (rede local não aberta)"}
+        elif self.lan_closed:
+            doc["error"] = {"code": "lan_nao_aberta", "message": self.lan_msg or "instalado, mas o instalador não "
+                                                                                 "abriu a rede local"}
+        elif self.sem_lan:
+            doc["error"] = {"code": "lan_nao_aberta", "message": "nenhuma rede local privada (10/8, 172.16/12, "
+                                                                 "192.168/16) nas interfaces: Manager Web só em 127.0.0.1"}
+        elif why:
+            doc["error"] = {"code": "sem_suporte", "message": clip(why, 300)}
+        if "error" in doc and not MW_ERR_CODE_RE.match(doc["error"]["code"]):
+            doc["error"]["code"] = "falhou"               # regra: [a-z0-9_]{1,32} (fora dela o PATCH inteiro cairia)
+        return doc
+
+    def report(self, force=False):
+        doc = self.status_doc()
+        self.last = doc
+        cmp = json.loads(json.dumps(doc))
+        if not (force or self.force) and cmp == self.sent and time.time() - self.sent_at < MW_STATUS_EVERY:
+            return False
+        if cmp != self.sent:
+            doc["changed_at"] = int(time.time() * 1000)
+        else:
+            doc["changed_at"] = self.st.get("changed_at") or int(time.time() * 1000)
+        self.st["changed_at"] = doc["changed_at"]
+        mv = clip(doc.get("versao") or doc.get("build") or "", 64)
+        upd = {"mw_status/" + self.sid: dict(doc, checked_at={".sv": "timestamp"})}
+        if mv != self.info_sent:
+            upd["info/%s/mw_versao" % self.sid] = mv or None
+        try:
+            self.live.patch("", upd, timeout=15)
+        except CloudError as e:
+            self.sent = None
+            self.say("Manager Web: não gravou mw_status (%s)" % e)
+            return False
+        self.cloud.mw_info = {"mw_versao": mv} if mv else {}
+        self.sent, self.sent_at, self.force, self.info_sent = cmp, time.time(), False, mv
+        return True
+
+
+def mw_report(ident, out=print):
+    """Seção "C2 Manager Web" do --diagnostico (só lê)."""
+    cfg = ident.sync_cfg()
+    st = read_json(os.path.join(ident.base, SYNC_DIR, MW_FILE))
+    st = st if isinstance(st, dict) else {}
+    cur = mw_installed()
+    out("C2 Manager Web (instalação pela central): %s | plataforma %s | instalado: %s" % (
+        "ligada" if cfg["manager_web_install"] else "DESLIGADA (sync.manager_web_install)", mw_platform() or "-",
+        ("%s (%s)" % (cur.get("versao") or "?", cur["build"])) if cur else "não"))
+    if cur:
+        out("  serviços: %s | anteriores: %s" % (
+            ", ".join("%s=%s" % kv for kv in sorted(mw_services().items())),
+            ", ".join(mw_releases(current=cur["build"])) or "-"))
+    u = st.get("ultimo")
+    if isinstance(u, dict):
+        out("  última ordem: %s %s -> %s (%s)" % (u.get("aid"), u.get("action"), u.get("resultado"), u.get("para")))
+
+
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.32.0:20261201T112822Z:yQ8Pi3Jt71hwSgjhZVSLXmpPHpKMSia7SBCJNYBpGxURXMEbbeG5jrqZRwxtzirrgIRxtc86bSZLxqqBtBbYag==
+# c2sig:v1:c2rel-2026a:2.33.0:20261201T120809Z:lnxWaGiVrWYvEoh4F8KiRnq5vhK3SCe8doMil+xPYVHDotHojl4h5si6pAhbeBX9joklsOPSCA7/MlS6PxWCdA==
