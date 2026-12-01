@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.34.1"
+VERSION = "2.35.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -5798,6 +5798,9 @@ class CloudSync:
             doc["update_refused"] = dict(UPDATE_STATE["refused"])
         if UPDATE_STATE["origin"]:
             doc["update_origin"] = UPDATE_STATE["origin"]
+        hold = update_hold_doc(self.acfg)        # 2.35 (opcional): autoatualização segurada pela central
+        if hold:
+            doc["update_hold"] = hold
         ia = install_alert_read(self.base)       # 2.28 (opcional): instalador publicado recusado pelo instalador
         if ia:
             doc["install_alert"] = dict(ia)
@@ -6161,6 +6164,8 @@ def agent_cfg_clean(merged, sample=5):
                 ok = isinstance(v, bool)
             elif (sec, k) == ("mesh", "on_demand"):     # 2.30: Mesh sob demanda, só por este campo assinado
                 ok = isinstance(v, bool)
+            elif (sec, k) == ("update", "hold"):        # 2.35: segura a autoatualização (canários; folha por servidor)
+                ok = isinstance(v, bool)
             elif (sec, k) in (("web", "enabled"), ("web", "tls"), ("sql", "sess_esig")):   # 2.32 túnel web / SQL
                 ok = isinstance(v, bool)
             elif (sec, k) == ("files", "delete_dirs"):  # 2.31: pastas onde a central pode mandar apagar a origem
@@ -6231,6 +6236,11 @@ class AgentConfig:
         if self.ignored:
             d["ignored"] = clip(",".join(self.ignored), 512)
         return d
+
+    def hold(self):
+        """2.35: update.hold (agent_config assinado; o servers/{sid} sobrepõe o default pela folha): True = não instala
+        versão nova neste servidor."""
+        return self.get("update", "hold", False) is True
 
     def window_wait(self, t=None):
         """s até abrir a janela de autoatualização (update.window); 0 = dentro dela ou sem janela."""
@@ -19618,6 +19628,73 @@ def fs_blocked(path, agent=(), sync_dir=None, inbox=None, windows=None):
     return False
 
 
+# 2.35 (auditor): segredos do C2 Manager Web (senha do PostgREST, chaves do JWT, cópias). Bloqueados no canal da IA
+# (diag_blocked) e na ESCRITA pela central (dest_path do envio, pull com apagar e o apagar); a tela Arquivos da central
+# (listar/trazer, fs_blocked) segue livre. Pasta inteira (ela e o que estiver abaixo) ou chaves.env em qualquer nível
+# abaixo da raiz. Windows sem diferenciar maiúsculas.
+C2M_LINUX_DIRS = ("/etc/c2manager", "/var/backups/c2manager")
+C2M_LINUX_ENV_ROOTS = ("/opt/c2manager",)
+C2M_WIN_DIRS = ("C:\\c2manager\\conf", "C:\\c2manager\\backups")
+C2M_WIN_ENV_ROOTS = ("C:\\c2manager",)
+C2M_ENV_NAME = "chaves.env"
+
+
+C2M_CONF_KEYS = ("C2_ETC", "C2_BACKUP")
+C2M_CONF_TTL = 10                                     # s: o canal da IA confere um caminho por entrada da listagem
+_c2m_conf_cache = {}
+
+
+def c2m_conf_dirs(windows):
+    """B-3 (auditor): pastas de configuração/cópias personalizadas no instalacao.env do Manager (C2_ETC, C2_BACKUP;
+    o instalar.sh lê esse arquivo por `.`). Só caminho absoluto literal (sem `$`/crase, sem a raiz do disco); o
+    arquivo é relido a cada C2M_CONF_TTL s. -> tupla de pastas a mais (vazia sem o arquivo)."""
+    pm = ntpath if windows else posixpath
+    path = ntpath.join(MW_WIN_DIR, "conf", "instalacao.env") if windows else MW_LINUX_CONF
+    now = time.monotonic()
+    hit = _c2m_conf_cache.get(path)
+    if hit and now - hit[0] < C2M_CONF_TTL:
+        return hit[1]
+    out = []
+    for line in mw_read_text(path, 8192).splitlines():
+        k, sep, v = line.strip().partition("=")
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[7:].strip()
+        v = v.strip().strip("\"'").strip()
+        if not sep or k not in C2M_CONF_KEYS or not v or "$" in v or "`" in v or "\0" in v:
+            continue
+        if not pm.isabs(v) or (windows and not ntpath.splitdrive(v)[0]):
+            continue
+        v = pm.normpath(v)
+        if pm.dirname(v.rstrip(pm.sep) or pm.sep) == (v.rstrip(pm.sep) or pm.sep):   # raiz: nunca
+            continue
+        if v not in out:
+            out.append(v)
+    _c2m_conf_cache[path] = (now, tuple(out))
+    return tuple(out)
+
+
+def c2m_secret(path, windows=None):
+    """Caminho (absoluto) é segredo do C2 Manager Web? Comparação por componentes do caminho normalizado."""
+    windows = IS_WINDOWS if windows is None else windows
+    pm = ntpath if windows else posixpath
+    if not isinstance(path, str) or not path:
+        return False
+
+    def norm(p):
+        return pm.normcase(pm.normpath(p))
+
+    def inside(p, d):
+        d = norm(d)
+        return p == d or p.startswith(d.rstrip(pm.sep) + pm.sep)
+    p = norm(path)
+    dirs, roots = (C2M_WIN_DIRS, C2M_WIN_ENV_ROOTS) if windows else (C2M_LINUX_DIRS, C2M_LINUX_ENV_ROOTS)
+    dirs = tuple(dirs) + c2m_conf_dirs(windows)
+    if any(inside(p, d) for d in dirs):
+        return True
+    return pm.basename(p) == pm.normcase(C2M_ENV_NAME) and any(inside(p, r) and p != norm(r) for r in roots)
+
+
 def fs_name(name):
     """Nome para o Firebase: bytes que não são UTF-8 (Linux) viram U+FFFD; até 255 caracteres."""
     with contextlib.suppress(UnicodeError):
@@ -19889,6 +19966,8 @@ class FileReceiver:
             raise FileError("destino_invalido", "subpasta inválida: %s" % clip(d["subdir"], 200))
         if d.get("dest_path") is not None and not file_dest_ok(d["dest_path"]):
             raise FileError("destino_invalido", "destino inválido para este servidor: %s" % clip(d["dest_path"], 300))
+        if d.get("dest_path") is not None and self.write_blocked(d["dest_path"]):     # 2.35
+            raise FileError("bloqueado", "destino bloqueado (segredo): %s" % clip(d["dest_path"], 300))
         now_ms = self.live.server_now() * 1000
         if d["expires_at"] <= now_ms:
             raise FileError("expirado", "pedido expirado antes de ser recebido")
@@ -20140,6 +20219,8 @@ class FileReceiver:
         """Copia para dest_path: troca atômica (temporário na mesma pasta + os.replace), com .bak do anterior."""
         dest = job["dest_path"]
         parent = os.path.dirname(dest)
+        if self.write_blocked(dest):                      # 2.35: de novo na hora de gravar (link criado depois)
+            raise FileError("bloqueado", "destino bloqueado (segredo): %s" % clip(dest, 300))
         if not os.path.isdir(parent):
             raise FileError("destino_invalido", "a pasta de destino não existe: %s" % parent)
         exists = os.path.lexists(dest)
@@ -20213,6 +20294,15 @@ class FileReceiver:
     def blocked_any(self, path):
         """Bloqueado pelo caminho pedido (normalizado) ou pelo destino real (links resolvidos)."""
         return self.blocked(os.path.normpath(path)) or self.blocked(os.path.realpath(path))
+
+    def write_blocked(self, path):
+        """2.35 (auditor): ESCRITA pela central (dest_path, pull com apagar, apagar): os segredos do monitor
+        (blocked_any) e também os do C2 Manager Web (c2m_secret), pelo caminho pedido, pelo destino real e, no
+        Windows, pela forma normalizada do diag_win_norm (B-3)."""
+        if self.blocked_any(path) or c2m_secret(os.path.normpath(path)) or c2m_secret(os.path.realpath(path)):
+            return True
+        # B-3: no Windows também como o Windows abre (8.3 expandido, sem ':fluxo' nem ponto/espaço no fim)
+        return bool(IS_WINDOWS and len(path) > 2 and path[1:2] == ":" and c2m_secret(diag_win_norm(path)[0]))
 
     # ---- listagens (v2.22, thread 'arquivos-lista') ----
     def fs_load(self):
@@ -20444,6 +20534,8 @@ class FileReceiver:
             raise FileError("fora_ia_tmp", "pedido marcado ia_tmp fora da pasta temporária da IA (nada lido nem "
                                            "apagado): %s" % clip(real, 200))
         job["apagar"] = d.get("apagar") is True           # vai no pull_status (as regras do pull_ack leem)
+        if job["apagar"] and self.write_blocked(d["path"]):   # 2.35: ler é livre; apagar segredo do C2 Manager, não
+            raise FileError("bloqueado", "apagar bloqueado (segredo): %s" % clip(real, 200))
         if d.get("apagar") is True:                       # 2.31: só dentro de files.delete_dirs (ou da ia-tmp)
             dirs = self.delete_dirs()
             if not ia and not any(path_inside(real, x) or (tar and path_inside(real + os.sep + "x", x)) for x in dirs):
@@ -20893,7 +20985,7 @@ class FileReceiver:
                 in_ia = isinstance(p, str) and ia is not None and self.ia_child(p, ia)
                 if not isinstance(p, str) or not (in_ia or any(path_inside(p, x) for x in dirs)):
                     raise FileError("apagar_nao_permitido", "fora de files.delete_dirs: %s" % clip(str(p), 200))
-                if self.blocked_any(p):
+                if self.write_blocked(p):                 # 2.35: também os segredos do C2 Manager Web
                     raise FileError("bloqueado", "arquivo bloqueado (segredo): %s" % clip(p, 200))
                 def check(s, p=p, f=f):
                     if not stat.S_ISREG(s.st_mode) or [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns] != [
@@ -21630,7 +21722,8 @@ def diag_blocked(ctx, path):
     sync = os.path.realpath(getattr(ctx, "sync_dir", None) or os.path.join(base, SYNC_DIR))
     inbox, w = os.path.realpath(os.path.join(base, FILE_DIR)), diag_windows(ctx)
     for p in diag_forms(ctx, path):
-        if fs_blocked(p, agent, sync, inbox, w) or diag_mesh_secret(p, w) or diag_name_secret(p, w):
+        if fs_blocked(p, agent, sync, inbox, w) or diag_mesh_secret(p, w) or diag_name_secret(p, w) or \
+                c2m_secret(p, w):                         # 2.35: segredos do C2 Manager Web (só no canal da IA)
             return True
         if not w and diag_kernel_blocked(p):              # rt2b (D7): memória e equivalentes
             return True
@@ -24552,7 +24645,7 @@ class MeshKeeper:
         for passo in MESH_STEPS[MESH_STEPS.index(first):]:
             if passo == "reinstalar" and (cap or loc.facts()["installed"]):
                 self.say("Acesso remoto: recuperação para em matar_orfao (%s)" % (
-                    "ordem Reiniciar" if manual else "sem_kvm" if cap else
+                    "ordem Reiniciar" if manual else (extra or {}).get("motivo") or "sem_kvm" if cap else
                     "executável e serviço presentes: reinstalar só pela ordem Reinstalar"))
                 break
             res, err = self.rec_step(passo, loc, key, meshid, sd)
@@ -24749,7 +24842,8 @@ class MeshKeeper:
         """2.33: termina (mesh_kill, pelo caminho real da imagem) os MeshAgent órfãos e, com mais de MESH_PROCS_MAX,
         os filhos antigos (mesh_excess_plan); nunca o processo do serviço. 2.34: também os --slave presos (linha de
         comando de cada MeshAgent por mesh_proc_cmdline; "-kvm1" de qualquer usuário conta como Área de Trabalho viva),
-        com recovery motivo slave_preso. Fora do limite de 3/h da recuperação.
+        com recovery motivo slave_preso. Fora do limite de 3/h da recuperação; 2.35: --slave terminados sem nenhum
+        -kvm1 vivo = slave_restart (restart do serviço, dentro do limite comum, nunca reinstala).
         Registro no log e em mesh_status.recovery (motivo excesso_processos, quantos, pids, total; alerta com mais de
         MESH_PROCS_ALERT) e o ciclo é acordado para publicar. -> processos que sobraram."""
         fam = mesh_family([p for p, _ in procs])
@@ -24800,7 +24894,30 @@ class MeshKeeper:
         self.save()
         self.wake_ev.set()                                # o ciclo publica mesh_status (recovery) já
         gone = set(done)
+        if slaves and not kvm:
+            self.slave_restart(svc, {"motivo": why, "pid": svc, "quantos": len(done), "total": total, "pids": ids,
+                                     "alerta": total > MESH_PROCS_ALERT})
         return [(p, x) for p, x in procs if p not in gone]
+
+    def slave_restart(self, svc, extra):
+        """2.35: --slave terminados à força sem nenhum -kvm1 vivo = reinicia o serviço logo em seguida (Cescom-Windows:
+        depois disso o serviço parava de criar o -kvm1 — agentcore.c reaproveita o REMOTE_DESKTOP_STREAM velho e não chama
+        kvm_relay_setup — e a Área de Trabalho ficava preta até um restart). Mesmo recover(..., "reiniciar") do sem_kvm:
+        limite comum de 3/h e 10/dia, para em matar_orfao (nunca reinstala). Só com o acesso remoto ligado e sem o
+        "Derrubar" da central. -> o que aconteceu (texto curto, para log e testes)."""
+        gd, sd = self.st["switch"], self.st["server"]
+        if not (gd and gd["enabled"] and sd and sd["enabled"]) or self.expired(sd) or self.st["central_stop"]:
+            return "desligado"
+        loc = MeshLocal()
+        self.say("Acesso remoto: --slave terminados sem Área de Trabalho (-kvm1) viva: reiniciando o serviço %s "
+                 "(slave_preso)" % loc.service)
+        try:
+            self.recover(loc, None, "", sd, "reiniciar", why="slave_preso: --slave terminados sem -kvm1 (serviço %d)"
+                         % svc, extra=extra)
+        except MeshError as e:
+            self.say("Acesso remoto: slave_preso: %s" % e)
+            return "falhou"
+        return "reiniciado"
 
     # ---- 2.30: ordens c2-mesh-ctl-v1 ----
     def ctl_check(self, d, on, key, now_ms):
@@ -25258,10 +25375,21 @@ def url_origin(url):
 
 
 # estado desta partida que vai no status: recusa pendente (dict do update_refused) e origem fora da padrão
-UPDATE_STATE = {"refused": None,
+UPDATE_STATE = {"refused": None, "hold": None,
                 "origin": url_origin(UPDATE_URL) if UPDATE_URL != UPDATE_URL_DEFAULT else
                 clip("recusada (só https): " + url_origin(UPDATE_URL_ENV), 256) if UPDATE_URL_ENV and
                 UPDATE_URL_ENV != UPDATE_URL else ""}
+
+
+def update_hold_doc(acfg):
+    """2.35: status.update_hold enquanto o agent_config manda segurar a autoatualização (update.hold): {at (desde
+    quando, nesta partida), version (opcional: versão nova conferida e não instalada)}; None = sem hold."""
+    if acfg is None or not acfg.hold():
+        UPDATE_STATE["hold"] = None
+        return None
+    if not UPDATE_STATE.get("hold"):
+        UPDATE_STATE["hold"] = {"at": utc_iso(time.time())}
+    return dict(UPDATE_STATE["hold"])
 
 
 # ---- 2.28 alerta do instalador ----
@@ -25603,6 +25731,8 @@ class Updater:
             if version_tuple(new) <= version_tuple(VERSION):
                 UPDATE_STATE["refused"] = None
                 self.note, self.alert = "em dia (publicada: %s)" % new, ""
+                if update_hold_doc(self.acfg):
+                    UPDATE_STATE["hold"].pop("version", None)
                 return False
             last = self.last_issued()
             if rel["issued_at"] < last:
@@ -25613,6 +25743,13 @@ class Updater:
         except ReleaseError as e:
             return self.refuse(e)
         UPDATE_STATE["refused"] = None
+        if update_hold_doc(self.acfg):                # 2.35: update.hold = conferida, mas não instala
+            self.waiting = 0
+            if UPDATE_STATE["hold"].get("version") != new:
+                self.say("Atualização: versão %s disponível, mas segurada pela central (update.hold)" % new)
+            UPDATE_STATE["hold"]["version"] = new
+            self.note = "versão %s disponível; segurada pela central (update.hold)" % new
+            return False
         self.waiting = self.acfg.window_wait() if self.acfg is not None else 0
         if self.waiting:
             self.note = "versão %s disponível; aguardando a janela de atualização (%s h)" % (
@@ -30610,7 +30747,10 @@ def svc_report(ident, out=print):
 MW_TAG = "c2-mw-install-v1"
 MW_MANIFEST_NAME = "manifesto-manager-web.json"     # nome da mensagem c2-release-v1 (não vale por outro arquivo)
 MW_MANIFEST_FMT = "c2-mw-manifest-v1"
-MW_KEY_PREFIX = "c2rel-m-"                          # só a chave de release derivada da senha mestra (Sentinela §16)
+MW_KEY_PREFIX = "c2rel-m-"                          # chave de release derivada da senha mestra (Sentinela §16)
+# 2.35 (auditor): também a chave do Secure Enclave, reserva para o manifesto. A pública sai SÓ do RELEASE_KEYS embutido
+# (release_verify), nunca de configuração; a separação de domínio continua (nome do manifesto + c2-mw-manifest-v1).
+MW_KEY_IDS = ("c2rel-2026a",)
 MW_HOSTS = ("firebasestorage.googleapis.com", "storage.googleapis.com")   # Storage privado da central (só https)
 MW_ACTIONS = ("install", "update", "reinstall", "rollback", "verify", "remove")
 MW_DOWNLOAD = ("install", "update", "reinstall")    # ações que baixam pacote (com passos)
@@ -30963,14 +31103,15 @@ def mw_get(url, limit, path=None, size=None, progress=None, stop=None):
 
 # ---- manifesto ----
 def mw_manifest(data, d, step, keys=None):
-    """Confere o manifesto baixado (release_verify, chave da mestra) e devolve o JSON. Exige versão/build da ordem e o
+    """Confere o manifesto baixado (release_verify, chave da mestra ou c2rel-2026a) e devolve o JSON. Exige versão/build da ordem e o
     sha256/tamanho do pacote da plataforma iguais aos do passo."""
     try:
         rel = release_verify(MW_MANIFEST_NAME, data, keys=keys)
     except ReleaseError as e:
         raise MwError("manifesto", "manifesto não confere (%s: %s)" % (e.code, e))
-    if not rel["keyid"].startswith(MW_KEY_PREFIX):
-        raise MwError("manifesto", "manifesto assinado com a chave %s (exigida a de release da mestra)" % rel["keyid"])
+    if not (rel["keyid"].startswith(MW_KEY_PREFIX) or rel["keyid"] in MW_KEY_IDS):
+        raise MwError("manifesto", "manifesto assinado com a chave %s (exigida a de release da mestra ou a do Secure "
+                      "Enclave)" % rel["keyid"])
     try:
         m = json.loads(rel["body"].decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -31995,4 +32136,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.34.1:20261201T171953Z:B1S/uJ8Zy4RAAjMpiX+zEhuZPdc9ayxPxccxgVdeAcsMdZ+DugiR9LDGPFdJHcdCdepqSbtBUSrOHyllllHc2w==
+# c2sig:v1:c2rel-2026a:2.35.0:20261201T181529Z:ShFwW06hbL5WgiTxL8TKEM3RKfn+j1+XdXKwftQ1MpdTAON0EwPqwgzkF/U5KfqV5qdjvaTfFhWUFn79fpCDPA==
