@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.34.0"
+VERSION = "2.34.1"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -23686,7 +23686,8 @@ def win_proc_user_sid(pid, k32=None, advapi=None):
                 if not advapi.GetTokenInformation(tok, 1, buf, 256, ctypes.byref(need)):     # TokenUser
                     return None
                 txt = ctypes.c_wchar_p()
-                if not advapi.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(buf).value, ctypes.byref(txt)):
+                if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(ctypes.c_void_p.from_buffer(buf).value),
+                                                   ctypes.byref(txt)):
                     return None
                 v = txt.value
                 k32.LocalFree(txt)
@@ -23695,7 +23696,7 @@ def win_proc_user_sid(pid, k32=None, advapi=None):
                 k32.CloseHandle(tok)
         finally:
             k32.CloseHandle(ctypes.c_void_p(h))
-    except (AttributeError, OSError, ValueError, TypeError):
+    except (AttributeError, OSError, ValueError, TypeError, ctypes.ArgumentError):   # 2.34.1: ponteiro de 64 bits
         return None
 
 
@@ -31994,4 +31995,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.34.0:20261201T145927Z:UYrHlzncWsgNbAhAKIEINqyJCA+/S4uqtdAKi8y0Z6DgWlJ7WjFvTPD3vgjB6eD2eawG1FaA26CDlNGPL+AWfg==
+# c2sig:v1:c2rel-2026a:2.34.1:20261201T171953Z:B1S/uJ8Zy4RAAjMpiX+zEhuZPdc9ayxPxccxgVdeAcsMdZ+DugiR9LDGPFdJHcdCdepqSbtBUSrOHyllllHc2w==
