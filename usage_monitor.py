@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.33.0"
+VERSION = "2.34.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -4612,8 +4612,8 @@ HB_POLL = 5                      # s entre verificações da thread do heartbeat
 HB_BACKOFF, HB_BACKOFF_MAX = 15, 60   # espera após falha do heartbeat: 15 s, 30 s, 60 s, 60 s...
 HB_SUFFIX = ".hb"                 # live_path(log) + HB_SUFFIX, em RAM (/dev/shm): último heartbeat / falhas (para o --view)
 SIGNAL_KEYS = ("release", "config_at", "catalog_at", "agent_config_at", "rename_at",
-               "file_at", "mesh_at", "svc_at", "crypto_at", "mw_at")   # avisos da central em signals/<sid> (v2.6.1; v2.11;
-                                                                # v2.14; v2.19; v2.24; v2.28; 2.29)
+               "file_at", "mesh_at", "svc_at", "crypto_at", "mw_at", "mesh_kvm_at")   # avisos da central em signals/<sid>
+                                                                # (v2.6.1; v2.11; v2.14; v2.19; v2.24; v2.28; 2.29; 2.34)
 RENAME_REFRESH = 6 * 3600        # s entre releituras de garantia de rename/<sid> (o aviso signals/<sid>/rename_at antecipa)
 RENAME_RETRY = 300               # s até tentar de novo uma leitura/confirmação de renome que falhou
 NAME_MAX = 80                    # empresa e nome do servidor: até 80 caracteres (--empresa/--nome, renome pela central)
@@ -6586,6 +6586,9 @@ class SyncManager:
         if cur["mw_at"] != prev["mw_at"] and getattr(self, "mw", None) is not None:
             self.mw.wake()
             woke.append("mw")
+        if cur["mesh_kvm_at"] != prev["mesh_kvm_at"] and self.mesh is not None:
+            self.mesh.kvm_signal(cur["mesh_kvm_at"])       # 2.34: Área de Trabalho/Terminal aberto na central
+            woke.append("mesh_kvm")
         return woke
 
     def check_rename(self):
@@ -22471,7 +22474,7 @@ MESH_CMD_TIMEOUT = 300                 # s por -fullinstall/-fulluninstall
 MESH_BLOCK_WAITS = (10, 30)            # s entre novas tentativas quando o Windows nega executar o instalador (v2.25.5:
                                        # antivírus ainda analisando o arquivo recém-baixado; LFNeto, Windows 10 Pro)
 MESH_INFO_TIMEOUT = 30                 # s por -nodeid/-info/sc/systemctl
-MESH_START_WAIT = 15                   # s esperando o serviço chegar a "rodando" depois de iniciar
+MESH_START_WAIT = 60                   # s esperando o serviço chegar a "rodando" depois de iniciar
 MESH_NODE_WAITS = (5, 15, 30, 60)      # s antes de cada leitura do nodeid depois de instalar (v2.25: o NodeId do
                                        # registro pode ser o da instalação anterior até o MeshAgent novo conectar)
 MESH_CONFIRM_AFTER = 120               # s: ciclo extra depois de uma instalação, para confirmar o nodeid
@@ -23342,7 +23345,24 @@ MESH_DLLS = {}                          # testes: {"kernel32": falsa, "iphlpapi"
 # do executável fixo, fora do limite de MESH_REC_HOUR/DAY; nunca o processo do serviço
 MESH_PROCS_MAX = 5                      # acima disto, filhos do serviço mais velhos que MESH_CHILD_MAX_S são terminados
 MESH_CHILD_MAX_S = 600                  # s: idade do filho (que não é o da sessão atual = o mais novo) para terminar
+# 2.34 (incidente Cescom-Windows, 255 processos): cada getclip da Área de Trabalho abre um `MeshAgent.exe --slave` na
+# sessão do usuário (clipboard.dispatchRead → ScriptContainer, linha de comando exatamente "--slave"); se a leitura da
+# área de transferência trava ele fica pendurado e o "Automatic Clipboard" manda um por segundo. Filho do serviço com
+# linha de comando exatamente "--slave" e mais de MESH_SLAVE_MAX_S = preso (sempre, sem esperar MESH_PROCS_MAX); sem
+# nenhum "-kvm1" vivo (Área de Trabalho fechada) = todos os --slave do serviço.
+MESH_SLAVE_MAX_S = 60
+MESH_SLAVE_GRACE_S = 15                 # s: sem -kvm1, carência do --slave (leitura legítima que acabou de começar)
 MESH_PROCS_ALERT = 20                   # acima disto: recovery.alerta = true (a central avisa)
+# 2.34 (incidente Cescom-Windows: serviço no ar e conectado sem criar o MeshAgent.exe -kvm1 da Área de Trabalho nem o
+# do Terminal, tela preta por 5 h): a central grava signals/{sid}/mesh_kvm_at ao abrir a Área de Trabalho/Terminal;
+# sem nenhum filho do processo do serviço (PID pelo SCM/MainPID) em MESH_KVM_WAIT s = só o restart do serviço (degraus
+# reiniciar → matar_orfao, no limite de 3/h e 10/dia; nunca reinstala, nunca logoff/reboot)
+MESH_KVM_WAIT = 30                      # s esperando um filho do serviço depois do aviso (e de novo depois do restart)
+MESH_KVM_POLL = 2                       # s entre as conferências da lista de processos
+MESH_KVM_FRESH = 120                    # s: aviso mais velho que isto (relógio do Firebase) é ignorado
+MESH_START_RETRY = 5                    # s: start repetido se o serviço voltou a STOPPED (o 1º caiu em STOP_PENDING)
+MESH_X_NAMES = ("Xorg", "Xwayland", "X")   # Linux: sessão gráfica (a Área de Trabalho só existe com uma delas)
+mesh_now, mesh_sleep = time.time, time.sleep   # testes trocam (serviço que demora a parar, sem esperar de verdade)
 
 
 def mesh_ctl_canon(sid, d):
@@ -23374,6 +23394,59 @@ def win_handle_image(k, h):
     """Caminho completo da imagem do processo do handle (QueryFullProcessImageNameW) ou ''."""
     buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_uint32(1024)
     return buf.value if k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(n)) else ""
+
+
+def win_handle_created(k, h):
+    """2.34: hora de criação (FILETIME, 100 ns) do processo do handle (GetProcessTimes) ou None."""
+    try:
+        t = [ctypes.c_uint64() for _ in range(4)]
+        if not k.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(x) for x in t]):
+            return None
+        return int(t[0].value) or None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def win_handle_ppid(nt, h, psize=None):
+    """2.34: pai (InheritedFromUniqueProcessId) do processo do handle, pelo NtQueryInformationProcess(0,
+    PROCESS_BASIC_INFORMATION) nesse handle, ou None."""
+    if nt is None:
+        return None
+    ps = psize or WIN_PSIZE
+    try:
+        buf, ret = ctypes.create_string_buffer(6 * ps), ctypes.c_uint32()
+        if nt.NtQueryInformationProcess(ctypes.c_void_p(h), 0, buf, 6 * ps, ctypes.byref(ret)) != 0:
+            return None
+        return struct.unpack_from("<Q" if ps == 8 else "<I", buf.raw, 5 * ps)[0]
+    except (AttributeError, OSError, TypeError, ValueError, struct.error):
+        return None
+
+
+def win_pid_created(k, pid):
+    """2.34: hora de criação do processo pid (handle QUERY_LIMITED próprio) ou None."""
+    with contextlib.suppress(AttributeError, TypeError):
+        k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return None
+    try:
+        return win_handle_created(k, h)
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
+
+
+def mesh_lineage_ok(check, ppid, created, svc_created):
+    """2.34 (condição do auditor): o processo prestes a ser terminado, lido no PRÓPRIO objeto (handle/pidfd), é o
+    planejado. check {"svc", "ppid"} (filho/neto do serviço): pai = o da foto (que chega ao serviço do SCM/fonte
+    autoritativa) e criado depois do serviço; check {"created"} (órfão, que por definição não descende do serviço):
+    mesma hora de criação da foto (sem reuso de PID). None = sem conferência extra."""
+    if check is None:
+        return True
+    if created is None:
+        return False
+    if "created" in check:
+        return check["created"] is not None and created == check["created"]
+    return svc_created is not None and ppid is not None and ppid == check["ppid"] and created > svc_created
 
 
 def win_proc_image(k, pid):
@@ -23476,11 +23549,13 @@ def mesh_same_exe(pid, path):
     return t.endswith(" (deleted)") and os.path.realpath(t[:-10]) == path
 
 
-def mesh_kill(pid, path):
+def mesh_kill(pid, path, check=None):
     """Termina o processo pid se a imagem dele ainda é path (SNT-MSD-07: conferida no mesmo objeto que recebe o sinal,
     sem corrida de reuso de PID): '' = terminado (ou já tinha saído), None = não é mais o MeshAgent (não mexe), texto =
     a falha. Linux: pidfd_open → st_dev/st_ino do exe → pidfd_send_signal (sem pidfd: kill depois da conferência).
-    Windows: um handle só (QUERY_LIMITED_INFORMATION | TERMINATE) → imagem nesse handle → TerminateProcess nele."""
+    Windows: um handle só (QUERY_LIMITED_INFORMATION | TERMINATE) → imagem nesse handle → TerminateProcess nele.
+    2.34: check (mesh_lineage_ok) conferido no mesmo handle/pidfd antes de terminar (pai, hora de criação e a do
+    serviço); não confere = None (não mexe)."""
     if IS_WINDOWS:
         k = mesh_dll("kernel32")
         if k is None:
@@ -23493,6 +23568,11 @@ def mesh_kill(pid, path):
         try:
             if mesh_norm(win_handle_image(k, h) or "?") != mesh_norm(path):
                 return None
+            if check is not None:
+                svc_c = win_pid_created(k, check["svc"]) if "svc" in check else None
+                if not mesh_lineage_ok(check, win_handle_ppid(getattr(source(), "ntdll", None), h),
+                                       win_handle_created(k, h), svc_c):
+                    return None
             return "" if k.TerminateProcess(ctypes.c_void_p(h), 1) else "TerminateProcess negado (processo %d)" % pid
         finally:
             k.CloseHandle(ctypes.c_void_p(h))
@@ -23505,6 +23585,11 @@ def mesh_kill(pid, path):
     try:
         if not mesh_same_exe(pid, path):
             return None
+        if check is not None:
+            st = diag_proc_stat(pid)
+            sv = diag_proc_stat(check["svc"]) if "svc" in check else None
+            if not mesh_lineage_ok(check, st[2] if st else None, st[4] if st else None, sv[4] if sv else None):
+                return None
         if fd is None:
             mesh_kill_pid(pid, signal.SIGKILL)
         else:
@@ -23529,7 +23614,7 @@ def mesh_family(pids):
         now = time.time() * 1e7 + WIN_EPOCH_100NS
         for e in photo or ():
             out[e["pid"]] = {"ppid": e["ppid"], "age": max(0.0, (now - e["create"]) / 1e7) if e["create"] else 1e12,
-                             "sess": e["session"], "name": e["name"]}
+                             "sess": e["session"], "name": e["name"], "created": e["create"] or None}
         return out
     try:
         up = float(read_text(os.path.join(PROC, "uptime"), 200).split()[0])
@@ -23544,7 +23629,8 @@ def mesh_family(pids):
         st = diag_proc_stat(pid)
         if st is None:
             continue
-        out[pid] = {"ppid": st[2], "age": max(0.0, up - st[4] / float(tck)), "sess": st[5], "name": st[0]}
+        out[pid] = {"ppid": st[2], "age": max(0.0, up - st[4] / float(tck)), "sess": st[5], "name": st[0],
+                    "created": st[4]}
         todo.append(st[2])
     return out
 
@@ -23649,19 +23735,94 @@ def mesh_service_pid(service, pids, fam=None):
            and mesh_proc_privileged(p) is True]
     if len(hit) == 1:
         return hit[0]
-    rc, out = mesh_exec([SYSTEMCTL, "show", "-p", "MainPID", unit], timeout=30)
+    return mesh_main_pid(service)
+
+
+def mesh_main_pid(service):
+    """2.34: PID do serviço só pela fonte autoritativa: Windows = SCM; Linux = systemctl show -p MainPID. None = não
+    identificado (a detecção sem_kvm não age)."""
+    if IS_WINDOWS:
+        return win_service_pid(service)
+    rc, out = mesh_exec([SYSTEMCTL, "show", "-p", "MainPID", service + ".service"], timeout=30)
     m = re.search(r"^MainPID=(\d+)\s*$", out or "", re.M) if rc == 0 else None
     return int(m.group(1)) if m and int(m.group(1)) > 0 else None
 
 
-def mesh_excess_plan(fam, ms, svc):
+def mesh_photo():
+    """2.34: {pid: {"ppid", "age", "sess", "name"}} de todos os processos (Windows: a foto do NtQuerySystemInformation;
+    Linux: /proc/<pid>/stat de cada um). Só lê. Sem foto = {}."""
+    if IS_WINDOWS:
+        return mesh_family(())
+    try:
+        names = [int(n) for n in os.listdir(PROC) if n.isdigit()]
+    except OSError:
+        return {}
+    try:
+        up = float(read_text(os.path.join(PROC, "uptime"), 200).split()[0])
+    except (ValueError, IndexError):
+        return {}
+    tck, out = diag_clk_tck(), {}
+    for pid in names:
+        st = diag_proc_stat(pid)
+        if st is not None:
+            out[pid] = {"ppid": st[2], "age": max(0.0, up - st[4] / float(tck)), "sess": st[5], "name": st[0]}
+    return out
+
+
+def mesh_children(svc, photo=None):
+    """2.34: [(pid, nome)] dos filhos vivos do processo do serviço (pai = svc e mais novos que ele: sem reuso de PID)
+    ou None (sem foto ou serviço fora dela: não dá para dizer)."""
+    photo = mesh_photo() if photo is None else photo
+    me = photo.get(svc)
+    if me is None:
+        return None
+    return sorted((p, e["name"]) for p, e in photo.items() if p != svc and e["ppid"] == svc and e["age"] <= me["age"])
+
+
+def mesh_interactive(photo):
+    """2.34: há sessão interativa? Windows: algum processo numa sessão ≥ 1 (console/RDP, inclusive a tela de logon);
+    Linux: um servidor gráfico (MESH_X_NAMES) rodando."""
+    if IS_WINDOWS:
+        return any((e.get("sess") or 0) >= 1 for e in photo.values())
+    return any(e["name"] in MESH_X_NAMES for e in photo.values())
+
+
+def mesh_proc_cmdline(pid):
+    """2.34: linha de comando do processo (texto) ou None (sem permissão/sem suporte/saiu). Windows: win_proc_cmdline
+    (OpenProcess + NtQueryInformationProcess 60); Linux: /proc/<pid>/cmdline com os argumentos separados por espaço."""
+    if IS_WINDOWS:
+        return win_proc_cmdline(mesh_dll("kernel32"), getattr(source(), "ntdll", None), pid)
+    try:
+        with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
+            raw = f.read(8192)
+    except OSError:
+        return None
+    return " ".join(x.decode("utf-8", "replace") for x in raw.split(b"\0") if x)
+
+
+def mesh_is_slave(cmd):
+    """2.34: linha de comando exatamente "--slave" (o ScriptContainer do MeshAgent passa só isso, sem o executável)."""
+    return isinstance(cmd, str) and cmd.strip() == "--slave"
+
+
+def mesh_has_kvm(cmd):
+    """2.34: processo da Área de Trabalho ("-kvm1" entre os argumentos). Linha de comando ilegível (None) = pode ser
+    (nunca conta como "sem Área de Trabalho")."""
+    return cmd is None or (isinstance(cmd, str) and "-kvm1" in cmd.split())
+
+
+def mesh_excess_plan(fam, ms, svc, cmd=None, kvm=True):
     """2.33: (pid do serviço ou None, [(pid, motivo)] a terminar) entre os processos ms do executável fixo (só os de
     root/SYSTEM: proc_guard já tirou os de outro usuário). svc = o processo do serviço pela fonte autoritativa
     (mesh_service_pid: SCM/MainPID/cgroup; Sentinela B1). Órfão = processo cuja linha de pais (entre os MeshAgent, pai
-    vivo e mais velho que o filho: sem reuso de PID) não chega ao serviço. Com mais de MESH_PROCS_MAX no total, também
-    os filhos/netos do serviço com mais de MESH_CHILD_MAX_S, menos o mais novo (o da sessão atual). Serviço não
+    vivo e mais velho que o filho: sem reuso de PID) não chega ao serviço. 2.34: filho/neto do serviço com linha de
+    comando (cmd {pid: texto|None}) exatamente "--slave" e mais de MESH_SLAVE_MAX_S = slave_preso, sempre; com kvm
+    False (nenhum -kvm1 vivo), todos os --slave do serviço com mais de MESH_SLAVE_GRACE_S. Com mais de MESH_PROCS_MAX no total (sem os já marcados),
+    também os filhos/netos do serviço com mais de MESH_CHILD_MAX_S, menos o mais novo que não é --slave (o da sessão
+    atual). Serviço não
     identificado ou fora de ms = nada (a escada da recuperação cuida)."""
     ms = {p for p in ms if p in fam}
+    cmd = cmd or {}
     if svc is None or svc not in ms:
         return None, []
 
@@ -23681,9 +23842,13 @@ def mesh_excess_plan(fam, ms, svc):
             kids.append(p)
         else:
             kill.append((p, "orfao"))
-    if len(ms) > MESH_PROCS_MAX and kids:
-        newest = min(kids, key=lambda p: (fam[p]["age"], -p))
-        kill += [(p, "antigo") for p in sorted(kids, key=lambda p: -fam[p]["age"])
+    slaves = {p for p in kids if mesh_is_slave(cmd.get(p)) and fam[p]["age"] > (MESH_SLAVE_MAX_S if kvm else MESH_SLAVE_GRACE_S)}
+    kill += [(p, "slave_preso") for p in sorted(slaves, key=lambda p: -fam[p]["age"])]
+    rest = [p for p in kids if p not in slaves]                  # 2.34: o total conta sem os --slave terminados
+    if len(ms) - len(kill) > MESH_PROCS_MAX and rest:
+        live = [p for p in rest if not mesh_is_slave(cmd.get(p))] or rest   # a sessão atual nunca é um --slave
+        newest = min(live, key=lambda p: (fam[p]["age"], -p))
+        kill += [(p, "antigo") for p in sorted(rest, key=lambda p: -fam[p]["age"])
                  if p != newest and fam[p]["age"] > MESH_CHILD_MAX_S]
     return svc, kill
 
@@ -23778,18 +23943,27 @@ class MeshLocal:
     def unit_files(self):
         return [p for p in (os.path.join(d, self.service + ".service") for d in MESH_UNIT_DIRS) if os.path.isfile(p)]
 
-    def service_state(self):
-        """(existe, rodando) do serviço do MeshAgent."""
+    def svc_code(self):
+        """2.34: 'running' | 'stopped' | 'pending' (START/STOP_PENDING, activating/deactivating...) | 'absent'."""
         if self.os == "windows":
             # rótulos do sc.exe seguem o idioma do Windows (STATE/ESTADO...; Batista, v2.25.1): só o código do estado
-            # (1-7) seguido do nome em inglês, que não é traduzido; 4 = RUNNING
+            # (1-7) seguido do nome em inglês, que não é traduzido; 4 = RUNNING, 1 = STOPPED
             rc, out = mesh_exec(["sc.exe", "query", self.service])
             m = re.search(r":\s*([1-7])\s+[A-Z_]+\s*$", out, re.M)
-            return rc == 0 and m is not None, m is not None and m.group(1) == "4"
-        if self.os != "linux":
-            return False, False
-        exists = bool(self.unit_files())
-        return exists, exists and mesh_exec([SYSTEMCTL, "is-active", "--quiet", self.service])[0] == 0
+            if rc != 0 or m is None:
+                return "absent"
+            return {"4": "running", "1": "stopped"}.get(m.group(1), "pending")
+        if self.os != "linux" or not self.unit_files():
+            return "absent"
+        rc, out = mesh_exec([SYSTEMCTL, "is-active", self.service])
+        if rc == 0:
+            return "running"
+        return "pending" if (out or "").strip() in ("activating", "deactivating", "reloading") else "stopped"
+
+    def service_state(self):
+        """(existe, rodando) do serviço do MeshAgent."""
+        c = self.svc_code()
+        return c != "absent", c == "running"
 
     def facts(self):
         """{'exe', 'service', 'running', 'installed'}: instalado = executável E serviço (só um dos dois = quebrado)."""
@@ -23798,15 +23972,21 @@ class MeshLocal:
         return {"exe": exe, "service": svc, "running": running, "installed": exe and svc}
 
     def start(self):
+        """Inicia e espera RUNNING (até MESH_START_WAIT s). 2.34: se o serviço ainda estava em STOP_PENDING o start é
+        recusado; voltou a STOPPED = repete o start (a cada MESH_START_RETRY s)."""
         cmd = ["sc.exe", "start", self.service] if self.os == "windows" else [SYSTEMCTL, "start", self.service]
         rc, out = mesh_exec(cmd)
-        t_end = time.time() + MESH_START_WAIT
+        t0 = last = mesh_now()
         while True:
-            if self.service_state()[1]:
+            c = self.svc_code()
+            if c == "running":
                 return True, out
-            if time.time() >= t_end:
+            if mesh_now() - t0 >= MESH_START_WAIT:
                 return False, out
-            time.sleep(1)
+            if c == "stopped" and mesh_now() - last >= MESH_START_RETRY:
+                rc, o2 = mesh_exec(cmd)
+                out, last = o2 or out, mesh_now()
+            mesh_sleep(1)
 
     def reg_nodeid(self):
         """Windows: 'node//' + valor NodeId da chave do serviço (gravado pelo próprio MeshAgent quando conecta, já com
@@ -23840,16 +24020,17 @@ class MeshLocal:
         return clip(" ".join(v.split()), 64)
 
     def stop(self):
-        """Para o serviço e espera sair de "rodando" (até MESH_START_WAIT s)."""
+        """Para o serviço e espera STOPPED (até MESH_START_WAIT s). 2.34: STOP_PENDING ainda não é parado (o MeshAgent
+        com filhos demora mais de 15 s; o start logo depois era recusado e a escada ia até reinstalar)."""
         cmd = ["sc.exe", "stop", self.service] if self.os == "windows" else [SYSTEMCTL, "stop", self.service]
         rc, out = mesh_exec(cmd)
-        t_end = time.time() + MESH_START_WAIT
+        t0 = mesh_now()
         while True:
-            if not self.service_state()[1]:
+            if self.svc_code() in ("stopped", "absent"):
                 return True, out
-            if time.time() >= t_end:
+            if mesh_now() - t0 >= MESH_START_WAIT:
                 return False, out
-            time.sleep(1)
+            mesh_sleep(1)
 
     def restart(self):
         ok, out = self.stop()
@@ -23898,6 +24079,7 @@ class MeshKeeper:
         self.rec_log = []                     # 2.30: passos da recuperação deste ciclo ("passo=resultado")
         self.started_at = 0.0                 # 2.30: último start que deu certo (SNT-MSD-06: sobe e cai)
         self.extras_off = 0.0                 # 2.30: até quando o mesh_status sai sem ctl/recovery (regras antigas)
+        self.kvm_req = None                   # 2.34: último signals/{sid}/mesh_kvm_at ainda não conferido
         self.st = self.load()
 
     def say(self, s):
@@ -23911,7 +24093,7 @@ class MeshKeeper:
         st = {"switch": None, "server": None, "revs": {"switch": {}, "server": {}}, "server_seen": False,
               "switch_seen_on": False, "ours": False, "applied_reinstall": None, "installed_mid": "", "state": "", "changed_at": 0,
               "stale_nodeid": "", "central_stop": False, "keep_until": 0, "nonces": {}, "rec": [], "od_last": False,
-              "rec_fail": 0, "rec_last": None}
+              "rec_fail": 0, "rec_last": None, "kvm_last": 0}
         for k in ("switch", "server"):
             if isinstance(d.get(k), dict) and isinstance(d[k].get("enabled"), bool) and mesh_int(d[k].get("rev")):
                 st[k] = d[k]
@@ -23930,7 +24112,7 @@ class MeshKeeper:
         # 2.30: sob demanda (keepalive/stop da central), nonces usados e as recuperações automáticas
         st["central_stop"] = d.get("central_stop") is True
         st["od_last"] = d.get("od_last") is True
-        for k in ("keep_until", "rec_fail"):
+        for k in ("keep_until", "rec_fail", "kvm_last"):
             st[k] = d[k] if mesh_int(d.get(k)) else 0
         if isinstance(d.get("nonces"), dict):
             st["nonces"] = {n: e for n, e in d["nonces"].items() if MESH_NONCE_RE.fullmatch(n) and mesh_int(e)}
@@ -23972,6 +24154,13 @@ class MeshKeeper:
         while not self.stop_ev.is_set():
             if woke or time.time() >= self.next_full:
                 self.wake_ev.clear()
+                if self.kvm_req is not None:
+                    v, self.kvm_req = self.kvm_req, None
+                    try:
+                        self.kvm_check(v)                 # 2.34: até 2 × MESH_KVM_WAIT s; depois o ciclo publica
+                    except Exception as e:
+                        self.say("Acesso remoto: erro interno na conferência da Área de Trabalho (%s: %s)" % (
+                            type(e).__name__, e))
                 try:
                     wait = self.step()
                 except Exception as e:                    # nunca derruba a thread
@@ -24329,23 +24518,26 @@ class MeshKeeper:
                 return False, "espera"
         return True, ""
 
-    def rec_note(self, passo, resultado, origem, esgotada=False):
+    def rec_note(self, passo, resultado, origem, esgotada=False, extra=None):
         hour, day = self.rec_count()
-        self.st["rec_last"] = {"passo": passo, "resultado": clip(resultado, 120), "at": int(self.clock() * 1000),
-                               "origem": origem, "esgotada": esgotada, "hora": hour, "dia": day}
+        self.st["rec_last"] = dict({"passo": passo, "resultado": clip(resultado, 120), "at": int(self.clock() * 1000),
+                                    "origem": origem, "esgotada": esgotada, "hora": hour, "dia": day}, **(extra or {}))
         self.rec_log.append("%s=%s" % (passo, resultado))
         self.say("Acesso remoto: recuperação (%s) — %s: %s" % (origem, passo, resultado))
 
-    def recover(self, loc, key, meshid, sd, first="iniciar", manual=False, why=""):
+    def recover(self, loc, key, meshid, sd, first="iniciar", manual=False, why="", extra=None):
         """Escada start → restart → matar órfão (pelo caminho) + start → reinstalar (fluxo v3, hashes conferidos).
-        manual = ordem restart da central (uma vez, fora do limite); senão conta no limite de 3/h e 10/dia."""
+        manual = ordem restart da central (uma vez, fora do limite); senão conta no limite de 3/h e 10/dia.
+        2.34: a ordem restart e a detecção sem_kvm (extra.motivo) param em matar_orfao; reinstalar só quando o
+        executável ou o serviço sumiram (installed falso). A ordem Reinstalar da central vai direto pelo keep_on."""
         origem = "ordem" if manual else "auto"
+        cap = manual or bool(extra)
         if not manual:
             ok, how = self.rec_allowed()
             if not ok:
                 if how == "esgotada":
                     if not (self.st["rec_last"] or {}).get("esgotada"):
-                        self.rec_note("-", "recuperação esgotada", origem, esgotada=True)
+                        self.rec_note("-", "recuperação esgotada", origem, esgotada=True, extra=extra)
                     self.save()
                     hour, day = self.rec_count()
                     raise MeshError("recuperacao_esgotada", "recuperação esgotada (%d na última hora, %d em 24 h)%s" % (
@@ -24357,8 +24549,13 @@ class MeshKeeper:
                                                                                   (": " + why) if why else ""))
         last = None
         for passo in MESH_STEPS[MESH_STEPS.index(first):]:
+            if passo == "reinstalar" and (cap or loc.facts()["installed"]):
+                self.say("Acesso remoto: recuperação para em matar_orfao (%s)" % (
+                    "ordem Reiniciar" if manual else "sem_kvm" if cap else
+                    "executável e serviço presentes: reinstalar só pela ordem Reinstalar"))
+                break
             res, err = self.rec_step(passo, loc, key, meshid, sd)
-            self.rec_note(passo, res if err is None else "%s (%s)" % (res, err.code), origem)
+            self.rec_note(passo, res if err is None else "%s (%s)" % (res, err.code), origem, extra=extra)
             if err is not None:
                 last = err
                 if err.code in MESH_HALT_CODES:
@@ -24447,6 +24644,77 @@ class MeshKeeper:
         if not ok:
             raise MeshError("parar", "serviço %s não parou%s" % (loc.service, (": " + out[-200:]) if out else ""))
 
+    # ---- 2.34: Área de Trabalho/Terminal sem o processo filho (sem_kvm) ----
+    def kvm_signal(self, v):
+        """signals/{sid}/mesh_kvm_at mudou (thread do heartbeat/avisos): só guarda e acorda a thread do Mesh."""
+        if mesh_int(v):
+            self.kvm_req = v
+            self.wake_ev.set()
+
+    def kvm_wait(self, svc):
+        """Filhos do serviço em até MESH_KVM_WAIT s: lista (achou), [] (nenhum) ou None (sem foto)."""
+        t_end = mesh_now() + MESH_KVM_WAIT
+        while True:
+            kids = mesh_children(svc)
+            if kids is None or kids or mesh_now() >= t_end or self.stop_ev.is_set():
+                return kids
+            self.stop_ev.wait(MESH_KVM_POLL)
+
+    def kvm_check(self, v):
+        """Aviso da central ao abrir a Área de Trabalho/Terminal: o serviço (PID pelo SCM/MainPID) precisa criar um
+        filho (MeshAgent -kvm1 ou o do terminal) em MESH_KVM_WAIT s. Sem nenhum filho = só o restart do serviço
+        (reiniciar → matar_orfao), motivo sem_kvm, no limite de 3/h e 10/dia; havendo filho (de outro operador
+        inclusive) nada. Aviso velho/repetido ignorado. -> o que aconteceu (texto curto, para log e testes)."""
+        if not self.enabled() or not mesh_int(v) or v <= self.st["kvm_last"]:
+            return "ignorado"
+        self.st["kvm_last"] = v
+        self.save()
+        now_ms = self.live.server_now() * 1000
+        if now_ms - v > MESH_KVM_FRESH * 1000 or v > now_ms + MESH_CTL_SKEW:
+            return "velho"
+        gd, sd = self.st["switch"], self.st["server"]
+        if not (gd and gd["enabled"] and sd and sd["enabled"]) or self.expired(sd) or self.st["central_stop"]:
+            return "desligado"
+        loc = MeshLocal()
+        if not loc.os or loc.unsupported():
+            return "sem_suporte"
+        f = loc.facts()
+        if not (f["installed"] and f["running"]):
+            return "parado"                               # a escada normal (ciclo) cuida
+        svc = mesh_main_pid(loc.service)
+        if svc is None:
+            self.say("Acesso remoto: Área de Trabalho aberta, mas o PID do serviço %s não foi identificado (nada "
+                     "feito)" % loc.service)
+            return "sem_pid"
+        if not mesh_interactive(mesh_photo()):
+            self.say("Acesso remoto: Área de Trabalho aberta sem sessão interativa nesta máquina (nada feito)")
+            return "sem_sessao"
+        kids = self.kvm_wait(svc)
+        if kids is None:
+            return "sem_foto"
+        if kids:
+            return "ok"
+        self.say("Acesso remoto: Área de Trabalho/Terminal aberto e o serviço %s (pid %d) não criou nenhum processo "
+                 "filho em %d s: reiniciando o serviço (sem_kvm)" % (loc.service, svc, MESH_KVM_WAIT))
+        extra = {"motivo": "sem_kvm", "pid": svc}
+        try:
+            self.recover(loc, None, "", sd, "reiniciar", why="sem_kvm: sem filho do serviço (pid %d)" % svc,
+                         extra=extra)
+        except MeshError as e:
+            self.say("Acesso remoto: sem_kvm: %s" % e)
+            self.wake_ev.set()
+            return "falhou"
+        nsvc = mesh_main_pid(loc.service)
+        kids = self.kvm_wait(nsvc) if nsvc is not None else None
+        filho = bool(kids)
+        if isinstance(self.st["rec_last"], dict):
+            self.st["rec_last"]["filho"] = filho
+        self.save()
+        self.say("Acesso remoto: sem_kvm: serviço reiniciado (pid %d -> %s); filho depois do restart: %s" % (
+            svc, nsvc if nsvc is not None else "?", "sim" if filho else "não"))
+        self.wake_ev.set()                                # o ciclo publica mesh_status.recovery já
+        return "reiniciado"
+
     def watch(self):
         """Conferência local a cada MESH_WATCH s (sem rede): acorda o ciclo completo só quando há o que fazer (parar
         pelo prazo, serviço caído, travado sem conexão), respeitando o limite da recuperação."""
@@ -24478,7 +24746,9 @@ class MeshKeeper:
 
     def proc_guard(self, procs):
         """2.33: termina (mesh_kill, pelo caminho real da imagem) os MeshAgent órfãos e, com mais de MESH_PROCS_MAX,
-        os filhos antigos (mesh_excess_plan); nunca o processo do serviço. Fora do limite de 3/h da recuperação.
+        os filhos antigos (mesh_excess_plan); nunca o processo do serviço. 2.34: também os --slave presos (linha de
+        comando de cada MeshAgent por mesh_proc_cmdline; "-kvm1" de qualquer usuário conta como Área de Trabalho viva),
+        com recovery motivo slave_preso. Fora do limite de 3/h da recuperação.
         Registro no log e em mesh_status.recovery (motivo excesso_processos, quantos, pids, total; alerta com mais de
         MESH_PROCS_ALERT) e o ciclo é acordado para publicar. -> processos que sobraram."""
         fam = mesh_family([p for p, _ in procs])
@@ -24489,15 +24759,21 @@ class MeshKeeper:
             if other:
                 self.say("Acesso remoto: %d processo(s) do MeshAgent de outro usuário ignorados (%s)" % (
                     len(other), ",".join(map(str, other[:10]))))
-        svc, kill = mesh_excess_plan(fam, priv, mesh_service_pid(MeshLocal().service, sorted(priv), fam))
+        svc = mesh_service_pid(MeshLocal().service, sorted(priv), fam)
+        cmd = {p: mesh_proc_cmdline(p) for p, _ in procs if p != svc} if svc in priv else {}
+        kvm = any(mesh_has_kvm(c) for p, c in cmd.items() if not mesh_is_slave(c))   # 2.34: de qualquer usuário
+        svc, kill = mesh_excess_plan(fam, priv, svc, cmd, kvm)
         if not kill:
             return procs
-        paths, done, fails = dict(procs), [], []
+        paths, done, fails, slaves = dict(procs), [], [], 0
         for pid, why in kill:
-            e = mesh_kill(pid, paths[pid])
+            # 2.34 (auditor): no próprio handle/pidfd, o órfão é o da foto e o filho descende do serviço e é mais novo
+            chk = {"created": fam[pid].get("created")} if why == "orfao" else {"svc": svc, "ppid": fam[pid]["ppid"]}
+            e = mesh_kill(pid, paths[pid], chk)
             self.say_kill(pid, paths[pid], e if e is None or e else "terminado (%s)" % why)
             if e == "":
                 done.append(pid)
+                slaves += why == "slave_preso"
             elif e:
                 fails.append(pid)
         total = len(priv)
@@ -24509,13 +24785,15 @@ class MeshKeeper:
                 break
             ids = nxt
         hour, day = self.rec_count()
-        res = "excesso_processos: %d de %d terminados (serviço %d)%s" % (
-            len(done), total, svc, "; %d recusados" % len(fails) if fails else "")
+        why = "slave_preso" if slaves else "excesso_processos"       # 2.34: --slave presos (getclip) têm motivo próprio
+        res = "%s: %d de %d terminados (serviço %d)%s%s" % (
+            why, len(done), total, svc, "; %d --slave" % slaves if slaves and slaves != len(done) else "",
+            "; %d recusados" % len(fails) if fails else "")
         self.st["rec_last"] = {"passo": "-", "resultado": clip(res, 120), "at": int(self.clock() * 1000),
                                "origem": "auto", "esgotada": False, "hora": hour, "dia": day,
-                               "motivo": "excesso_processos", "quantos": len(done), "total": total, "pids": ids,
+                               "motivo": why, "quantos": len(done), "total": total, "pids": ids,
                                "alerta": total > MESH_PROCS_ALERT}
-        self.rec_log.append("excesso_processos=%d/%d" % (len(done), total))
+        self.rec_log.append("%s=%d/%d" % (why, len(done), total))
         self.say("Acesso remoto: %s%s" % (res, " — ALERTA: %d processos do MeshAgent" % total
                                             if total > MESH_PROCS_ALERT else ""))
         self.save()
@@ -24822,7 +25100,8 @@ class MeshKeeper:
         rl = self.st["rec_last"]
         if isinstance(rl, dict):
             doc["recovery"] = {k: rl[k] for k in ("passo", "resultado", "at", "origem", "esgotada", "hora", "dia",
-                                                  "motivo", "quantos", "total", "pids", "alerta") if k in rl}
+                                                  "motivo", "quantos", "total", "pids", "alerta", "pid", "filho")
+                               if k in rl}
         now_ms = int(time.time() * 1000)
         if doc["state"] != self.st["state"] or not self.st["changed_at"]:
             self.st.update(state=doc["state"], changed_at=now_ms)
@@ -31715,4 +31994,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.33.0:20261201T120809Z:lnxWaGiVrWYvEoh4F8KiRnq5vhK3SCe8doMil+xPYVHDotHojl4h5si6pAhbeBX9joklsOPSCA7/MlS6PxWCdA==
+# c2sig:v1:c2rel-2026a:2.34.0:20261201T145927Z:UYrHlzncWsgNbAhAKIEINqyJCA+/S4uqtdAKi8y0Z6DgWlJ7WjFvTPD3vgjB6eD2eawG1FaA26CDlNGPL+AWfg==
