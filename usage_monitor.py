@@ -108,7 +108,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.31.0"
+VERSION = "2.32.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -3955,6 +3955,78 @@ def win_private_acl(path, directory=False, advapi=None, k32=None):
         return False
 
 
+WIN_OWNER_INFO = 0x00000001                       # OWNER_SECURITY_INFORMATION
+WIN_REPARSE = 0x400                               # FILE_ATTRIBUTE_REPARSE_POINT (junção, link)
+WIN_OWNERS_OK = ("S-1-5-18", "S-1-5-32-544")      # SYSTEM, Administradores
+
+
+def win_owner_sid(path, advapi=None, k32=None):
+    """SID (texto) do dono de path, ou None."""
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    k32 = k32 if k32 is not None else win_dll("kernel32")
+    if advapi is None:
+        return None
+    owner, psd, txt = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_wchar_p()
+    try:
+        if advapi.GetNamedSecurityInfoW(ctypes.c_wchar_p(os.path.abspath(path)), WIN_SE_FILE_OBJECT, WIN_OWNER_INFO,
+                                        ctypes.byref(owner), None, None, None, ctypes.byref(psd)) != 0:
+            return None
+        try:
+            if not advapi.ConvertSidToStringSidW(owner, ctypes.byref(txt)):
+                return None
+            v = txt.value
+            if k32 is not None:
+                k32.LocalFree(txt)
+            return v
+        finally:
+            if k32 is not None:
+                k32.LocalFree(psd)
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def win_set_owner_admins(path, advapi=None, k32=None):
+    """Dono de path = Administradores (o agente roda como SYSTEM). True = trocado."""
+    advapi = advapi if advapi is not None else win_dll("advapi32")
+    k32 = k32 if k32 is not None else win_dll("kernel32")
+    if advapi is None:
+        return False
+    sid = ctypes.c_void_p()
+    try:
+        if not advapi.ConvertStringSidToSidW(ctypes.c_wchar_p(WIN_OWNERS_OK[1]), ctypes.byref(sid)):
+            return False
+        try:
+            return advapi.SetNamedSecurityInfoW(ctypes.c_wchar_p(os.path.abspath(path)), WIN_SE_FILE_OBJECT,
+                                                WIN_OWNER_INFO, sid, None, None, None) == 0
+        finally:
+            if k32 is not None:
+                k32.LocalFree(sid)
+    except (AttributeError, OSError, ValueError, TypeError):
+        return False
+
+
+def win_ia_secure(path):
+    """SNT F4: a ia-tmp e a pasta-mãe (C2Monitor) sem junção/reparse point, com a DACL protegida só SYSTEM +
+    Administradores e dono SYSTEM ou Administradores (outro dono = tenta passar para Administradores; não deu =
+    recusa). None = ok; senão o motivo."""
+    for d in (os.path.dirname(path), path):
+        try:
+            st = os.lstat(d)
+        except OSError as ex:
+            return "não consegui conferir %s (%s)" % (d, str(ex)[:120] or type(ex).__name__)
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & WIN_REPARSE or not stat.S_ISDIR(
+                st.st_mode):
+            return "é junção/link ou não é pasta: %s" % d
+        if not win_private_acl(d, directory=True):
+            return "não consegui restringir a ACL: %s" % d
+        own = win_owner_sid(d)
+        if own not in WIN_OWNERS_OK and win_set_owner_admins(d):
+            own = win_owner_sid(d)
+        if own not in WIN_OWNERS_OK:
+            return "o dono de %s não é SYSTEM nem Administradores (%s)" % (d, own or "desconhecido")
+    return None
+
+
 def protect_private(path, directory=False):
     """Restringe um segredo do monitor já existente: Linux 600 (pasta 700) e, rodando como root, dono = root (um
     arquivo deixado por outro usuário, ex. postgres, não fica legível por ele); Windows ACL de win_private_acl.
@@ -5004,7 +5076,8 @@ class CloudSync:
         self.dir = os.path.join(self.base, SYNC_DIR)
         self.acfg = AgentConfig(os.path.join(self.dir, AGENT_CFG_FILE))   # frequências da central (v2.11)
         self.sql_info = {}                # editor SQL (v2.12): sql_cert_fp/sql_proto vão junto se info/<sid> for regravado
-        self.queues = None                # QueueReader (v2.18): detalhe das filas e limites no status (só no coletor)
+        self.ia_tmp = None                # 2.32: pasta temporária da IA pronta (FileReceiver) → info/<sid>/ia_tmp
+        self.queues = None               # QueueReader (v2.18): detalhe das filas e limites no status (só no coletor)
         self.spool = os.path.join(self.dir, "spool")
         self.state_path = os.path.join(self.dir, "state.json")
         self.ram_path = state_ram_path(log)   # cópia de trabalho do estado, em RAM (None sem /dev/shm)
@@ -5692,6 +5765,8 @@ class CloudSync:
         ak = crypto_of(self).info_doc()               # 2.29: pública do agente (a central fixa e sela para ela)
         if ak:
             doc["agent_key"] = ak
+        if getattr(self, "ia_tmp", None):             # 2.32: onde o MCP gera os arquivos para trazer e apagar
+            doc["ia_tmp"] = clip(self.ia_tmp, 400)
         h = hashlib.sha1(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         doc["updated_at_ms"] = {".sv": "timestamp"}
         doc.update(self.sql_info)                     # info/<sid> é sobrescrito inteiro: a impressão digital vai junto
@@ -5945,6 +6020,8 @@ def agent_cfg_clean(merged, sample=5):
                 ok = isinstance(v, bool)
             elif (sec, k) == ("files", "delete_dirs"):  # 2.31: pastas onde a central pode mandar apagar a origem
                 ok = delete_dirs_ok(v)
+            elif (sec, k) == ("files", "ia_tmp"):       # 2.32: pasta temporária da IA (só o literal fixo)
+                ok = ia_tmp_value_ok(v)
             else:
                 ok = False                       # campo desconhecido (as regras já recusam)
             if ok:
@@ -7288,6 +7365,34 @@ class PgConn:
                         self.ready(p)
                         break
                 raise err
+
+    def copy_out(self, sql, values, sink):
+        """2.32 (SNT F3): COPY ... TO STDOUT pelo protocolo estendido (Parse/Bind/Execute/Sync: o servidor recusa mais
+        de um comando). Cada CopyData vai para sink(bytes). sink que levanta = a conexão é fechada (não volta ao pool:
+        o resto do COPY ficaria no fio) e a exceção sobe. Devolve a tag (ex.: "COPY 12")."""
+        self.send(_pg_msg(b"P", b"\0" + _cstr(sql) + struct.pack("!h", 0))
+                  + _pg_msg(b"B", b"\0\0" + struct.pack("!hh", 0, len(values)) + self.values_bytes(values)
+                            + struct.pack("!h", 0))
+                  + _pg_msg(b"E", b"\0" + struct.pack("!i", 0)) + _pg_msg(b"S", b""))
+        tag, err = "", None
+        while True:
+            t, p = self.read_msg()
+            if t == b"d" and err is None:
+                try:
+                    sink(p)
+                except BaseException:
+                    self.close()
+                    raise
+            elif t == b"C":
+                tag = p.rstrip(b"\0").decode("ascii", "replace")
+            elif t == b"E":
+                err = err or self.error(p)
+            elif t == b"Z":
+                self.ready(p)
+                break
+        if err:
+            raise err
+        return tag
 
     def more(self):
         """Lê mais um pedaço do socket para o buffer (mesmos erros do recv)."""
@@ -10133,6 +10238,11 @@ class SqlSession:
             extra["diag_motivo"] = "desligado"
         if version is not None:
             extra["pg_version"] = clip(version, 128)
+        ia = self.export_dir()                            # 2.32 (SNT F3): exportar para a ia-tmp
+        if ia is not None:
+            extra["exportar"] = {"pasta": ia, "max_bytes": PULL_MAX}
+        else:
+            extra["exportar_motivo"] = "pasta temporária da IA desligada (agent_config files.ia_tmp)"
         kids = sorted(order_keys())
         if kids:                                          # 2.29: autorizações só com esig destas chaves
             extra.update(esig=1, order_kids=kids)
@@ -10249,13 +10359,14 @@ class SqlSession:
                             "só de diagnóstico (%s)" % self.banco_err)
         if d.get("modo") in ("ensaio",) + SQL_WRITE_MODOS:
             return self.start_write(d, d["modo"])
+        exportar = d.get("modo") == "exportar"            # 2.32 (SNT F3): consulta de leitura → CSV na ia-tmp
         if not isinstance(eid, str) or not SQL_ID_RE.match(eid):
             return self.err(eid if isinstance(eid, str) else None, "C2003",
                             "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
         try:
-            if d.get("modo", "leitura") != "leitura":
-                raise SqlExecError("25006", "modo %r não suportado (leitura, ensaio, escrita, comando, analisar ou "
-                                            "diag)" % d.get("modo"))
+            if d.get("modo", "leitura") not in ("leitura", "exportar"):
+                raise SqlExecError("25006", "modo %r não suportado (leitura, exportar, ensaio, escrita, comando, "
+                                            "analisar ou diag)" % d.get("modo"))
             sql = d.get("sql")
             if not isinstance(sql, str) or not sql.strip():
                 raise SqlExecError("C2003", "sql vazio")
@@ -10284,8 +10395,18 @@ class SqlSession:
                                             "fora dos limites")
             if self.ed.exec_known(eid):
                 raise SqlExecError("C2001", "exec_id já recebido: nada foi reexecutado")
+            if exportar:
+                if self.export_dir() is None:
+                    raise SqlExecError("C2018", "pasta temporária da IA desligada neste servidor (agent_config "
+                                                "files.ia_tmp): nada exportado")
+                opt.update(copy=sql_export_wrap(sql), nome=d.get("nome"))
         except SqlExecError as e:
             return self.err(eid, e.sqlstate, str(e))
+        if exportar:
+            e = self.take_slot(eid, dict(opt, sql=sql, params=params, fmt=fmt, modo="exportar"))
+            if e is not None:
+                self.launch(e, self.run_export)
+            return
         e = self.take_slot(eid, dict(opt, sql=sql, params=params, fmt=fmt, modo="leitura"))
         if e is None:
             return
@@ -10935,6 +11056,99 @@ class SqlSession:
         if not keep:
             pg.close()
 
+    def export_dir(self):
+        """ia-tmp pronta (FileReceiver.ia_refresh publica em cloud.ia_tmp), ou None."""
+        ia = getattr(self.ed.cloud, "ia_tmp", None)
+        return ia if isinstance(ia, str) and ia else None
+
+    def run_export(self, e):
+        """2.32 (SNT F3): COPY (<consulta>) TO STDOUT WITH CSV HEADER na transação READ ONLY da leitura, gravado
+        pelo agente num arquivo novo na ia-tmp (SqlExportFile). Corte em PULL_MAX e na cota da pasta
+        (IA_TMP_MAX_BYTES), com o parcial apagado. Nada vai pelo canal além do caminho."""
+        t0, started = time.monotonic(), int(self.ed.live.server_now() * 1000)
+        st, sqlstate, msg, pg, out = "erro", None, "", None, None
+        o = e.d
+        try:
+            self.send(SQL_A_ACEITO, {"exec_id": e.id})
+            ia = self.export_dir()
+            if ia is None or ia_tmp_ensure(ia) is not None:
+                raise SqlExecError("C2018", "pasta temporária da IA indisponível: nada exportado")
+            room = IA_TMP_MAX_BYTES - ia_used_bytes(ia)
+            if room <= 0:
+                raise SqlExecError("C2018", "a pasta temporária da IA está cheia (cota de %d MB): nada exportado"
+                                   % (IA_TMP_MAX_BYTES >> 20))
+            limit, why = (PULL_MAX, "o resultado passou de %d MB: exportação cortada e o parcial apagado"
+                          % (PULL_MAX >> 20)) if PULL_MAX <= room else (
+                room, "o resultado passou da cota de %d MB da pasta temporária da IA: exportação cortada e o "
+                      "parcial apagado" % (IA_TMP_MAX_BYTES >> 20))
+            pg = e.pg = self.pg_get()
+            pg.sock.settimeout(o["timeout"] + 30)
+            begin = "SET standard_conforming_strings = on; BEGIN TRANSACTION READ ONLY; " \
+                    "SET LOCAL statement_timeout = %d" % (o["timeout"] * 1000)
+            if o.get("lock"):
+                begin += "; SET LOCAL lock_timeout = %d" % (o["lock"] * 1000)
+            pg.simple(begin + SQL_RO_SNAPSHOT)
+            out = SqlExportFile(ia, sql_export_name(o.get("nome")), limit, why)
+
+            def sink(data):
+                if e.cancelled:
+                    raise SqlExecError("57014", "cancelada pelo operador")
+                out.write(data)
+                e.raw = out.n
+            tag = pg.copy_out(o["copy"], o["params"], sink)
+            m = re.match(r"^COPY (\d+)$", tag)
+            e.rows = int(m.group(1)) if m else 0
+            path = out.commit()
+            out = None
+            st = e.final = "concluida"
+            self.send(SQL_A_FIM, {"exec_id": e.id, "modo": "exportar", "caminho": path,
+                                  "nome": os.path.basename(path), "bytes": e.raw, "linhas": e.rows, "tag": tag,
+                                  "ms": round((time.monotonic() - t0) * 1000, 1)})
+        except SqlExecError as x:
+            out = sql_export_drop(out)                    # apaga o parcial ANTES de avisar
+            st = e.final = "cancelada" if x.sqlstate == "57014" else "erro"
+            sqlstate, msg = x.sqlstate, str(x)
+            self.err(e.id, x.sqlstate, msg, cancelada=True if st == "cancelada" else None)
+        except DbError as x:
+            out = sql_export_drop(out)                    # apaga o parcial ANTES de avisar
+            sqlstate = x.sqlstate or {"conexao": "08006", "tempo_esgotado": "57014", "autenticacao": "28000",
+                                      "resposta_grande": "54000"}.get(x.code, "XX000")
+            st = e.final = "cancelada" if e.cancelled else "erro"
+            msg = x.pgmsg or str(x)
+            self.err(e.id, sqlstate, msg, posicao=x.position, detalhe=x.detail, dica=x.hint,
+                     cancelada=True if e.cancelled else None)
+        except SqlClosed:
+            st = "interrompida"
+        except OSError as x:
+            out = sql_export_drop(out)                    # apaga o parcial ANTES de avisar
+            st = e.final = "erro"
+            sqlstate, msg = "58030", "não consegui gravar na pasta temporária da IA (%s)" % (
+                str(x)[:160] or type(x).__name__)
+            self.err(e.id, sqlstate, msg)
+        except Exception as x:                            # defeito inesperado: a execução termina, a sessão segue
+            out = sql_export_drop(out)                    # apaga o parcial ANTES de avisar
+            st, sqlstate, msg = "erro", "XX000", "erro interno do agente: %s" % type(x).__name__
+            e.final = st
+            self.err(e.id, sqlstate, msg)
+        finally:
+            if out is not None:
+                out.discard()
+            e.pg = None
+            if pg is not None:
+                try:
+                    pg.simple("ROLLBACK")
+                    pg.simple("DISCARD ALL")
+                    pg.sock.settimeout(pg.timeout)
+                    self.pg_put(pg)
+                except (DbError, OSError, AttributeError):
+                    pg.close()
+            with self.mx:
+                self.execs.pop(e.id, None)
+            self.last_act = time.monotonic()
+            self.ed.remember(e.id, st)
+            self.ed.audit_exec(self, e, st, started, round((time.monotonic() - t0) * 1000, 1), sqlstate, msg,
+                               False)
+
     def run_exec(self, e):
         t0, started = time.monotonic(), int(self.ed.live.server_now() * 1000)
         st, sqlstate, msg, tag, truncated, pg = "erro", None, "", "", False, None
@@ -11368,7 +11582,7 @@ class SqlEditor:
     def audit_exec(self, s, e, st, started, ms, sqlstate, msg, truncated, extra=None):
         sql, modo = e.d["sql"], e.d.get("modo", "leitura")
         self.stats["execucoes"] += 1
-        doc = {"sess": s.sess, "by": clip(s.by, 128), "nivel": modo, "sql": clip(sql, SQL_AUDIT_SQL),
+        doc = {"sess": s.sess, "by": clip(s.by, 128), "nivel": "leitura" if modo == "exportar" else modo, "sql": clip(sql, SQL_AUDIT_SQL),
                "sql_sha256": hashlib.sha256(sql.encode("utf-8")).hexdigest(), "sql_len": len(sql),
                "started_at": started, "state": st, "rows": e.rows, "bytes": e.raw, "ms": ms,
                "origem": dict(e.origem)}                  # 2.28: tela | mcp (+cliente) | desconhecida | invalida
@@ -11390,6 +11604,8 @@ class SqlEditor:
             doc.update(wid=e.d["wid"], commit=False)
             if modo == "comando" and e.efeito:
                 doc["efeito"] = local["efeito"] = e.efeito
+        if modo == "exportar":                            # 2.32: no RTDB é leitura; o arquivo fica na trilha local
+            local["modo"] = "exportar"
         self.audit_line(dict(doc, ev="execucao", exec_id=e.id, sql=sql, params_n=len(e.d["params"]), **local),
                         sync=modo in SQL_WRITE_MODOS)
         with self.mx:
@@ -17933,7 +18149,8 @@ PULL_FIELDS = ("path", "url", "token", "expires_at", "ts", "esig")
 PULL_CHUNK = 8 * 1024 * 1024       # bytes por PUT no depósito
 PULL_READ = 1 << 20                # bytes por leitura do arquivo (SHA-256 em streaming)
 PULL_REFUSE = {"pedido_invalido", "url_nao_permitida", "sem_chave", "assinatura", "expirado", "bloqueado", "vazio",
-               "tamanho", "nao_e_arquivo", "nao_e_pasta", "link_fora", "apagar_nao_permitido"}   # recusas; o resto = erro
+               "tamanho", "nao_e_arquivo", "nao_e_pasta", "link_fora", "apagar_nao_permitido",
+               "fora_ia_tmp"}                                                    # recusas; o resto = erro
 # 2.31 (RECEBER_ARQUIVOS.md §7): tar de uma pasta e apagar a origem depois da confirmação assinada da central
 PULL_ACK_INBOX = "pull_ack"        # db_requests/{sid}/pull_ack/{fid}: c2-pull-ack-v1 (apagar a origem)
 PULL_ACK_FIELDS = ("sha256", "ts", "nonce", "esig")
@@ -17945,6 +18162,238 @@ PULL_TAR_MAX_FILES = 2000          # arquivos por tar
 PULL_TAR_RAW_MAX = 2 * 1024 ** 3   # bytes somados dos arquivos antes de comprimir
 PULL_DELETE_DIRS_DEFAULT = ["/home/c2/dump"]   # agent_config files.delete_dirs ausente
 PULL_DELETE_DIRS_MAX = 16
+PULL_MAX = 600 * 1024 * 1024       # 2.32: bytes por arquivo do pull (comum, tar.gz e ia-tmp); o envio segue em FILE_MAX
+# 2.32 (Sentinela, RECEBER_ARQUIVOS.md §8): pasta temporária da IA. Caminho fixo, criado pelo agente; ligada só pelo
+# campo assinado agent_config files.ia_tmp com o valor literal da plataforma (qualquer outro valor = recusado).
+IA_TMP_LINUX = "/var/lib/c2-monitor/ia-tmp"
+IA_TMP_WIN = "%ProgramData%\\C2Monitor\\ia-tmp"
+IA_TMP_ROOT = None                 # só testes: troca o caminho real (o valor do agent_config continua o literal)
+IA_TMP_MAX_BYTES = 2 * 1024 ** 3   # total da pasta; acima = apaga os mais antigos
+IA_TMP_MAX_AGE = 86400             # s: arquivo mais velho que isso é apagado
+IA_TMP_CLEAN_EVERY = 600           # s entre limpezas da pasta
+IA_TMP_CHECK_EVERY = 300           # s entre conferências da pasta (criação/dono/permissão)
+
+
+def ia_tmp_value_ok(v):
+    """agent_config files.ia_tmp: '' (desligada) ou um dos dois literais (Linux / Windows)."""
+    return v in ("", IA_TMP_LINUX, IA_TMP_WIN)
+
+
+def ia_tmp_dir(v, windows=None):
+    """Caminho real da pasta temporária da IA NESTE sistema, ou None (desligada ou valor de outra plataforma)."""
+    windows = IS_WINDOWS if windows is None else windows
+    if v != (IA_TMP_WIN if windows else IA_TMP_LINUX):
+        return None
+    if IA_TMP_ROOT:
+        return IA_TMP_ROOT
+    if not windows:
+        return IA_TMP_LINUX
+    pd = os.environ.get("ProgramData") or "C:\\ProgramData"
+    return ntpath.join(pd, "C2Monitor", "ia-tmp")
+
+
+def ia_tmp_ensure(path):
+    """Cria/confere a pasta: sem link em nenhum componente, pasta de verdade; Linux 0700 e dono = usuário do agente;
+    Windows ACL só SYSTEM e Administradores (win_private_acl). None = pronta; senão o motivo (texto)."""
+    try:
+        if not os.path.lexists(path):
+            os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+            os.mkdir(path, 0o700)
+        s = os.lstat(path)
+        if not stat.S_ISDIR(s.st_mode):
+            return "não é uma pasta (ou é link): %s" % path
+        if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.normpath(path)):
+            return "há link no caminho: %s" % path
+        if IS_WINDOWS:
+            return win_ia_secure(path)
+        if s.st_uid != os.geteuid():
+            return "a pasta é de outro usuário (uid %d): %s" % (s.st_uid, path)
+        if stat.S_IMODE(s.st_mode) != 0o700:
+            os.chmod(path, 0o700)
+        return None
+    except OSError as ex:
+        return "não consegui criar/conferir %s (%s)" % (path, str(ex)[:160] or type(ex).__name__)
+
+
+def ia_beneath(path, ia, tar=False, windows=None):
+    """2.32 (auditor): pedido com `ia_tmp` só vale com o caminho DENTRO da pasta da IA `ia` (arquivo do 1º nível; com
+    `tar`, a própria pasta), sem '..' e sem link/junção em nenhum componente. Linux/macOS: desce de / componente a
+    componente com O_NOFOLLOW (pastas com O_DIRECTORY) e o arquivo final aberto com O_NOFOLLOW tem de ser comum.
+    Windows: sem diferenciar maiúsculas e nenhum componente pode ser ponto de nova análise (junção/link)."""
+    windows = IS_WINDOWS if windows is None else windows
+    pm = ntpath if windows else posixpath
+    if not isinstance(path, str) or not isinstance(ia, str) or ".." in path.replace("\\", "/").split("/"):
+        return False
+    p, d = pm.normcase(pm.normpath(path)), pm.normcase(pm.normpath(ia))
+    if not (p == d if tar else (pm.dirname(p) == d and pm.basename(p))):
+        return False
+    if windows:
+        drive, rest = ntpath.splitdrive(ntpath.normpath(path))
+        cur = drive + "\\"
+        for name in [x for x in rest.split("\\") if x]:
+            cur = ntpath.join(cur, name)
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return False
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:   # REPARSE_POINT
+                return False
+        return True
+    parts = [x for x in posixpath.normpath(path).split("/") if x]
+    if not path.startswith("/") or not parts or not DELETE_AT_OK:
+        return False
+    dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    last = len(parts) if tar else len(parts) - 1
+    fd = None
+    try:
+        fd = os.open("/", dflags)
+        for name in parts[:last]:
+            nfd = os.open(name, dflags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        if tar:
+            return True
+        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                      | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+        try:
+            return stat.S_ISREG(os.fstat(ffd).st_mode)
+        finally:
+            os.close(ffd)
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+# 2.32 (SNT F3): exportação de consulta para a ia-tmp (modo "exportar" do editor SQL; docs/EDITOR_SQL.md §15)
+SQL_EXPORT_WORDS = ("SELECT", "WITH", "VALUES", "TABLE")
+SQL_EXPORT_HEAD = "COPY (\n"
+SQL_EXPORT_TAIL = "\n) TO STDOUT WITH (FORMAT csv, HEADER)"
+SQL_EXPORT_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+SQL_EXPORT_FLUSH = 1 << 20                                 # bytes acumulados antes de cada gravação no arquivo
+
+
+def sql_export_wrap(sql):
+    """Texto do COPY da exportação: UMA consulta de leitura (SELECT/WITH/VALUES/TABLE) dentro de
+    COPY (...) TO STDOUT. O texto todo é relido pelo léxico (sql_scan, igual ao scan.l): o ')' do agente tem de fechar
+    o '(' do agente, fora de comentário/literal, e nada do usuário pode sair dos parênteses. Recusa = SqlExecError."""
+    st = sql_statements(sql)
+    if len(st) != 1 or not st[0][2] or st[0][2][0] not in SQL_EXPORT_WORDS:
+        raise SqlExecError("C2018", "exportar aceita uma única consulta de leitura (SELECT, WITH, VALUES ou TABLE)")
+    a, b, _ = st[0]
+    body = sql[a:b]
+    out = SQL_EXPORT_HEAD + body + SQL_EXPORT_TAIL
+    close = len(SQL_EXPORT_HEAD) + len(body) + 1          # o ')' do agente
+    depth, seen = 0, False
+    for t, i, _, v in sql_scan(out):
+        if t in "cb":
+            continue
+        if t == "p" and v == "(":
+            depth += 1
+        elif t == "p" and v == ")":
+            depth -= 1
+            if depth == 0:
+                if i != close:
+                    raise SqlExecError("C2018", "a consulta fecha parênteses que não abriu: recusada")
+                seen = True
+                break                                     # o resto é o final fixo do agente
+        if depth <= 0 and len(SQL_EXPORT_HEAD) <= i < close:
+            raise SqlExecError("C2018", "a consulta sai dos parênteses do COPY: recusada")
+    if not seen:
+        raise SqlExecError("C2018", "parênteses, comentário ou literal sem fechar na consulta")
+    return out
+
+
+def sql_export_name(nome, now=None):
+    """Nome do arquivo gerado: <base saneada até 40>_<AAAAMMDD-HHMMSS>_<8 hex>.csv (nunca escolhido pela central)."""
+    base = SQL_EXPORT_NAME_RE.sub("_", nome if isinstance(nome, str) else "").strip("_-")[:40] or "consulta"
+    return "%s_%s_%s.csv" % (base, time.strftime("%Y%m%d-%H%M%S", time.localtime(now)), os.urandom(4).hex())
+
+
+def ia_used_bytes(ia):
+    """Bytes dos arquivos comuns do 1º nível da ia-tmp (os.lstat, sem seguir links)."""
+    total = 0
+    for e in os.scandir(ia):
+        st = os.lstat(e.path)
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+    return total
+
+
+def sql_export_drop(out):
+    """Apaga o parcial da exportação (se houver) e devolve None: o aviso ao operador só sai depois."""
+    if out is not None:
+        out.discard()
+    return None
+
+
+class SqlExportFile:
+    """Arquivo da exportação na ia-tmp: <nome>.part criado com O_EXCL|O_NOFOLLOW (0600; Linux pelo descritor da
+    pasta), gravado em pedaços, cortado acima de `limit` (C2018, o .part é apagado) e, no fim, fsync + rename para o
+    nome final (que não pode existir)."""
+
+    def __init__(self, ia, name, limit, why):
+        self.ia, self.name, self.part, self.limit, self.why = ia, name, name + ".part", limit, why
+        self.n, self.buf, self.dfd, self.fd = 0, [], None, None
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                 | getattr(os, "O_BINARY", 0))
+        if DELETE_AT_OK:
+            self.dfd = os.open(ia, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            self.fd = os.open(self.part, flags, 0o600, dir_fd=self.dfd)
+        else:
+            self.fd = os.open(os.path.join(ia, self.part), flags, 0o600)
+
+    def write(self, data):
+        self.n += len(data)
+        if self.n > self.limit:
+            raise SqlExecError("C2018", self.why)
+        self.buf.append(data)
+        if sum(len(x) for x in self.buf) >= SQL_EXPORT_FLUSH:
+            self.flush()
+
+    def flush(self):
+        data, self.buf = b"".join(self.buf), []
+        while data:
+            k = os.write(self.fd, data)
+            data = data[k:]
+
+    def commit(self):
+        """Grava o resto, fsync e troca .part → nome final. Devolve o caminho final."""
+        self.flush()
+        os.fsync(self.fd)
+        os.close(self.fd)
+        self.fd = None
+        kw = {"src_dir_fd": self.dfd, "dst_dir_fd": self.dfd} if self.dfd is not None else {}
+        src = self.part if self.dfd is not None else os.path.join(self.ia, self.part)
+        dst = self.name if self.dfd is not None else os.path.join(self.ia, self.name)
+        try:
+            os.stat(dst, dir_fd=self.dfd, follow_symlinks=False) if self.dfd is not None else os.lstat(dst)
+            raise SqlExecError("C2018", "já existe um arquivo com o nome gerado: nada sobrescrito")
+        except FileNotFoundError:
+            pass
+        os.rename(src, dst, **kw)
+        self.close()
+        return os.path.join(self.ia, self.name)
+
+    def discard(self):
+        """Corte, erro ou cancelamento: apaga o parcial."""
+        if self.fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = None
+        with contextlib.suppress(OSError):
+            if self.dfd is not None:
+                os.unlink(self.part, dir_fd=self.dfd)
+            else:
+                os.remove(os.path.join(self.ia, self.part))
+        self.close()
+
+    def close(self):
+        if self.dfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.dfd)
+            self.dfd = None
 
 
 def fs_canon(sid, rid, path, ts):
@@ -18139,7 +18588,7 @@ class FileReceiver:
     (agent_config files.max_kbps), espera crescente nas falhas até expirar. Estado em SYNC_DIR/files.json (atômico):
     aceitos (retomados na partida) e concluídos (o resultado é reenviado até o Firebase confirmar).
     v2.22 (docs/RECEBER_ARQUIVOS.md): também lista pastas (db_requests/{sid}/fs, thread própria 'arquivos-lista',
-    para responder em segundos mesmo com um download/subida de 200 MB em andamento) e sobe arquivos pedidos pela
+    para responder em segundos mesmo com um download/subida de 600 MB em andamento) e sobe arquivos pedidos pela
     central (db_requests/{sid}/pull, na mesma fila serial dos downloads: uma transferência por vez)."""
 
     def __init__(self, cloud, db=None, out=None):
@@ -18161,6 +18610,8 @@ class FileReceiver:
         self.tx = None                    # (início, bytes, limite B/s) da subida em andamento
         self.ack_box = None               # espelho de db_requests/{sid}/pull_ack (2.31)
         self.ack_seen = set()             # (fid, esig) já tratados neste processo (a escuta reentrega o nó inteiro)
+        self.ia_path, self.ia_err, self.ia_want = None, None, None   # 2.32: pasta da IA pronta / motivo / pedida
+        self.ia_check_next = self.ia_clean_next = 0.0
         # listagens (thread 'arquivos-lista'): estado só dela
         self.fs_ev = threading.Event()
         self.fs_thread = None
@@ -18278,6 +18729,7 @@ class FileReceiver:
         if abox is not None:
             self.take_acks(abox)
         self.del_expire()
+        self.ia_tick(now)
         if now >= self.flush_next:
             self.flush()
         wait = self.work()
@@ -18872,7 +19324,8 @@ class FileReceiver:
             raise FileError("pedido_invalido", "pedido incompleto")
         if not (isinstance(d["path"], str) and isinstance(d["url"], str) and isinstance(d["token"], str)
                 and FILE_TOKEN_RE.match(d["token"]) and is_int(d["expires_at"]) and is_int(d["ts"])
-                and isinstance(d["esig"], str)) or any(k in d and not isinstance(d[k], bool) for k in ("tar", "apagar")):
+                and isinstance(d["esig"], str)) or any(k in d and not isinstance(d[k], bool) for k in ("tar", "apagar")) \
+                or ("ia_tmp" in d and d["ia_tmp"] is not True):
             raise FileError("pedido_invalido", "pedido com campo inválido")
         if not file_url_ok(d["url"], fid, self.allowed_relays()):
             raise FileError("url_nao_permitida", "endereço do depósito fora da lista de relays deste agente")
@@ -18888,14 +19341,23 @@ class FileReceiver:
             raise FileError("bloqueado", "arquivo bloqueado (segredo): %s" % clip(real, 200))
         job = info
         job.update(path=real, url=d["url"], token=d["token"], expires_at=d["expires_at"])
-        if d.get("apagar") is True:                       # 2.31: só dentro de files.delete_dirs
+        ia = self.ia_owns(d["path"], real, tar)          # 2.32: na pasta temporária da IA (sem links nem subpastas)
+        # 2.32 (auditor): `ia_tmp` no pedido dispensa o step-up nas regras; o agente não confia no campo e confere de
+        # novo (descritor, sem link/junção). Fora da ia-tmp = recusa inteira: nada é lido nem apagado.
+        if d.get("ia_tmp") is True and not (ia and ia_beneath(d["path"], self.ia_dir(), tar)):
+            raise FileError("fora_ia_tmp", "pedido marcado ia_tmp fora da pasta temporária da IA (nada lido nem "
+                                           "apagado): %s" % clip(real, 200))
+        job["apagar"] = d.get("apagar") is True           # vai no pull_status (as regras do pull_ack leem)
+        if d.get("apagar") is True:                       # 2.31: só dentro de files.delete_dirs (ou da ia-tmp)
             dirs = self.delete_dirs()
-            if not any(path_inside(real, x) or (tar and path_inside(real + os.sep + "x", x)) for x in dirs):
+            if not ia and not any(path_inside(real, x) or (tar and path_inside(real + os.sep + "x", x)) for x in dirs):
                 raise FileError("apagar_nao_permitido", "apagar a origem só vale dentro de %s (agent_config "
-                                                        "files.delete_dirs): %s" % (", ".join(dirs) or "-", clip(real, 200)))
-            job["apagar"] = True
+                                                        "files.delete_dirs) ou da pasta temporária da IA: %s" % (
+                                                            ", ".join(dirs) or "-", clip(real, 200)))
+        if ia:
+            job["ia"] = True
         if tar:                                           # 2.31: tar.gz dos arquivos do 1º nível da pasta
-            self.tar_scan(real)
+            self.tar_scan(real, nolinks=ia)
             job.update(tar=True, src=real, path=self.stage_path(fid))
             return job
         st = self.pull_stat(job)
@@ -18913,8 +19375,8 @@ class FileReceiver:
         job["size"] = st.st_size
         if st.st_size == 0:
             raise FileError("vazio", "o arquivo está vazio: %s" % clip(job["path"], 200))
-        if st.st_size > FILE_MAX:
-            raise FileError("tamanho", "arquivo maior que %d MB (%d bytes)" % (FILE_MAX >> 20, st.st_size))
+        if st.st_size > PULL_MAX:
+            raise FileError("tamanho", "arquivo maior que %d MB (%d bytes)" % (PULL_MAX >> 20, st.st_size))
         return st
 
     def pull_accept(self, fid, d):
@@ -18940,6 +19402,10 @@ class FileReceiver:
         doc = {"state": state, "updated_at": {".sv": "timestamp"}, "agent_version": VERSION,
                "name": fs_name(name), "size": int(job.get("size") or 0) if is_int(job.get("size")) else 0,
                "bytes": int(nbytes)}
+        if isinstance(job.get("apagar"), bool):           # 2.32: as regras do pull_ack leem estas duas marcas
+            doc["apagar"] = job["apagar"]
+        if job.get("ia") is True:
+            doc["ia_tmp"] = True
         if sha:
             doc["sha256"] = sha
         if err is not None:
@@ -19065,9 +19531,111 @@ class FileReceiver:
                 out.append(n)
         return out
 
-    def tar_scan(self, folder):
+    # ---- 2.32: pasta temporária da IA (RECEBER_ARQUIVOS.md §8) ----
+    def ia_refresh(self, now=None):
+        """Confere/cria a pasta conforme agent_config files.ia_tmp; publica o caminho em cloud.ia_tmp (info/<sid>)."""
+        now = time.time() if now is None else now
+        acfg = getattr(self.cloud, "acfg", None)
+        want = ia_tmp_dir(acfg.get("files", "ia_tmp") if acfg is not None else None)
+        err = ia_tmp_ensure(want) if want else None
+        path = want if want and err is None else None
+        if err != self.ia_err and err:
+            self.say("Arquivos: pasta temporária da IA indisponível: %s" % err)
+        if path != self.ia_path:
+            self.say("Arquivos: pasta temporária da IA %s" % ("pronta em " + path if path else "desligada"))
+        self.ia_path, self.ia_err, self.ia_want = path, err, want
+        self.ia_check_next = now + IA_TMP_CHECK_EVERY
+        self.cloud.ia_tmp = path
+        return path
+
+    def ia_dir(self):
+        """Caminho da pasta temporária da IA pronta, ou None. Configuração mudou = confere na hora."""
+        acfg = getattr(self.cloud, "acfg", None)
+        want = ia_tmp_dir(acfg.get("files", "ia_tmp") if acfg is not None else None)
+        if want != self.ia_want:
+            return self.ia_refresh()
+        return self.ia_path
+
+    @staticmethod
+    def ia_child(p, ia):
+        """`p` (normalizado) é arquivo do 1º nível da pasta da IA (subpastas não valem)."""
+        pm = os.path
+        return pm.normcase(pm.dirname(pm.normpath(p))) == pm.normcase(pm.normpath(ia))
+
+    def ia_owns(self, req, real, tar):
+        """O pedido aponta para a pasta da IA sem link no caminho: com tar, a própria pasta; senão um arquivo dela."""
+        ia = self.ia_dir()
+        if ia is None or os.path.normcase(os.path.normpath(req)) != os.path.normcase(real):
+            return False
+        return os.path.normcase(real) == os.path.normcase(os.path.normpath(ia)) if tar else self.ia_child(real, ia)
+
+    def ia_tick(self, now):
+        if now >= self.ia_check_next:
+            self.ia_refresh(now)
+        if self.ia_path and now >= self.ia_clean_next:
+            self.ia_clean_next = now + IA_TMP_CLEAN_EVERY
+            self.ia_clean(self.ia_path, now)
+
+    def ia_clean(self, ia, now=None):
+        """Apaga da pasta da IA: links (nunca seguidos), arquivos com mais de IA_TMP_MAX_AGE e, acima de
+        IA_TMP_MAX_BYTES, os mais antigos. Arquivo de subida em andamento fica. Subpastas ficam (só aviso).
+        Linux: unlink_beneath (só arquivo comum, mesmo dev/ino). Devolve quantos apagou."""
+        now = time.time() if now is None else now
+        busy = set()
+        for j in self.st["pulls"].values():
+            busy.add(os.path.normcase(str(j.get("src") or j.get("path"))))
+            busy.update(os.path.normcase(str(m.get("p"))) for m in j.get("members") or [])
+        files, links, n = [], [], 0
+        if IS_WINDOWS and ia_tmp_ensure(ia) is not None:  # SNT F2/F4: sem dir_fd, a pasta é conferida a cada rodada
+            self.say("Arquivos: pasta temporária da IA não conferiu: limpeza adiada")
+            return 0
+        try:
+            for e in os.scandir(ia):
+                # SNT F2: os.lstat, não DirEntry.stat (no Windows ele devolve st_ino/st_dev 0: nada seria apagado)
+                s = os.lstat(e.path)
+                if stat.S_ISLNK(s.st_mode):
+                    links.append(e.path)
+                elif stat.S_ISREG(s.st_mode):
+                    files.append((s.st_mtime, s.st_size, e.path, s.st_dev, s.st_ino))
+                elif stat.S_ISDIR(s.st_mode):
+                    self.say("Arquivos: subpasta na pasta temporária da IA ignorada: %s" % clip(e.path, 200))
+        except OSError as ex:
+            self.say("Arquivos: não consegui ler a pasta temporária da IA (%s)" % (str(ex)[:160]))
+            return 0
+        files.sort()
+        total = sum(x[1] for x in files)
+
+        def gone(p, want_link, dev=None, ino=None):
+            def check(s):
+                if (stat.S_ISLNK(s.st_mode) if want_link else
+                        (stat.S_ISREG(s.st_mode) and (s.st_dev, s.st_ino) == (dev, ino))):
+                    return
+                raise FileError("arquivo_mudou", "mudou: %s" % clip(p, 200))
+            try:
+                if DELETE_AT_OK:
+                    unlink_beneath(os.path.normpath(p), check)
+                else:
+                    check(os.lstat(p))
+                    os.remove(p)
+                return True
+            except (FileError, OSError):
+                return False
+        for p in links:
+            n += gone(p, True)
+        for mt, sz, p, dev, ino in files:
+            if os.path.normcase(p) in busy:
+                continue
+            if (mt < now - IA_TMP_MAX_AGE or total > IA_TMP_MAX_BYTES) and gone(p, False, dev, ino):
+                total -= sz
+                n += 1
+        if n:
+            self.say("Arquivos: pasta temporária da IA: %d item(ns) apagado(s) (24 h / 2 GB)" % n)
+        return n
+
+    def tar_scan(self, folder, nolinks=False):
         """Arquivos comuns do 1º nível da pasta (subpastas e especiais ficam de fora). Link só para dentro da pasta
-        (fora = recusa link_fora); qualquer entrada bloqueada = recusa. [{n, p (real), link, size, mtime_ns, dev, ino}]."""
+        (fora = recusa link_fora; `nolinks`, pasta temporária da IA = qualquer link recusa); qualquer entrada bloqueada
+        = recusa. [{n, p (real), link, size, mtime_ns, dev, ino}]."""
         try:
             if not stat.S_ISDIR(os.stat(folder).st_mode):
                 raise FileError("nao_e_pasta", "com tar o caminho tem de ser uma pasta: %s" % clip(folder, 200))
@@ -19078,6 +19646,8 @@ class FileReceiver:
         for e in ents:
             link = e.is_symlink()
             real = os.path.realpath(e.path)
+            if link and nolinks:
+                raise FileError("link_fora", "link simbólico na pasta temporária da IA: %s" % clip(fs_name(e.name), 120))
             if link and not path_inside(real, folder):
                 raise FileError("link_fora", "link simbólico para fora da pasta: %s -> %s" % (
                     clip(fs_name(e.name), 120), clip(real, 200)))
@@ -19100,11 +19670,11 @@ class FileReceiver:
 
     def tar_build(self, fid, job):
         """Monta SYNC_DIR/pull_staging/<fid>.tar.gz (gzip com mtime fixo = accepted_at: refeito com os mesmos arquivos
-        dá os mesmos bytes). Saída acima de 200 MB = recusa `tamanho`."""
-        ents = self.tar_scan(job["src"])
+        dá os mesmos bytes). Saída acima de PULL_MAX (600 MB, 2.32) = recusa `tamanho`."""
+        ents = self.tar_scan(job["src"], nolinks=bool(job.get("ia")))
         path = self.stage_path(fid)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        need = min(sum(e["size"] for e in ents), FILE_MAX) + FILE_FREE_MARGIN
+        need = min(sum(e["size"] for e in ents), PULL_MAX) + FILE_FREE_MARGIN
         free = shutil.disk_usage(os.path.dirname(path)).free
         if free < need:
             raise FileError("espaco_insuficiente", "espaço livre insuficiente para montar o tar (%d MB livres; precisa "
@@ -19113,7 +19683,7 @@ class FileReceiver:
         tmp, members = path + ".tmp", []
         try:
             with open(tmp, "wb") as raw:
-                cap = CappedWriter(raw, FILE_MAX)
+                cap = CappedWriter(raw, PULL_MAX)
                 with gzip.GzipFile(filename="", mode="wb", fileobj=cap, compresslevel=6,
                                    mtime=int(job.get("accepted_at") or 0)) as gz:
                     with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
@@ -19220,11 +19790,12 @@ class FileReceiver:
     def delete_files(self, files):
         """Apaga os arquivos do pull (nunca a pasta): de novo dentro de files.delete_dirs, não bloqueado, não link e
         o mesmo arquivo enviado (dev/ino/tamanho/mtime)."""
-        dirs, n, why = self.delete_dirs(), 0, None
+        dirs, ia, n, why = self.delete_dirs(), self.ia_dir(), 0, None
         for f in files:
             p = f.get("p")
             try:
-                if not isinstance(p, str) or not any(path_inside(p, x) for x in dirs):
+                in_ia = isinstance(p, str) and ia is not None and self.ia_child(p, ia)
+                if not isinstance(p, str) or not (in_ia or any(path_inside(p, x) for x in dirs)):
                     raise FileError("apagar_nao_permitido", "fora de files.delete_dirs: %s" % clip(str(p), 200))
                 if self.blocked_any(p):
                     raise FileError("bloqueado", "arquivo bloqueado (segredo): %s" % clip(p, 200))
@@ -28394,4 +28965,4 @@ def svc_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.31.0:20261130T195224Z:eRah9tUNNb8mx7g33rNU3Ps59NEBaQs6qjb3QBbDRoJghtQTrY7CezNJOkIPkIkJ6BBfoFXAlPpnLqR2lcu77A==
+# c2sig:v1:c2rel-2026a:2.32.0:20261201T112822Z:yQ8Pi3Jt71hwSgjhZVSLXmpPHpKMSia7SBCJNYBpGxURXMEbbeG5jrqZRwxtzirrgIRxtc86bSZLxqqBtBbYag==
