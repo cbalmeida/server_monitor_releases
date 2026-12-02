@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.35.0"
+VERSION = "2.36.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -1557,7 +1557,7 @@ def win_proc_rows(p1, p2, den, dt, ncpu, order="cpu", limit=30, group=False, fil
             for r in rows[:limit]]
 
 
-def win_proc_cmdline(k, nt, pid, psize=None):
+def win_proc_cmdline(k, nt, pid, psize=None, limit=None):
     """Linha de comando de um processo (2.33): OpenProcess(QUERY_LIMITED_INFORMATION) + NtQueryInformationProcess
     (ProcessCommandLineInformation = 60, Windows 8.1/2012 R2+) -> UNICODE_STRING no próprio buffer (o ponteiro é
     lido só dentro dele, como no win_proc_parse). None sem permissão/sem suporte. Só nas linhas emitidas (≤ 100)."""
@@ -1587,7 +1587,7 @@ def win_proc_cmdline(k, nt, pid, psize=None):
         o = (ptr - base) & ((1 << (8 * ps)) - 1)
         if not ptr or n % 2 or o + n > len(raw):
             return None
-        return diag_clip(raw[o:o + n].decode("utf-16-le", "replace"), DIAG_CMDLINE_MAX)
+        return diag_clip(raw[o:o + n].decode("utf-16-le", "replace"), limit or DIAG_CMDLINE_MAX)   # 2.36: limit
     finally:
         k.CloseHandle(ctypes.c_void_p(h))
 
@@ -3976,15 +3976,16 @@ WIN_SE_FILE_OBJECT = 1
 WIN_DACL_PROTECTED = 0x00000004 | 0x80000000    # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
 
 
-def win_private_acl(path, directory=False, advapi=None, k32=None):
-    """Troca a DACL de path pela restrita (sem herança). True = aplicada; False = falhou (segue: melhor esforço)."""
+def win_private_acl(path, directory=False, advapi=None, k32=None, sddl=None):
+    """Troca a DACL de path pela restrita (sem herança; sddl = outra DACL protegida, ex. a pasta do auxiliar da área
+    de transferência). True = aplicada; False = falhou (segue: melhor esforço)."""
     advapi = advapi if advapi is not None else win_dll("advapi32")
     k32 = k32 if k32 is not None else win_dll("kernel32")
     if advapi is None:
         return False
     psd, dacl = ctypes.c_void_p(), ctypes.c_void_p()
     present, defaulted = ctypes.c_int(), ctypes.c_int()
-    sddl = WIN_PRIVATE_SDDL_DIR if directory else WIN_PRIVATE_SDDL
+    sddl = sddl or (WIN_PRIVATE_SDDL_DIR if directory else WIN_PRIVATE_SDDL)
     try:
         if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(ctypes.c_wchar_p(sddl), 1,
                                                                           ctypes.byref(psd), None):
@@ -4603,6 +4604,7 @@ SYNC_DEFAULTS = {
     "signals_stream": True,      # v2.25: escuta em tempo real de signals/<sid> (avisos em ~1 s; false = só após o heartbeat)
     "order_stats": True,         # v2.26: estatísticas de pedidos (esquema c2stat no banco -> stats/<sid>; exige db_access)
     "diag": True,                # v2.28: diagnóstico pelo canal do editor SQL (modo diag; docs/DIAGNOSTICO.md)
+    "clipboard": True,           # 2.36: área de transferência com a janela do Mesh (modo clip; ACESSO_REMOTO.md §8)
     "service_control": True,     # v2.28: serviços/reinício com Autorizo da central (só alvos de svc_config assinado)
     "web_proxy": True,           # 2.32: túnel web do C2 Manager Web (liga só com agent_config web.enabled assinado)
     "manager_web_install": True,  # 2.32: instalar/atualizar o C2 Manager Web por ordem assinada da central (MwKeeper)
@@ -10164,6 +10166,720 @@ class DiagCtx:
         return not self.cancelado()
 
 
+# ---- 2.36 área de transferência (modo clip do canal do editor SQL, docs/ACESSO_REMOTO.md §8) ----
+# Mac/Windows da central <-> servidor com a janela do Mesh aberta, pelo túnel autenticado de admin (SqlSession). O
+# texto NUNCA vai para log, diagnóstico, action_status nem auditoria (só tamanho e hora). Windows: o auxiliar é uma
+# cópia mínima (clip\clip_helper.py, conferida por SHA-256 a cada execução) rodada pelo Python do agente com
+# argumentos fixos --clip-set/--clip-get, criado com o token do usuário da sessão (WTS) do MeshAgent -kvm1 VIVO filho
+# do serviço, sem janela, ambiente limpo, texto pelo stdin/stdout; Linux: xclip ou wl-copy/wl-paste com o uid e o DISPLAY/WAYLAND_DISPLAY do -kvm1.
+CLIPBOARD_MAX = 1 << 20                 # bytes UTF-8 nos dois sentidos
+CLIPBOARD_SET_S, CLIPBOARD_GET_S = 5.0, 2.0     # prazo do auxiliar (passou = terminado)
+CLIPBOARD_RATE = 2                      # pedidos por segundo no agente (o resto = C2032)
+SQL_EXEC_FRAME_MAX = 3 << 20            # quadro exec (clip set: 1 MiB de texto com os escapes do JSON)
+CLIPBOARD_PATH = "/usr/local/bin:/usr/bin:/bin"
+CLIPBOARD_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR")
+# códigos de saída do auxiliar (os mesmos RC_* de CLIPBOARD_HELPER_SRC; nunca texto na saída de erro)
+CLIPBOARD_RC_OK, CLIPBOARD_RC_ERR, CLIPBOARD_RC_BAD, CLIPBOARD_RC_BUSY, CLIPBOARD_RC_BIG, CLIPBOARD_RC_SECRET = 0, 1, 2, 3, 4, 5
+CLIPBOARD_NO_WINDOW, CLIPBOARD_UNICODE_ENV, CLIPBOARD_EXTENDED_SI = 0x08000000, 0x00000400, 0x00080000
+CLIPBOARD_ATTR_HANDLE_LIST = 0x00020002
+CLIPBOARD_SUSPENDED = 0x00000004          # CREATE_SUSPENDED (B2: confere o -kvm1 antes de continuar)
+clipboard_popen = subprocess.Popen       # testes trocam (Linux: xclip/wl-copy)
+
+
+def clipboard_supported():
+    """'' = há como trocar a área de transferência nesta máquina; senão o motivo (vai no hello_ok.clip_motivo)."""
+    if IS_WINDOWS:
+        if ctypes is None:
+            return "sem ctypes"
+        return "" if CLIPBOARD_RUNTIME["ok"] else CLIPBOARD_RUNTIME["motivo"]
+    if not sys.platform.startswith("linux"):
+        return "plataforma sem suporte"
+    if any(shutil.which(t, path=CLIPBOARD_PATH) for t in ("xclip", "wl-copy")):
+        return ""
+    return "sem xclip nem wl-copy"
+
+
+def clipboard_proc_ids(pid):
+    """Linux: (uid real, gid real) do processo pelo /proc/<pid>/status ou None."""
+    uid = gid = None
+    for line in read_text(os.path.join(PROC, str(pid), "status"), 4096).splitlines():
+        p = line.split()
+        if len(p) >= 2 and p[0] in ("Uid:", "Gid:") and p[1].isdigit():
+            if p[0] == "Uid:":
+                uid = int(p[1])
+            else:
+                gid = int(p[1])
+    return None if uid is None or gid is None else (uid, gid)
+
+
+def clipboard_proc_env(pid):
+    """Linux: só DISPLAY/WAYLAND_DISPLAY/XAUTHORITY/XDG_RUNTIME_DIR do ambiente do processo (o resto é ignorado)."""
+    try:
+        with open(os.path.join(PROC, str(pid), "environ"), "rb") as f:
+            raw = f.read(1 << 16)
+    except OSError:
+        return {}
+    out = {}
+    for item in raw.split(b"\0"):
+        k, sep, v = item.partition(b"=")
+        k = k.decode("ascii", "replace")
+        if sep and k in CLIPBOARD_ENV_KEYS and v and b"\n" not in v:
+            out[k] = v.decode("utf-8", "replace")
+    return out
+
+
+def clipboard_target():
+    """Sessão do MeshAgent -kvm1 VIVO filho do processo do serviço do Mesh (pela fonte autoritativa: SCM/systemd),
+    nunca uma "sessão ativa" genérica. Windows: {"pid", "sess"} (sessão WTS ≥ 1, uma só); Linux: {"pid", "uid", "gid",
+    "env"} com DISPLAY ou WAYLAND_DISPLAY. Sem -kvm1 vivo, ambíguo ou sem sessão gráfica = DiagErro C2031."""
+    svc = mesh_main_pid(MeshLocal().service)
+    if svc is None:
+        raise DiagErro("C2031", "sem sessão do Mesh: serviço do MeshAgent não identificado")
+    photo = mesh_photo()
+    me = photo.get(svc)
+    if me is None:
+        raise DiagErro("C2031", "sem sessão do Mesh: processo do serviço fora da lista de processos")
+    hits = []
+    for pid, e in sorted(photo.items()):
+        if pid == svc or e.get("ppid") != svc or e.get("age", 1e12) > me.get("age", 0):
+            continue
+        cmd = mesh_proc_cmdline(pid)
+        if isinstance(cmd, str) and "-kvm1" in cmd.split():
+            hits.append((pid, e))
+    if not hits:
+        raise DiagErro("C2031", "sem sessão do Mesh: nenhuma Área de Trabalho aberta (MeshAgent -kvm1 vivo)")
+    if IS_WINDOWS:
+        sess = {e.get("sess") for _, e in hits}
+        if len(sess) != 1:
+            raise DiagErro("C2031", "Área de Trabalho do Mesh aberta em %d sessões do Windows: não dá para saber "
+                                    "qual é a desta janela" % len(sess))
+        s = sess.pop()
+        if not is_int(s) or s < 1:
+            raise DiagErro("C2031", "sem sessão do Mesh: MeshAgent -kvm1 na sessão 0 (serviços)")
+        return {"pid": hits[0][0], "sess": s}
+    seen = set()
+    for pid, _ in hits:
+        ids, env = clipboard_proc_ids(pid), clipboard_proc_env(pid)
+        if ids is None:
+            continue
+        seen.add((ids, env.get("DISPLAY"), env.get("WAYLAND_DISPLAY")))
+        t = {"pid": pid, "uid": ids[0], "gid": ids[1], "env": env}
+    if len(seen) != 1:
+        raise DiagErro("C2031", "sem sessão do Mesh identificável (%d sessões gráficas)" % len(seen))
+    if not (t["env"].get("DISPLAY") or t["env"].get("WAYLAND_DISPLAY")):
+        raise DiagErro("C2031", "sem sessão gráfica (o MeshAgent -kvm1 não tem DISPLAY nem WAYLAND_DISPLAY)")
+    return t
+
+
+# ---- Windows: auxiliar na sessão do usuário ----
+# 2.36 (auditor M1): o auxiliar roda com o token do usuário da sessão, que NÃO lê a pasta do agente (só SYSTEM e
+# Administradores; o Administradores do UAC entra como "somente negar") e ela NUNCA ganha leitura para Usuários (lá
+# estão .live/.agentkey/.token). Por isso há uma pasta própria, <pasta do agente>\clip\, com uma cópia mínima
+# (CLIPBOARD_HELPER_SRC: só o set/get por ctypes, sem importar o usage_monitor nem ler segredo nenhum), Usuários só
+# leitura/execução e escrita só para SYSTEM e Administradores, sem herança. O agente grava/atualiza a cópia na partida
+# e confere o SHA-256 dela antes de CADA execução (diferente = recusa e regrava). Linux não precisa: xclip/wl-copy são
+# do sistema e rodam com o uid do -kvm1.
+CLIPBOARD_HELPER_DIR, CLIPBOARD_HELPER_FILE = "clip", "clip_helper.py"
+CLIPBOARD_SDDL_DIR = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"   # Usuários (S-1-5-32-545): RX
+CLIPBOARD_SDDL_FILE = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
+CLIPBOARD_HELPER_SRC = r'''"""Auxiliar da área de transferência do C2 Server Monitor (2.36). Gravado e conferido (SHA-256) pelo agente antes
+de cada execução: não edite. Só grava/lê texto (CF_UNICODETEXT) por ctypes na sessão do usuário; o texto vem pelo
+stdin e sai pelo stdout; nada na saída de erro, só o código de saída. Não importa o usage_monitor nem lê arquivos."""
+import ctypes
+import struct
+import sys
+import time
+
+MAX = 1048576
+RC_OK, RC_ERR, RC_BAD, RC_BUSY, RC_BIG, RC_SECRET = 0, 1, 2, 3, 4, 5
+CF_UNICODETEXT = 13
+SECRET_FMT = "ExcludeClipboardContentFromMonitorProcessing"
+CLOUD_FMT = "CanUploadToCloudClipboard"
+OPEN_TRIES = 20
+OPS = {"--clip-set": "set", "--clip-get": "get"}
+
+
+def apis(u, k):
+    for f, res in ((getattr(u, "GetClipboardData", None), ctypes.c_void_p),
+                   (getattr(k, "GlobalAlloc", None), ctypes.c_void_p),
+                   (getattr(k, "GlobalLock", None), ctypes.c_void_p),
+                   (getattr(k, "GlobalSize", None), ctypes.c_size_t)):
+        try:
+            f.restype = res
+        except (AttributeError, TypeError):
+            pass
+    for f, args in ((getattr(u, "SetClipboardData", None), (ctypes.c_uint32, ctypes.c_void_p)),
+                    (getattr(k, "GlobalAlloc", None), (ctypes.c_uint32, ctypes.c_size_t)),
+                    (getattr(k, "GlobalLock", None), (ctypes.c_void_p,)),
+                    (getattr(k, "GlobalUnlock", None), (ctypes.c_void_p,)),
+                    (getattr(k, "GlobalSize", None), (ctypes.c_void_p,)),
+                    (getattr(k, "GlobalFree", None), (ctypes.c_void_p,))):
+        try:
+            f.argtypes = args
+        except (AttributeError, TypeError):
+            pass
+
+
+def open_clip(u):
+    for _ in range(OPEN_TRIES):
+        if u.OpenClipboard(None):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def set_text(u, k, text):
+    raw = text.encode("utf-16-le") + b"\0\0"
+    if not open_clip(u):
+        return False
+    try:
+        if not u.EmptyClipboard():
+            return False
+        h = k.GlobalAlloc(0x0002, len(raw))
+        if not h:
+            return False
+        p = k.GlobalLock(h)
+        if not p:
+            k.GlobalFree(h)
+            return False
+        ctypes.memmove(p, raw, len(raw))
+        k.GlobalUnlock(h)
+        if not u.SetClipboardData(CF_UNICODETEXT, h):
+            k.GlobalFree(h)
+            return False
+        return True
+    finally:
+        u.CloseClipboard()
+
+
+def secret(u, k):
+    ex = u.RegisterClipboardFormatW(SECRET_FMT)
+    if ex and u.IsClipboardFormatAvailable(ex):
+        return True
+    cl = u.RegisterClipboardFormatW(CLOUD_FMT)
+    if cl and u.IsClipboardFormatAvailable(cl):
+        h = u.GetClipboardData(cl)
+        p = k.GlobalLock(h) if h else None
+        if p:
+            try:
+                return k.GlobalSize(h) >= 4 and struct.unpack("<I", ctypes.string_at(p, 4))[0] == 0
+            finally:
+                k.GlobalUnlock(h)
+    return False
+
+
+def get_text(u, k):
+    if not open_clip(u):
+        return RC_BUSY, ""
+    try:
+        if secret(u, k):
+            return RC_SECRET, ""
+        if not u.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return RC_OK, ""
+        h = u.GetClipboardData(CF_UNICODETEXT)
+        if not h:
+            return RC_OK, ""
+        p = k.GlobalLock(h)
+        if not p:
+            return RC_BUSY, ""
+        try:
+            n = int(k.GlobalSize(h))
+            if n > 4 * MAX + 4:
+                return RC_BIG, ""
+            raw = ctypes.string_at(p, n - n % 2)
+        finally:
+            k.GlobalUnlock(h)
+        return RC_OK, raw.decode("utf-16-le", "replace").split("\0", 1)[0]
+    finally:
+        u.CloseClipboard()
+
+
+def run(flag, stdin, stdout, dlls):
+    op = OPS.get(flag)
+    try:
+        u, k = dlls
+        if op is None or u is None or k is None:
+            return RC_ERR
+        apis(u, k)
+        if op == "set":
+            raw = stdin.read(MAX + 1)
+            if len(raw) > MAX:
+                return RC_BIG
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return RC_BAD
+            if "\0" in text:
+                return RC_BAD
+            return RC_OK if set_text(u, k, text) else RC_BUSY
+        rc, text = get_text(u, k)
+        if rc != RC_OK:
+            return rc
+        out = text.encode("utf-8", "replace")
+        if len(out) > MAX:
+            return RC_BIG
+        stdout.write(out)
+        stdout.flush()
+        return RC_OK
+    except Exception:
+        return RC_ERR
+
+
+def main():
+    try:
+        dlls = (ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32"))
+    except (AttributeError, OSError):
+        return RC_ERR
+    return run(sys.argv[1] if len(sys.argv) == 2 else "", sys.stdin.buffer, sys.stdout.buffer, dlls)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+CLIPBOARD_HELPER_SHA = hashlib.sha256(CLIPBOARD_HELPER_SRC.encode("utf-8")).hexdigest()
+
+
+def clipboard_log(msg):
+    """Aviso do agente sobre o auxiliar (nunca com o texto copiado)."""
+    with contextlib.suppress(Exception):
+        sys.stderr.write("%s %s\n" % (iso_now(), msg))
+
+
+def clipboard_helper_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), CLIPBOARD_HELPER_DIR)
+
+
+def clipboard_helper_path():
+    return os.path.join(clipboard_helper_dir(), CLIPBOARD_HELPER_FILE)
+
+
+def clipboard_helper_sha(path):
+    """SHA-256 (hex) do arquivo ou None (ausente/ilegível/não é arquivo comum)."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read(len(CLIPBOARD_HELPER_SRC.encode("utf-8")) + 1)).hexdigest()
+    except OSError:
+        return None
+
+
+def clipboard_helper_install():
+    """Grava/atualiza a cópia do auxiliar em <pasta do agente>\\clip\\ (ACL: SYSTEM/Administradores total, Usuários
+    RX, sem herança). Nada de segredo entra nessa pasta. True = a cópia confere com CLIPBOARD_HELPER_SHA."""
+    d, p = clipboard_helper_dir(), clipboard_helper_path()
+    try:
+        if os.path.islink(d):
+            os.unlink(d)
+        os.makedirs(d, exist_ok=True)
+        if IS_WINDOWS:
+            win_private_acl(d, True, sddl=CLIPBOARD_SDDL_DIR)
+        if clipboard_helper_sha(p) != CLIPBOARD_HELPER_SHA:
+            if os.path.islink(p):
+                os.unlink(p)
+            tmp = p + ".novo"
+            with open(tmp, "wb") as f:
+                f.write(CLIPBOARD_HELPER_SRC.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        if IS_WINDOWS:
+            win_private_acl(p, False, sddl=CLIPBOARD_SDDL_FILE)
+    except OSError as e:
+        clipboard_log("área de transferência: não consegui gravar o auxiliar em %s (%s)" % (d, e.__class__.__name__))
+        return False
+    return clipboard_helper_sha(p) == CLIPBOARD_HELPER_SHA
+
+
+def clipboard_helper_ready():
+    """Antes de CADA execução: caminho da cópia do auxiliar com o SHA-256 esperado. Ausente = grava; diferente =
+    recusa esta execução (C2034) e regrava para a próxima."""
+    p = clipboard_helper_path()
+    sha = clipboard_helper_sha(p)
+    if sha == CLIPBOARD_HELPER_SHA:
+        return p
+    ok = clipboard_helper_install()
+    if sha is not None:
+        clipboard_log("área de transferência: a cópia do auxiliar em %s não conferia (SHA-256): regravada, execução recusada"
+            % p)
+        raise DiagErro("C2034", "a cópia do auxiliar da área de transferência estava alterada: foi regravada e "
+                                "esta execução foi recusada; tente de novo")
+    if not ok:
+        raise DiagErro("C2034", "não consegui gravar o auxiliar da área de transferência")
+    return p
+
+
+# 2.36 (auditor M1, opção a): o auxiliar roda pelo Python embeddable do agente (<agente>\python\), que ganha RX para
+# Usuários só depois de conferido na partida: só os arquivos do runtime embeddable (lista fechada, sem pasta nenhuma,
+# sem site-packages, .pth extra, sitecustomize/usercustomize nem nada do agente) e o ._pth sem "import site" e sem a
+# pasta do agente. Diferença = volta a ACL restrita, registra e o clip fica desligado. A pasta-mãe <agente>\ continua
+# sem Usuários (atravessar pelo SeChangeNotifyPrivilege, sem listar).
+CLIPBOARD_PY_FILES = frozenset((
+    "python.exe", "pythonw.exe", "python3.dll", "python38.dll", "python38.zip", "python38._pth", "python.cat",
+    "license.txt", "vcruntime140.dll", "vcruntime140_1.dll", "libcrypto-1_1.dll", "libcrypto-1_1-x64.dll",
+    "libssl-1_1.dll", "libssl-1_1-x64.dll", "libffi-7.dll", "sqlite3.dll", "_asyncio.pyd", "_bz2.pyd", "_ctypes.pyd",
+    "_decimal.pyd", "_elementtree.pyd", "_hashlib.pyd", "_lzma.pyd", "_msi.pyd", "_multiprocessing.pyd",
+    "_overlapped.pyd", "_queue.pyd", "_socket.pyd", "_sqlite3.pyd", "_ssl.pyd", "_uuid.pyd", "pyexpat.pyd",
+    "select.pyd", "unicodedata.pyd", "winsound.pyd"))
+CLIPBOARD_PY_REQUIRED = ("python.exe", "python38.dll", "python38.zip", "python38._pth", "_ctypes.pyd")
+CLIPBOARD_PY_PTH_OK = ("python38.zip", ".")
+CLIPBOARD_RX_SIDS = ("BU", "S-1-5-32-545")
+CLIPBOARD_ADMIN_SIDS = ("SY", "BA", "S-1-5-18", "S-1-5-32-544")
+CLIPBOARD_RUNTIME = {"ok": False, "motivo": "runtime do Python não conferido na partida"}
+
+
+def clipboard_py_dir():
+    return os.path.dirname(os.path.abspath(sys.executable or ""))
+
+
+def clipboard_runtime_problem(pydir):
+    """'' = <agente>\\python\\ só tem o runtime embeddable e o ._pth padrão; senão o motivo (sem conteúdo de arquivo)."""
+    try:
+        names = os.listdir(pydir)
+    except OSError as e:
+        return "pasta do Python ilegível (%s)" % e.__class__.__name__
+    low = {}
+    for n in sorted(names):
+        full = os.path.join(pydir, n)
+        if os.path.islink(full) or not os.path.isfile(full):
+            return "pasta do Python tem a subpasta/link %r (fora do runtime embeddable)" % clip(n, 80)
+        if n.lower() not in CLIPBOARD_PY_FILES:
+            return "pasta do Python tem o arquivo %r (fora do runtime embeddable)" % clip(n, 80)
+        low[n.lower()] = n
+    falta = [n for n in CLIPBOARD_PY_REQUIRED if n not in low]
+    if falta:
+        return "pasta do Python sem %s" % ", ".join(falta)
+    try:
+        with open(os.path.join(pydir, low["python38._pth"]), "rb") as f:
+            raw = f.read(4097)
+    except OSError as e:
+        return "python38._pth ilegível (%s)" % e.__class__.__name__
+    if len(raw) > 4096:
+        return "python38._pth grande demais"
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return "python38._pth não é texto"
+    for line in lines:
+        x = line.strip()
+        if x and not x.startswith("#") and x not in CLIPBOARD_PY_PTH_OK:
+            return "python38._pth com a linha %r (só python38.zip e . são aceitas; nada de import site)" % clip(x, 80)
+    return ""
+
+
+def clipboard_dacl_users_rx(sddl):
+    """DACL protegida (sem herança) com acesso só para SYSTEM/Administradores/Usuários, Usuários presentes e ninguém
+    fora de SYSTEM/Administradores com escrita (win_dacl_writers)?"""
+    if not isinstance(sddl, str) or not sddl.startswith("D:P") or win_dacl_writers(sddl):
+        return False
+    sids = [sid for typ, _, _, sid in WIN_ACE_RE.findall(sddl) if typ in ("A", "OA", "XA", "ZA")]
+    return bool(sids) and all(x in CLIPBOARD_ADMIN_SIDS + CLIPBOARD_RX_SIDS for x in sids) and any(
+        x in CLIPBOARD_RX_SIDS for x in sids)
+
+
+def clipboard_agent_py_dir():
+    """<pasta do agente>\\python: o único lugar cuja ACL o clip pode mexer."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "python")
+
+
+def clipboard_same_dir(a, b):
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def clipboard_runtime_setup(pydir=None):
+    """Na partida (Windows): confere o runtime do Python e só então dá RX a Usuários em <agente>\\python\\ (aplicada e
+    conferida). Problema = ACL restrita de volta, registra e o clip fica desligado. Devolve CLIPBOARD_RUNTIME.
+    Sentinela (2.36): Python fora de <agente>\\python (rodado à mão, instalação antiga, teste) = clip desligado e
+    NENHUMA ACL é tocada (não travar um Python do sistema)."""
+    pydir = pydir or clipboard_py_dir()
+    if not clipboard_same_dir(pydir, clipboard_agent_py_dir()):
+        why = "Python fora da pasta do agente"
+        clipboard_log("área de transferência desligada: " + why)
+        CLIPBOARD_RUNTIME.update(ok=False, motivo=why)
+        return CLIPBOARD_RUNTIME
+    why = clipboard_runtime_problem(pydir)
+    if not why:
+        if not win_private_acl(pydir, True, sddl=CLIPBOARD_SDDL_DIR):
+            why = "não consegui aplicar a ACL de leitura na pasta do Python"
+        elif not clipboard_dacl_users_rx(win_dacl_sddl(pydir)):
+            why = "a ACL da pasta do Python não confere (Usuários só leitura/execução)"
+    if why:
+        win_private_acl(pydir, True)                      # sem RX para Usuários
+        clipboard_log("área de transferência desligada: " + why)
+    CLIPBOARD_RUNTIME.update(ok=not why, motivo=why)
+    return CLIPBOARD_RUNTIME
+
+
+def clipboard_helper_cmd(op):
+    """(executável, linha de comando, pasta) do auxiliar: o Python que o agente usa e a cópia conferida em clip\\,
+    argumentos fixos. O texto nunca vai na linha de comando."""
+    script = clipboard_helper_ready()
+    py, cwd = os.path.abspath(sys.executable or ""), clipboard_helper_dir()
+    if not py or '"' in py + script:
+        raise DiagErro("C2034", "caminho do agente inválido para o auxiliar da área de transferência")
+    flag = "--clip-set" if op == "set" else "--clip-get"
+    return py, '"%s" -I -S -X utf8 "%s" %s' % (py, script, flag), cwd
+
+
+def clipboard_win_env():
+    """Ambiente limpo do auxiliar (bloco UTF-16 com os dois NUL do fim): só SystemRoot e SystemDrive."""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:\\Windows"
+    drive = os.environ.get("SystemDrive") or root[:2]
+    return ("SystemDrive=%s\0SystemRoot=%s\0\0" % (drive, root)).encode("utf-16-le")
+
+
+def clipboard_win_structs():
+    u32, P = ctypes.c_uint32, ctypes.c_void_p
+
+    class SA(ctypes.Structure):
+        _fields_ = [("nLength", u32), ("lpSecurityDescriptor", P), ("bInheritHandle", ctypes.c_int32)]
+
+    class SI(ctypes.Structure):
+        _fields_ = [("cb", u32), ("lpReserved", ctypes.c_wchar_p), ("lpDesktop", ctypes.c_wchar_p),
+                    ("lpTitle", ctypes.c_wchar_p)] + [(k, u32) for k in (
+                        "dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars", "dwYCountChars", "dwFillAttribute",
+                        "dwFlags")] + [
+                    ("wShowWindow", ctypes.c_uint16), ("cbReserved2", ctypes.c_uint16), ("lpReserved2", P),
+                    ("hStdInput", P), ("hStdOutput", P), ("hStdError", P)]
+
+    class SIX(ctypes.Structure):
+        _fields_ = [("StartupInfo", SI), ("lpAttributeList", P)]
+
+    class PI(ctypes.Structure):
+        _fields_ = [("hProcess", P), ("hThread", P), ("dwProcessId", u32), ("dwThreadId", u32)]
+    return SA, SI, SIX, PI
+
+
+def clipboard_win_still(t):
+    """B2: o -kvm1 de t continua vivo na MESMA sessão (refaz clipboard_target)? Erro = não."""
+    try:
+        now = clipboard_target()
+    except DiagErro:
+        return False
+    return now.get("pid") == t.get("pid") and now.get("sess") == t.get("sess")
+
+
+def clipboard_win_run(t, op, data, timeout):
+    """Roda o auxiliar na sessão t["sess"] com o token do usuário dela (WTSQueryUserToken + CreateProcessAsUserW,
+    sem elevar, CREATE_NO_WINDOW, SW_HIDE, ambiente limpo, só os dois pipes herdados) e devolve (código de saída,
+    stdout); código None = passou do prazo e foi terminado. Criado suspenso: só continua se o -kvm1 de t ainda está
+    vivo na mesma sessão (senão é terminado, C2031)."""
+    sess = t["sess"]
+    if not CLIPBOARD_RUNTIME["ok"]:
+        raise DiagErro("C2034", "área de transferência desligada: " + CLIPBOARD_RUNTIME["motivo"])
+    k, a, w = mesh_dll("kernel32"), mesh_dll("advapi32"), mesh_dll("wtsapi32")
+    if k is None or a is None or w is None:
+        raise DiagErro("C2034", "APIs do Windows indisponíveis para o auxiliar da área de transferência")
+    py, cmdline, cwd = clipboard_helper_cmd(op)
+    SA, SI, SIX, PI = clipboard_win_structs()
+    tok = ctypes.c_void_p()
+    if not w.WTSQueryUserToken(ctypes.c_uint32(sess), ctypes.byref(tok)):
+        raise DiagErro("C2031", "sem usuário logado na sessão %d do Mesh (WTSQueryUserToken)" % sess)
+    in_r, in_w, out_r, out_w = (ctypes.c_void_p() for _ in range(4))
+    own = []                    # handles a fechar no fim (in_w fica com o writer e out_r com o reader, se iniciados)
+    proc = None
+    try:
+        sa = SA(ctypes.sizeof(SA), None, 0)               # B4: nenhuma ponta nasce herdável
+        if not k.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), ctypes.byref(sa), 0):
+            raise DiagErro("C2034", "CreatePipe falhou (erro %d)" % k.GetLastError())
+        own += [in_r, in_w]
+        if not k.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0):
+            raise DiagErro("C2034", "CreatePipe falhou (erro %d)" % k.GetLastError())
+        own += [out_r, out_w]
+        for h in (in_r, out_w):                           # só as pontas do auxiliar, e só pela HANDLE_LIST
+            if not k.SetHandleInformation(h, 1, 1):       # HANDLE_FLAG_INHERIT
+                raise DiagErro("C2034", "SetHandleInformation falhou (erro %d)" % k.GetLastError())
+        size = ctypes.c_size_t(0)
+        k.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        alist = ctypes.create_string_buffer(max(size.value, 64))
+        if not k.InitializeProcThreadAttributeList(alist, 1, 0, ctypes.byref(size)):
+            raise DiagErro("C2034", "InitializeProcThreadAttributeList falhou (erro %d)" % k.GetLastError())
+        try:
+            inherit = (ctypes.c_void_p * 2)(in_r.value, out_w.value)   # só estes dois vão para o auxiliar
+            if not k.UpdateProcThreadAttribute(alist, 0, ctypes.c_size_t(CLIPBOARD_ATTR_HANDLE_LIST), inherit,
+                                               ctypes.c_size_t(ctypes.sizeof(inherit)), None, None):
+                raise DiagErro("C2034", "UpdateProcThreadAttribute falhou (erro %d)" % k.GetLastError())
+            six = SIX()
+            si = six.StartupInfo
+            si.cb = ctypes.sizeof(SIX)
+            si.lpDesktop = "winsta0\\default"
+            si.dwFlags = 0x0100 | 0x0001                  # STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+            si.wShowWindow = 0                            # SW_HIDE
+            si.hStdInput, si.hStdOutput, si.hStdError = in_r.value, out_w.value, None
+            six.lpAttributeList = ctypes.cast(alist, ctypes.c_void_p)
+            pi = PI()
+            env = ctypes.create_string_buffer(clipboard_win_env())
+            ok = a.CreateProcessAsUserW(tok, ctypes.c_wchar_p(py), ctypes.create_unicode_buffer(cmdline), None, None,
+                                        True, CLIPBOARD_NO_WINDOW | CLIPBOARD_UNICODE_ENV | CLIPBOARD_EXTENDED_SI
+                                        | CLIPBOARD_SUSPENDED, env, ctypes.c_wchar_p(cwd), ctypes.byref(six),
+                                        ctypes.byref(pi))
+        finally:
+            k.DeleteProcThreadAttributeList(alist)
+        if not ok:
+            raise DiagErro("C2034", "CreateProcessAsUserW falhou (erro %d)" % k.GetLastError())
+        proc = pi.hProcess
+        for h in (in_r, out_w):                       # pontas do auxiliar: só ele as tem agora
+            k.CloseHandle(h)
+            own.remove(h)
+        if not clipboard_win_still(t):                # B2: a Área de Trabalho fechou/trocou desde a foto
+            k.TerminateProcess(proc, 1)
+            k.WaitForSingleObject(proc, 1000)
+            k.CloseHandle(pi.hThread)
+            raise DiagErro("C2031", "a Área de Trabalho do Mesh fechou ou mudou de sessão: auxiliar terminado")
+        k.ResumeThread(pi.hThread)
+        k.CloseHandle(pi.hThread)
+        out, room = bytearray(), CLIPBOARD_MAX + 16
+
+        def writer():
+            try:
+                view, sent = memoryview(data or b""), 0
+                while sent < len(view):
+                    n = min(65536, len(view) - sent)
+                    chunk = ctypes.create_string_buffer(bytes(view[sent:sent + n]), n)
+                    done = ctypes.c_uint32(0)
+                    if not k.WriteFile(in_w, chunk, n, ctypes.byref(done), None) or not done.value:
+                        return
+                    sent += done.value
+            finally:
+                k.CloseHandle(in_w)
+
+        def reader():                                 # B4: só o reader fecha out_r (nunca com ReadFile em curso)
+            try:
+                buf, got = ctypes.create_string_buffer(65536), ctypes.c_uint32(0)
+                while k.ReadFile(out_r, buf, 65536, ctypes.byref(got), None) and got.value:
+                    if len(out) < room:
+                        out.extend(buf.raw[:got.value])
+            finally:
+                k.CloseHandle(out_r)
+
+        ts = [threading.Thread(target=f, name="clip-pipe", daemon=True) for f in (writer, reader)]
+        own.remove(in_w)
+        own.remove(out_r)
+        for t_ in ts:
+            t_.start()
+        rc = None
+        if k.WaitForSingleObject(proc, int(timeout * 1000)) == 0:
+            code = ctypes.c_uint32(0)
+            if k.GetExitCodeProcess(proc, ctypes.byref(code)):
+                rc = int(code.value)
+        else:
+            k.TerminateProcess(proc, 1)
+            k.WaitForSingleObject(proc, 1000)
+        for t_ in ts:
+            t_.join(2)
+        return rc, bytes(out)
+    finally:
+        for h in own:
+            k.CloseHandle(h)
+        if proc is not None:
+            k.CloseHandle(proc)
+        k.CloseHandle(tok)
+
+
+# ---- Linux: xclip / wl-copy ----
+CLIPBOARD_KDE_HINT = "x-kde-passwordManagerHint"   # B3: KeePassXC/KDE marcam a senha copiada com "secret"
+
+
+def clipboard_linux_cmd(t, op):
+    """op: set, get, types (alvos/tipos da área de transferência) ou hint (valor de x-kde-passwordManagerHint)."""
+    env = t["env"]
+    if env.get("WAYLAND_DISPLAY"):
+        tool = shutil.which("wl-copy" if op == "set" else "wl-paste", path=CLIPBOARD_PATH)
+        if tool:
+            return {"set": [tool], "get": [tool, "--no-newline", "--type", "text"], "types": [tool, "--list-types"],
+                    "hint": [tool, "--no-newline", "--type", CLIPBOARD_KDE_HINT]}[op]
+    if env.get("DISPLAY"):
+        tool = shutil.which("xclip", path=CLIPBOARD_PATH)
+        if tool:
+            return [tool, "-selection", "clipboard"] + {"set": ["-in"], "get": ["-out"],
+                                                        "types": ["-t", "TARGETS", "-out"],
+                                                        "hint": ["-t", CLIPBOARD_KDE_HINT, "-out"]}[op]
+    raise DiagErro("C2030", "sem xclip (X11) nem wl-copy/wl-paste (Wayland) para a sessão gráfica do Mesh")
+
+
+def clipboard_linux_run(t, op, data, timeout):
+    """xclip/wl-copy como o usuário da sessão gráfica do Mesh (uid/gid do -kvm1, DISPLAY/WAYLAND_DISPLAY dele),
+    ambiente limpo, texto pelo stdin. (código, stdout); None = passou do prazo e o grupo foi terminado."""
+    cmd = clipboard_linux_cmd(t, op)
+    uid, gid = t["uid"], t["gid"]
+    try:
+        import pwd
+        home = pwd.getpwuid(uid).pw_dir
+    except (ImportError, KeyError):
+        home = "/"
+    env = dict({k: v for k, v in t["env"].items() if k in CLIPBOARD_ENV_KEYS}, PATH=CLIPBOARD_PATH, HOME=home,
+               LANG="C.UTF-8")
+
+    # I4: preexec_fn entre fork e exec é desaconselhado com threads, mas o mínimo suportado é o Python 3.8 (o
+    # Popen(user=, group=, extra_groups=) só existe a partir do 3.9); aqui só há setgroups/setgid/setuid.
+    def demote():
+        os.setgroups([gid])
+        os.setgid(gid)
+        os.setuid(uid)
+    p = clipboard_popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if op == "set" else subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, env=env, cwd="/", close_fds=True, start_new_session=True,
+                        preexec_fn=demote if os.geteuid() == 0 and uid != 0 else None)
+    try:
+        out, _ = p.communicate(data or b"", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            p.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            p.wait(1)
+        return None, b""
+    return p.returncode, out or b""
+
+
+def clipboard_linux_secret(t, timeout):
+    """B3: get recusa (C2035) a área de transferência com x-kde-passwordManagerHint = secret. Alvo presente mas valor
+    ilegível = recusa também (falha fechada)."""
+    rc, out = clipboard_linux_run(t, "types", None, timeout)
+    if rc != 0 or CLIPBOARD_KDE_HINT.encode() not in out.split():
+        return
+    rc, out = clipboard_linux_run(t, "hint", None, timeout)
+    if rc is None or rc != 0 or out.strip().lower() == b"secret":
+        raise DiagErro("C2035", "a área de transferência do servidor está marcada como sensível (gerenciador de "
+                                "senhas): não foi copiada")
+
+
+def clipboard_do(op, data=None):
+    """Executa set (data = bytes UTF-8) ou get na sessão do Mesh. get -> texto. Erros = DiagErro (C2030-C2035)."""
+    t = clipboard_target()
+    timeout = CLIPBOARD_SET_S if op == "set" else CLIPBOARD_GET_S
+    if IS_WINDOWS:
+        rc, out = clipboard_win_run(t, op, data, timeout)
+    else:
+        if op == "get":
+            clipboard_linux_secret(t, timeout)
+        rc, out = clipboard_linux_run(t, op, data, timeout)
+        if op == "get" and rc not in (None, 0):
+            rc, out = 0, b""                              # xclip/wl-paste sem texto copiado: sai com erro
+    if rc is None:
+        raise DiagErro("C2034", "o auxiliar da área de transferência passou do prazo de %d s e foi terminado"
+                       % timeout)
+    if rc == CLIPBOARD_RC_SECRET:
+        raise DiagErro("C2035", "a área de transferência do servidor está marcada como sensível (gerenciador de "
+                                "senhas): não foi copiada")
+    if rc == CLIPBOARD_RC_BIG:
+        raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+    if rc == CLIPBOARD_RC_BAD:
+        raise DiagErro("C2033", "texto inválido (UTF-8 com NUL ou malformado)")
+    if rc == CLIPBOARD_RC_BUSY:
+        raise DiagErro("C2034", "a área de transferência do servidor está ocupada por outro programa")
+    if rc != 0:
+        raise DiagErro("C2034", "o auxiliar da área de transferência falhou (código %d)" % rc)
+    if op != "get":
+        return None
+    if len(out) > CLIPBOARD_MAX:
+        raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiagErro("C2033", "a área de transferência do servidor não tem texto UTF-8 válido")
+
+
 def sql_qident(name):
     return name if re.match(r"^[a-z_][a-z0-9_$]*$", name) else '"%s"' % name.replace('"', '""')
 
@@ -10414,6 +11130,12 @@ class SqlSession:
                 extra["diag_assina"] = 1
         else:
             extra["diag_motivo"] = "desligado"
+        cb_why = "desligado" if not self.ed.ident.sync_cfg().get("clipboard", True) else clipboard_supported()
+        if cb_why:                                        # 2.36: área de transferência (docs/ACESSO_REMOTO.md §8)
+            extra["clip_motivo"] = cb_why
+        else:
+            extra["clip"] = {"ops": ["set", "get"], "max_bytes": CLIPBOARD_MAX, "quadro_max": SQL_EXEC_FRAME_MAX,
+                             "por_s": CLIPBOARD_RATE}
         if version is not None:
             extra["pg_version"] = clip(version, 128)
         ia = self.export_dir()                            # 2.32 (SNT F3): exportar para a ia-tmp
@@ -10451,7 +11173,7 @@ class SqlSession:
         while True:
             while len(buf) >= 5:
                 t, n = SQL_HEAD.unpack_from(buf)
-                if n > SQL_FRAME_IN_MAX:
+                if n > (SQL_EXEC_FRAME_MAX if t == SQL_C_EXEC else SQL_FRAME_IN_MAX):   # 2.36: exec até 3 MiB (clip)
                     raise SqlClosed("quadro da Central grande demais (%d bytes)" % n)
                 if len(buf) < 5 + n:
                     break
@@ -10532,6 +11254,8 @@ class SqlSession:
         self.frame_origem = sql_origem(d.get("origem"))   # take_slot copia para a execução (todos os modos)
         if d.get("modo") == "diag":
             return self.start_diag(d)
+        if d.get("modo") == "clip":                       # 2.36: área de transferência (não precisa do PostgreSQL)
+            return self.start_clip(d)
         if not self.banco_ok:                             # 2.28: sessão só diagnóstico (PostgreSQL fora)
             return self.err(eid if isinstance(eid, str) else None, "08001", "sem conexão com o PostgreSQL: sessão "
                             "só de diagnóstico (%s)" % self.banco_err)
@@ -11043,6 +11767,65 @@ class SqlSession:
         return "%s.%s" % (sql_qident(rows[0][0]), sql_qident(rows[0][1]))
 
     # ---- 2.28 b: canal de diagnóstico (docs/DIAGNOSTICO.md) ----
+    def start_clip(self, d):
+        """2.36 (docs/ACESSO_REMOTO.md §8): exec {modo: clip, op: set|get, texto (set)}. Ordem: exec_id (C2003) →
+        sync.clipboard/plataforma (C2030) → op (C2003) → texto (C2033) → vaga (C2032); a sessão do Mesh (C2031) e o
+        auxiliar (C2034/C2035) na execução. Resposta: fim {exec_id, modo, op, bytes, ms, extra.texto (get)}. O texto
+        nunca vai para log nem auditoria (só tamanho e hora)."""
+        eid = d.get("exec_id")
+        eid_s = eid if isinstance(eid, str) and SQL_ID_RE.match(eid) else None
+        ed, op, data = self.ed, d.get("op"), None
+        try:
+            if eid_s is None:
+                raise DiagErro("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
+            if not ed.ident.sync_cfg().get("clipboard", True):
+                raise DiagErro("C2030", "área de transferência desligada neste servidor (sync.clipboard)")
+            why = clipboard_supported()
+            if why:
+                raise DiagErro("C2030", "área de transferência indisponível neste servidor (%s)" % why)
+            if op not in ("set", "get"):
+                raise DiagErro("C2003", "op da área de transferência deve ser set ou get")
+            if op == "set":
+                t = d.get("texto")
+                try:
+                    data = t.encode("utf-8") if isinstance(t, str) else None
+                except UnicodeEncodeError:
+                    data = None
+                if data is None or b"\0" in data:
+                    raise DiagErro("C2033", "texto da área de transferência inválido (só texto UTF-8, sem NUL)")
+                if len(data) > CLIPBOARD_MAX:
+                    raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+            ed.clip_take()
+        except DiagErro as x:
+            return self.err(eid_s, x.codigo, str(x))
+        self.last_act = time.monotonic()
+        threading.Thread(target=self.run_clip, args=(eid_s, op, data), name="clip", daemon=True).start()
+
+    def run_clip(self, eid, op, data):
+        t0, n, state, code = time.monotonic(), len(data or b""), "erro", None
+        try:
+            text = clipboard_do(op, data)
+            doc = {"exec_id": eid, "modo": "clip", "op": op, "ms": round((time.monotonic() - t0) * 1000, 1)}
+            if op == "get":
+                n = len(text.encode("utf-8"))
+                doc["extra"] = {"texto": text}
+            doc["bytes"] = n
+            state = "concluida"
+            self.send(SQL_A_FIM, doc)
+        except DiagErro as x:
+            code = x.codigo
+            self.err(eid, x.codigo, str(x))
+        except SqlClosed:
+            state = "interrompida"
+        except Exception as x:                            # sem traceback nem texto: só o tipo
+            code = "C2034"
+            self.err(eid, code, "falha inesperada na área de transferência (%s)" % type(x).__name__)
+        finally:
+            self.ed.clip_done()
+            self.last_act = time.monotonic()
+            self.ed.audit_line({"ev": "clip", "sess": self.sess, "by": self.by, "op": op, "bytes": n,
+                                "ms": round((time.monotonic() - t0) * 1000, 1), "estado": state, "codigo": code})
+
     def start_diag(self, d):
         """Ordem do §3: sync.diag (C2020) → exec_id (C2003) → op/plataforma (C2020) → args/formato (C2021) →
         assinatura (C2010/C2012/C2011) → exec_id repetido (C2001) → banco (C2028) → vaga (53400). Ocupado (C2027)
@@ -11475,11 +12258,31 @@ class SqlEditor:
         self.web_audit_path = os.path.join(cloud.base, WEB_AUDIT_FILE)
         self.web_info_on = False             # web_proto/web_port já publicados (desligar = apagar)
         self.web_stats = {"sessoes": 0, "recusadas": 0}
+        self.clip_mx = threading.Lock()      # 2.36: área de transferência (uma por vez, CLIPBOARD_RATE por segundo)
+        self.clip_busy, self.clip_times = False, collections.deque()
         db.sql = self
 
     def say(self, msg):
         if self.out:
             self.out(msg)
+
+    def clip_take(self, now=None):
+        """2.36: vaga para um pedido da área de transferência: um por vez no agente e no máximo CLIPBOARD_RATE por
+        segundo; sem vaga = DiagErro C2032."""
+        now = time.monotonic() if now is None else now
+        with self.clip_mx:
+            while self.clip_times and now - self.clip_times[0] >= 1.0:
+                self.clip_times.popleft()
+            if self.clip_busy:
+                raise DiagErro("C2032", "outro pedido da área de transferência em andamento")
+            if len(self.clip_times) >= CLIPBOARD_RATE:
+                raise DiagErro("C2032", "limite de %d pedidos por segundo da área de transferência" % CLIPBOARD_RATE)
+            self.clip_busy = True
+            self.clip_times.append(now)
+
+    def clip_done(self):
+        with self.clip_mx:
+            self.clip_busy = False
 
     # ---- ciclo de vida ----
     def start(self):
@@ -23446,6 +24249,13 @@ MESH_CHILD_MAX_S = 600                  # s: idade do filho (que não é o da se
 MESH_SLAVE_MAX_S = 60
 MESH_SLAVE_GRACE_S = 15                 # s: sem -kvm1, carência do --slave (leitura legítima que acabou de começar)
 MESH_PROCS_ALERT = 20                   # acima disto: recovery.alerta = true (a central avisa)
+# 2.36 (VM Windows de teste, Área de Trabalho aberta na tela de login): o serviço abriu uma CADEIA de 64 MeshAgent.exe
+# "-b64exec <base64>" (require('child-container').connect(...)), cada um filho do anterior, na sessão 0, que nunca
+# terminam. child-container descendente do serviço cujo pai também é child-container (cadeia: toda ela, de baixo para
+# cima) ou com mais de MESH_CC_MAX_S sem nenhum descendente que não seja child-container (-kvm1, terminal) = terminado
+# já (recovery motivo cadeia_child_container); cadeia terminada = restart do serviço (mesmo caminho do slave_preso)
+MESH_CC_MAX_S = 60
+MESH_CC_TAG = "child-container"
 # 2.34 (incidente Cescom-Windows: serviço no ar e conectado sem criar o MeshAgent.exe -kvm1 da Área de Trabalho nem o
 # do Terminal, tela preta por 5 h): a central grava signals/{sid}/mesh_kvm_at ao abrir a Área de Trabalho/Terminal;
 # sem nenhum filho do processo do serviço (PID pelo SCM/MainPID) em MESH_KVM_WAIT s = só o restart do serviço (degraus
@@ -23885,7 +24695,7 @@ def mesh_proc_cmdline(pid):
     """2.34: linha de comando do processo (texto) ou None (sem permissão/sem suporte/saiu). Windows: win_proc_cmdline
     (OpenProcess + NtQueryInformationProcess 60); Linux: /proc/<pid>/cmdline com os argumentos separados por espaço."""
     if IS_WINDOWS:
-        return win_proc_cmdline(mesh_dll("kernel32"), getattr(source(), "ntdll", None), pid)
+        return win_proc_cmdline(mesh_dll("kernel32"), getattr(source(), "ntdll", None), pid, limit=8192)   # 2.36: -b64exec inteiro
     try:
         with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
             raw = f.read(8192)
@@ -23905,6 +24715,75 @@ def mesh_has_kvm(cmd):
     return cmd is None or (isinstance(cmd, str) and "-kvm1" in cmd.split())
 
 
+def mesh_b64exec_text(cmd):
+    """2.36: código JavaScript do "-b64exec <base64>" da linha de comando (decodificado) ou ''."""
+    if not isinstance(cmd, str) or "-b64exec" not in cmd:
+        return ""
+    parts = cmd.split()
+    for i, a in enumerate(parts[:-1]):
+        if a.strip('"').lower() == "-b64exec":
+            b = parts[i + 1].strip('"')
+            try:
+                return base64.b64decode(b + "=" * (-len(b) % 4)).decode("utf-8", "replace")
+            except ValueError:                                   # binascii.Error é ValueError
+                return ""
+    return ""
+
+
+def mesh_is_child_container(cmd):
+    """2.36: MeshAgent "-b64exec" cujo código carrega o child-container."""
+    return MESH_CC_TAG in mesh_b64exec_text(cmd)
+
+
+def mesh_tree(fam):
+    """2.36: {pai: [filhos]} da foto, só com o pai vivo na foto e criado antes do filho (PID reaproveitado não liga)."""
+    kids = {}
+    for p, e in fam.items():
+        pp = e.get("ppid")
+        q = fam.get(pp)
+        if q is None or pp == p:
+            continue
+        a, b = q.get("created"), e.get("created")
+        if (b >= a) if (a is not None and b is not None) else (q["age"] >= e["age"]):
+            kids.setdefault(pp, []).append(p)
+    return kids
+
+
+def mesh_descendants(fam, root, tree=None):
+    """2.36: {pid: profundidade} de TODOS os descendentes de root pela árvore de ppid (mesh_tree), sem root."""
+    tree = mesh_tree(fam) if tree is None else tree
+    out, todo = {}, [(c, 1) for c in tree.get(root, ())]
+    while todo:
+        p, d = todo.pop()
+        if p in out or p == root:
+            continue
+        out[p] = d
+        todo += [(c, d + 1) for c in tree.get(p, ())]
+    return out
+
+
+def mesh_cc_plan(fam, kids, cmd, tree, depth):
+    """2.36: [pid] dos child-container a terminar (de baixo para cima) entre kids (descendentes do serviço): cadeia
+    (o pai também é child-container, e com ela os child-container acima dela) ou isolado com mais de MESH_CC_MAX_S
+    sem descendente que não seja child-container (o -kvm1 ou o terminal que ele atende). Nunca um -kvm1."""
+    cc = {p for p in kids if mesh_is_child_container(cmd.get(p)) and not mesh_has_kvm(cmd.get(p))}
+    chain = set()
+    for p in cc:
+        if fam[p]["ppid"] in cc:
+            q = p
+            while q in cc and q not in chain:
+                chain.add(q)
+                q = fam[q]["ppid"]
+    out = set(chain)
+    for p in cc - chain:
+        if fam[p]["age"] <= MESH_CC_MAX_S:
+            continue
+        sub = mesh_descendants(fam, p, tree)
+        if all(d in cc for d in sub):
+            out.add(p)
+    return sorted(out, key=lambda p: (-depth.get(p, 0), p))
+
+
 def mesh_excess_plan(fam, ms, svc, cmd=None, kvm=True):
     """2.33: (pid do serviço ou None, [(pid, motivo)] a terminar) entre os processos ms do executável fixo (só os de
     root/SYSTEM: proc_guard já tirou os de outro usuário). svc = o processo do serviço pela fonte autoritativa
@@ -23914,28 +24793,27 @@ def mesh_excess_plan(fam, ms, svc, cmd=None, kvm=True):
     False (nenhum -kvm1 vivo), todos os --slave do serviço com mais de MESH_SLAVE_GRACE_S. Com mais de MESH_PROCS_MAX no total (sem os já marcados),
     também os filhos/netos do serviço com mais de MESH_CHILD_MAX_S, menos o mais novo que não é --slave (o da sessão
     atual). Serviço não
-    identificado ou fora de ms = nada (a escada da recuperação cuida)."""
+    identificado ou fora de ms = nada (a escada da recuperação cuida). 2.36: filho/neto = qualquer descendente do
+    serviço pela árvore de ppid da foto (mesh_descendants, pai criado antes do filho), passando por processos de outra
+    imagem; child-container em cadeia ou isolado e parado (mesh_cc_plan) = cadeia_child_container, de baixo para cima."""
     ms = {p for p in ms if p in fam}
     cmd = cmd or {}
     if svc is None or svc not in ms:
         return None, []
 
-    def parent(c):
-        pp = fam[c]["ppid"]
-        q = fam.get(pp)
-        return pp if q is not None and pp != c and q["age"] >= fam[c]["age"] else None
-
+    tree = mesh_tree(fam)
+    depth = mesh_descendants(fam, svc, tree)          # 2.36: todos os descendentes do serviço, não só a linha de MeshAgent
     kill, kids = [], []
     for p in sorted(ms):
         if p == svc:
             continue
-        q, seen = p, 0
-        while q in ms and q != svc and seen < 64:
-            q, seen = parent(q), seen + 1
-        if q == svc:
+        if p in depth:
             kids.append(p)
         else:
             kill.append((p, "orfao"))
+    ccs = mesh_cc_plan(fam, kids, cmd, tree, depth)
+    kill += [(p, "cadeia_child_container") for p in ccs]
+    kids = [p for p in kids if p not in set(ccs)]
     slaves = {p for p in kids if mesh_is_slave(cmd.get(p)) and fam[p]["age"] > (MESH_SLAVE_MAX_S if kvm else MESH_SLAVE_GRACE_S)}
     kill += [(p, "slave_preso") for p in sorted(slaves, key=lambda p: -fam[p]["age"])]
     rest = [p for p in kids if p not in slaves]                  # 2.34: o total conta sem os --slave terminados
@@ -24857,10 +25735,13 @@ class MeshKeeper:
         svc = mesh_service_pid(MeshLocal().service, sorted(priv), fam)
         cmd = {p: mesh_proc_cmdline(p) for p, _ in procs if p != svc} if svc in priv else {}
         kvm = any(mesh_has_kvm(c) for p, c in cmd.items() if not mesh_is_slave(c))   # 2.34: de qualquer usuário
+        if not IS_WINDOWS and any(mesh_is_child_container(c) for c in cmd.values()):
+            for p, e in mesh_photo().items():             # 2.36: Linux: o terminal (bash...) que o child-container atende
+                fam.setdefault(p, e)
         svc, kill = mesh_excess_plan(fam, priv, svc, cmd, kvm)
         if not kill:
             return procs
-        paths, done, fails, slaves = dict(procs), [], [], 0
+        paths, done, fails, slaves, ccs = dict(procs), [], [], 0, 0
         for pid, why in kill:
             # 2.34 (auditor): no próprio handle/pidfd, o órfão é o da foto e o filho descende do serviço e é mais novo
             chk = {"created": fam[pid].get("created")} if why == "orfao" else {"svc": svc, "ppid": fam[pid]["ppid"]}
@@ -24869,6 +25750,7 @@ class MeshKeeper:
             if e == "":
                 done.append(pid)
                 slaves += why == "slave_preso"
+                ccs += why == "cadeia_child_container"
             elif e:
                 fails.append(pid)
         total = len(priv)
@@ -24880,9 +25762,11 @@ class MeshKeeper:
                 break
             ids = nxt
         hour, day = self.rec_count()
-        why = "slave_preso" if slaves else "excesso_processos"       # 2.34: --slave presos (getclip) têm motivo próprio
-        res = "%s: %d de %d terminados (serviço %d)%s%s" % (
-            why, len(done), total, svc, "; %d --slave" % slaves if slaves and slaves != len(done) else "",
+        # 2.34: --slave presos (getclip) têm motivo próprio; 2.36: cadeia de child-container antes de tudo
+        why = "cadeia_child_container" if ccs else "slave_preso" if slaves else "excesso_processos"
+        res = "%s: %d de %d terminados (serviço %d)%s%s%s" % (
+            why, len(done), total, svc, "; %d child-container" % ccs if ccs and ccs != len(done) else "",
+            "; %d --slave" % slaves if slaves and (ccs or slaves != len(done)) else "",
             "; %d recusados" % len(fails) if fails else "")
         self.st["rec_last"] = {"passo": "-", "resultado": clip(res, 120), "at": int(self.clock() * 1000),
                                "origem": "auto", "esgotada": False, "hora": hour, "dia": day,
@@ -24894,7 +25778,7 @@ class MeshKeeper:
         self.save()
         self.wake_ev.set()                                # o ciclo publica mesh_status (recovery) já
         gone = set(done)
-        if slaves and not kvm:
+        if ccs or (slaves and not kvm):                   # 2.36: cadeia terminada = restart (o serviço pode ter ficado ruim)
             self.slave_restart(svc, {"motivo": why, "pid": svc, "quantos": len(done), "total": total, "pids": ids,
                                      "alerta": total > MESH_PROCS_ALERT})
         return [(p, x) for p, x in procs if p not in gone]
@@ -24909,13 +25793,19 @@ class MeshKeeper:
         if not (gd and gd["enabled"] and sd and sd["enabled"]) or self.expired(sd) or self.st["central_stop"]:
             return "desligado"
         loc = MeshLocal()
-        self.say("Acesso remoto: --slave terminados sem Área de Trabalho (-kvm1) viva: reiniciando o serviço %s "
-                 "(slave_preso)" % loc.service)
+        mot = extra.get("motivo") or "slave_preso"
+        if mot == "cadeia_child_container":
+            self.say("Acesso remoto: cadeia de child-container terminada: reiniciando o serviço %s "
+                     "(cadeia_child_container)" % loc.service)
+            txt = "cadeia_child_container: child-container terminados (serviço %d)" % svc
+        else:
+            self.say("Acesso remoto: --slave terminados sem Área de Trabalho (-kvm1) viva: reiniciando o serviço %s "
+                     "(slave_preso)" % loc.service)
+            txt = "slave_preso: --slave terminados sem -kvm1 (serviço %d)" % svc
         try:
-            self.recover(loc, None, "", sd, "reiniciar", why="slave_preso: --slave terminados sem -kvm1 (serviço %d)"
-                         % svc, extra=extra)
+            self.recover(loc, None, "", sd, "reiniciar", why=txt, extra=extra)
         except MeshError as e:
-            self.say("Acesso remoto: slave_preso: %s" % e)
+            self.say("Acesso remoto: %s: %s" % (mot, e))
             return "falhou"
         return "reiniciado"
 
@@ -29203,6 +30093,9 @@ def main():
         die("não consegui abrir %s: %s" % (log, e))
 
     secure_secrets(base)                                  # 2.28: segredos do monitor só para o agente
+    if IS_WINDOWS:
+        clipboard_helper_install()                        # 2.36 (M1): cópia mínima do auxiliar em clip\ (Usuários RX)
+        clipboard_runtime_setup()                         # 2.36 (M1 a): runtime do Python conferido antes do RX
     ask_ok = not a.headless and interactive               # pode perguntar o que falta na partida
     dashboard = ask_ok and not IS_WINDOWS                 # Windows: sem painel (coleta no console ou --service)
     ident.ensure_id()
@@ -32136,4 +33029,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.35.0:20261201T181529Z:ShFwW06hbL5WgiTxL8TKEM3RKfn+j1+XdXKwftQ1MpdTAON0EwPqwgzkF/U5KfqV5qdjvaTfFhWUFn79fpCDPA==
+# c2sig:v1:c2rel-2026a:2.36.0:20261202T024440Z:aUvuGGVPjFdf7h2wp4sZ8/pP5e70F3J7EmTXsMSEomuSEwpcovI5q88G2+3PSfk2qBgHd3kpeldts84f6lYE/Q==
