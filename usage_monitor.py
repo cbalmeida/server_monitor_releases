@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.36.0"
+VERSION = "2.37.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -2218,11 +2218,12 @@ def machine_id():
 # --------------------------------------------------------------------------
 # Agregação de uma janela -> linha DATA (+ resumo legível)
 # --------------------------------------------------------------------------
-def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, queue=None, dbconn=None):
+def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, queue=None, dbconn=None, backup=None):
     """Linha DATA da janela e resumo legível. fs = filesystems() medidos no fim da janela
     (None = não medidos: a linha sai sem os campos fs_*, como até a v2.2). queue = última leitura das filas ERP
     (QueueReader.take; None = sem leitura: a linha sai sem os campos queue_*, como até a v2.17). dbconn = conexões ao
-    banco na janela (QueueReader.take_conns, 2.28; None = sem banco: sem os campos db_*)."""
+    banco na janela (QueueReader.take_conns, 2.28; None = sem banco: sem os campos db_*). backup = nível do backup
+    (BackupKeeper.take, 2.37; None = sem a thread do backup: sem o campo bkp_lv)."""
     V = {}
     for s in samples:
         for k, v in s.items():
@@ -2311,6 +2312,7 @@ def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, q
     fl = ",".join(flags) if flags else "none"
     line = o + " flags=" + fl + extra + (fs_fields(fs) if fs is not None else "") + (queue_fields(queue) if queue else "")
     line += db_fields(dbconn) if dbconn is not None else ""          # 2.28 e: conexões ao banco
+    line += bkp_fields(backup) if backup is not None else ""         # 2.37: nível do backup do banco
 
     txt = "\n===== %s | janela %.0f s | %d amostras =====\n" % (hms(), win, n)
     txt += " CPU   méd %s%%  p95 %s%%  máx %s%% | >=%d%%: %d amostras | núcleo mais quente máx %s%% | iowait %s%% steal %s%%\n" % (
@@ -2329,6 +2331,8 @@ def aggregate(samples, disks, caps, ncpu, cth, mth, dth, ts, loadavg, fs=None, q
             data_kv("DATA" + queue_fields(queue))), lambda f, *a: f % a)
     if dbconn is not None:
         txt += db_conn_text(dbconn)
+    if backup is not None and backup.get("lv") is not None:
+        txt += " BACKUP %s\n" % BACKUP_LV_MSG[backup["lv"]]
     txt += " >>> %s" % ("OK - nenhum recurso no teto nesta janela" if fl == "none" else "NO TETO: " + fl)
     return line, txt
 
@@ -2427,6 +2431,12 @@ LEGEND = """\
 #  db_app_n      nº de aplicações (application_name) vistas na janela
 #  dbapp<i>.name / dbapp<i>.max   as 5 aplicações de maior pico (nome com os
 #                escapes de fs<i>.mount; (vazio) = sem application_name)
+# Acrescentado na 2.37 (no fim da linha; só com acesso ao banco: verificação diária
+# do backup do banco afv, docs/MONITOR_BACKUP.md):
+#  bkp_lv        nível do backup na última verificação do ciclo: 0 normal, 1 atenção,
+#                2 crítico; NA = sem nível (papel sem_banco, desligado ou ainda não
+#                verificado). Vale o dia inteiro: só muda numa verificação. Fora do
+#                nível geral do servidor (state)
 # Windows (v2.8, monitoramento básico): SESSION termina com platform=windows
 #  monitoring=basico; sem discos (nenhum campo <disco>.*) e NA no que o Windows
 #  não tem: iow, st, load, psi_*, swin/swout/majf. rq = threads esperando CPU
@@ -2835,6 +2845,7 @@ class Monitor:
         self.sql = None                 # SqlEditor (editor SQL remoto, v2.12), junto com o DbAgent
         self.queues = None              # QueueReader (filas ERP, v2.18), junto com o DbAgent
         self.ostats = None              # OrderStats (estatísticas de pedidos, v2.26), junto com o DbAgent
+        self.backup = None              # BackupKeeper (2.37, verificação do backup), junto com o DbAgent
         self.files = None               # FileReceiver (arquivos enviados pela central, v2.19)
         self.mesh = None                # MeshKeeper (acesso remoto pelo MeshCentral, v2.24)
         self.svc = None                 # ServiceKeeper (controle de serviços com Autorizo, v2.28)
@@ -3168,9 +3179,10 @@ class Monitor:
         # filas ERP: só a última leitura da thread 'filas' (mais velha que a janela = sem dado)
         q = self.queues.take(len(self.samples) * self.a.sample + QUEUE_LEAD + 5) if self.queues is not None else None
         dc = self.queues.take_conns() if hasattr(self.queues, "take_conns") else None   # 2.28 e
+        bk = self.backup.take() if hasattr(self.backup, "take") else None                # 2.37: nível do backup
         line, txt = aggregate(self.samples, self.disks, self.capv, self.ncpu, self.a.cpu_hi, self.a.mem_hi,
                               self.a.disk_hi, iso_now(), self.src.loadavg(), fs=self.src.filesystems(), queue=q,
-                              dbconn=dc)
+                              dbconn=dc, backup=bk)
         self.write(line)
         if self.verbose:
             self.say(txt)
@@ -3220,6 +3232,8 @@ class Monitor:
             self.queues.stop()
         if self.ostats is not None:
             self.ostats.stop()
+        if self.backup is not None:
+            self.backup.stop()
         if self.prof is not None:
             self.prof.stop()
         if self.files is not None:
@@ -3445,6 +3459,8 @@ LEVEL_BASE = ("n cpu_avg cpu_p95 cpu_max cpu_hi rq_avg rq_max rq_over psi_cpu ps
               "mem_hi swap swin swout majf psi_mem psi_mem_full psi_mem_max psi_io psi_io_full psi_io_max").split()
 LEVEL_DISK = "util_avg util_max util_hi rMBs wMBs MBs_max iops_avg iops_max await qd_avg qd_max bw_pct_max iops_pct_max".split()
 RES_KEYS = ("cpu", "mem", "disk", "space", "queue")   # recursos avaliados (space = filesystems, v2.3; queue = filas ERP, v2.18)
+# eventos: os recursos + o backup do banco (2.37), que fica fora do nível geral (state, level, main_resource)
+EVENT_KEYS = RES_KEYS + ("backup",)
 RAW_KEEP = 8 * 86400          # resolução total dos últimos 8 dias; antes disso, só o resumo por hora
 BUCKET = 3600
 
@@ -3570,6 +3586,10 @@ def diagnose(r, ncpu, disks, msgs=False):
         lv = v("queue_lv")                       # erro/sem_tabela/vazia só têm nível se as filas já existiram
         lv = None if lv is None else int(lv)
         out["queue"] = (lv, queue_message(int(st), lv, r, say))
+    # ---- Backup do banco (2.37): nível da última verificação diária, fora do nível geral (P1 a) ----
+    lb = v("lv_backup")
+    lb = None if lb is None else int(lb)
+    out["backup"] = (lb, say(BACKUP_LV_MSG[lb]) if lb is not None else say("Sem verificação do backup."))
     return out
 
 
@@ -3603,6 +3623,8 @@ def window_row(kv, keys, disks, sample, ncpu):
             row["fs_worst_used"], row["fs_worst_free"], row["fs_worst_total"] = (
                 w["used_pct"], float(w["free_bytes"]), float(w["total_bytes"]))
     row.update(queue_parse(kv))                      # v2.18+: filas ERP (sem leitura = sem as colunas)
+    lb = bkp_parse(kv)                               # 2.37: backup (fora de RES_KEYS: não entra em state/perf_level)
+    row["lv_backup"] = NAN if lb is None else float(lb)
     dg = diagnose(row, ncpu, disks)
     lvs = [dg[k][0] for k in RES_KEYS]
     row["lv_cpu"], row["lv_mem"], row["lv_disk"], row["lv_space"], row["lv_queue"] = (NAN if x is None else x for x in lvs)
@@ -4086,7 +4108,57 @@ WIN_SDDL_RIGHTS = {"GA": 0x10000000, "GR": 0x80000000, "GW": 0x40000000, "GX": 0
                    "FW": 0x120116, "FX": 0x1200A0, "KA": 0xF003F, "KR": 0x20019, "KW": 0x20006, "KX": 0x20019}
 # FILE_WRITE_DATA|APPEND_DATA|WRITE_EA|DELETE_CHILD|WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_ALL|GENERIC_WRITE
 WIN_WRITE_MASK = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
-WIN_ACE_RE = re.compile(r"\(([^;()]*);([^;()]*);([^;()]*);[^;()]*;[^;()]*;([^;()]*)(?:;[^()]*)?\)")
+# Raiz X:\ no backup_trusted_exe (decisão do Sentinela): o padrão do Windows dá a Authenticated Users/Users criar
+# arquivo/pasta na raiz. Só lá, ACE "A" (não IO) de outro SID com SOMENTE FILE_ADD_FILE/ADD_SUBDIRECTORY + leitura/
+# execução é aceita; qualquer outro bit (DELETE, DELETE_CHILD, WRITE_EA/ATTRIBUTES, WRITE_DAC/OWNER, GENERIC_WRITE/ALL,
+# desconhecido) = recusa.
+WIN_ROOT_ADD_OK = 0x2 | 0x4 | 0x1 | 0x8 | 0x20 | 0x80 | 0x20000 | 0x100000 | 0x80000000 | 0x20000000
+# 2.37 (Sentinela, fail-closed): a parte D: da SDDL é consumida por inteiro por win_sddl_dacl_aces (flags, depois ACEs
+# entre parênteses contadas por profundidade, para cobrir a condição de XA/XD/ZA). Sobra, ACE fora do formato ou tipo
+# desconhecido = None (win_dacl_writers devolve ['*']).
+WIN_ACE_TYPES = ("A", "D", "OA", "OD", "XA", "XD", "ZA", "AU", "AL", "OU", "OL", "ML", "SP")
+WIN_ACE_COND = ("XA", "XD", "ZA")                 # callback/condicional: 7º campo = "(condição)"
+WIN_SDDL_SID_RE = r"(?:[A-Z]{2}|S-\d+(?:-\d+)+)"
+WIN_SDDL_OG_RE = re.compile(r"(?:O:%s)?(?:G:%s)?D:((?:P|AI|AR|NO_ACCESS_CONTROL)*)" % (WIN_SDDL_SID_RE, WIN_SDDL_SID_RE))
+WIN_ACE_FIELDS_RE = re.compile(r"([A-Z]{1,2});((?:[A-Z]{2})*);([0-9A-Za-z]*);([0-9A-Fa-f-]*);([0-9A-Fa-f-]*);(%s)"
+                               r"(?:;(.*))?\Z" % WIN_SDDL_SID_RE, re.S)
+
+
+def win_sddl_dacl_aces(sddl):
+    """Parte D: da SDDL inteira: (flags, [(tipo, flags, direitos, sid), ...]) ou None (fora do formato). O:/G: antes
+    do D: são pulados; termina no fim do texto ou no início de "S:". A condição de XA/XD/ZA não é avaliada.
+    B-5 (Sentinela, fail-closed): aspas em qualquer lugar = None (['*'] no win_dacl_writers): parênteses dentro de um
+    literal da condição desalinhariam a contagem e esconderiam as ACEs seguintes."""
+    if not isinstance(sddl, str) or '"' in sddl:
+        return None
+    m = WIN_SDDL_OG_RE.match(sddl)
+    if not m:
+        return None
+    flags, i, n, aces = m.group(1), m.end(), len(sddl), []
+    while i < n and sddl[i] == "(":
+        depth, j = 0, i
+        while j < n:
+            if sddl[j] == "(":
+                depth += 1
+            elif sddl[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth:
+            return None
+        f = WIN_ACE_FIELDS_RE.match(sddl[i + 1:j])
+        if not f or f.group(1) not in WIN_ACE_TYPES:
+            return None
+        cond = f.group(7)
+        if cond is not None and (f.group(1) not in WIN_ACE_COND or
+                                 (cond and not (cond.startswith("(") and cond.endswith(")")))):
+            return None
+        aces.append((f.group(1), f.group(2), f.group(3), f.group(6)))
+        i = j + 1
+    if i < n and not sddl.startswith("S:", i):
+        return None
+    return flags, aces
 
 
 def win_dacl_sddl(path, advapi=None, k32=None):
@@ -4115,13 +4187,17 @@ def win_dacl_sddl(path, advapi=None, k32=None):
         return None
 
 
-def win_dacl_writers(sddl):
+def win_dacl_writers(sddl, root_add_ok=False):
     """SIDs fora de WIN_TRUSTED_SIDS com permissão de escrita na DACL (ACEs de permissão que valem para o próprio
-    objeto; IO = só herança, fica de fora). DACL nula/ilegível = ['*'] (todos escrevem). Direito desconhecido = escrita."""
-    if not isinstance(sddl, str) or not sddl.startswith("D:") or "NO_ACCESS_CONTROL" in sddl:
+    objeto; IO = só herança, fica de fora). DACL nula/ilegível/fora do formato (win_sddl_dacl_aces) = ['*'] (todos
+    escrevem). Direito desconhecido = escrita.
+    root_add_ok (só a raiz X:\\ no backup_trusted_exe): ACE "A" com máscara dentro de WIN_ROOT_ADD_OK não conta; nesse
+    modo qualquer bit fora dela (inclusive desconhecido) ou outro tipo de ACE conta como escrita."""
+    parsed = win_sddl_dacl_aces(sddl)
+    if parsed is None or "NO_ACCESS_CONTROL" in parsed[0]:
         return ["*"]
     out = []
-    for typ, flags, rights, sid in WIN_ACE_RE.findall(sddl):
+    for typ, flags, rights, sid in parsed[1]:      # XA/ZA: escrita sem avaliar a condição
         if typ not in ("A", "OA", "XA", "ZA") or "IO" in [flags[i:i + 2] for i in range(0, len(flags), 2)]:
             continue
         sid = WIN_SDDL_SIDS.get(sid, sid)
@@ -4136,14 +4212,18 @@ def win_dacl_writers(sddl):
             mask = 0
             for t in (rights[i:i + 2] for i in range(0, len(rights), 2)):
                 mask |= WIN_SDDL_RIGHTS.get(t, WIN_WRITE_MASK)
-        if mask & WIN_WRITE_MASK:
+        if root_add_ok:
+            if typ != "A" or mask & ~WIN_ROOT_ADD_OK:
+                out.append(sid)
+        elif mask & WIN_WRITE_MASK:
             out.append(sid)
     return out
 
 
-def win_obj_trusted(path, reparse_ok=False):
-    """None = path existe, não é reparse point (salvo reparse_ok), dono SYSTEM/Administradores e só eles (ou o
-    TrustedInstaller) escrevem; senão o motivo. Só lê (não troca dono nem ACL)."""
+def win_obj_trusted(path, reparse_ok=False, owners=WIN_OWNERS_OK, root_add_ok=False):
+    """None = path existe, não é reparse point (salvo reparse_ok), dono em owners (padrão SYSTEM/Administradores) e só
+    eles (ou o TrustedInstaller) escrevem; senão o motivo. Só lê (não troca dono nem ACL). root_add_ok: só o
+    backup_trusted_exe, só no componente raiz X:\\ (ver win_dacl_writers)."""
     try:
         st = os.lstat(path)
     except OSError as ex:
@@ -4151,9 +4231,9 @@ def win_obj_trusted(path, reparse_ok=False):
     if not reparse_ok and (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & WIN_REPARSE):
         return "é junção/link: %s" % path
     own = win_owner_sid(path)
-    if own not in WIN_OWNERS_OK:
+    if own not in owners:
         return "o dono de %s não é SYSTEM nem Administradores (%s)" % (path, own or "desconhecido")
-    bad = win_dacl_writers(win_dacl_sddl(path))
+    bad = win_dacl_writers(win_dacl_sddl(path), root_add_ok=root_add_ok)
     if bad:
         return "%s tem gravação para %s" % (path, ", ".join(sorted(set(bad))[:3]))
     return None
@@ -4608,14 +4688,17 @@ SYNC_DEFAULTS = {
     "service_control": True,     # v2.28: serviços/reinício com Autorizo da central (só alvos de svc_config assinado)
     "web_proxy": True,           # 2.32: túnel web do C2 Manager Web (liga só com agent_config web.enabled assinado)
     "manager_web_install": True,  # 2.32: instalar/atualizar o C2 Manager Web por ordem assinada da central (MwKeeper)
+    "backup_check": True,        # 2.37: verificação do backup do banco (BackupKeeper -> backup_status/<sid>; exige db_access)
+    "backup_fix": True,          # 2.37 E5: correção do backup por ordem assinada da central (c2-backup-fix-v1, Autorizo)
 }
 HIST_MIN_GAP = 600               # mudança de estado só antecipa o histórico se o último envio tiver > 10 min
 HB_POLL = 5                      # s entre verificações da thread do heartbeat
 HB_BACKOFF, HB_BACKOFF_MAX = 15, 60   # espera após falha do heartbeat: 15 s, 30 s, 60 s, 60 s...
 HB_SUFFIX = ".hb"                 # live_path(log) + HB_SUFFIX, em RAM (/dev/shm): último heartbeat / falhas (para o --view)
 SIGNAL_KEYS = ("release", "config_at", "catalog_at", "agent_config_at", "rename_at",
-               "file_at", "mesh_at", "svc_at", "crypto_at", "mw_at", "mesh_kvm_at")   # avisos da central em signals/<sid>
-                                                                # (v2.6.1; v2.11; v2.14; v2.19; v2.24; v2.28; 2.29; 2.34)
+               "file_at", "mesh_at", "svc_at", "crypto_at", "mw_at", "mesh_kvm_at",
+               "backup_at")                                     # avisos da central em signals/<sid>
+                                                                # (v2.6.1; v2.11; v2.14; v2.19; v2.24; v2.28; 2.29; 2.34; 2.37)
 RENAME_REFRESH = 6 * 3600        # s entre releituras de garantia de rename/<sid> (o aviso signals/<sid>/rename_at antecipa)
 RENAME_RETRY = 300               # s até tentar de novo uma leitura/confirmação de renome que falhou
 NAME_MAX = 80                    # empresa e nome do servidor: até 80 caracteres (--empresa/--nome, renome pela central)
@@ -5215,6 +5298,7 @@ class CloudSync:
         self.mw_central_port = None       # 2.32: porta da central do Manager instalado (MwKeeper; alvo do túnel web)
         self.ia_tmp = None                # 2.32: pasta temporária da IA pronta (FileReceiver) → info/<sid>/ia_tmp
         self.queues = None               # QueueReader (v2.18): detalhe das filas e limites no status (só no coletor)
+        self.backup = None               # BackupKeeper (2.37): frase e métricas do backup no status/evento (só no coletor)
         self.spool = os.path.join(self.dir, "spool")
         self.state_path = os.path.join(self.dir, "state.json")
         self.ram_path = state_ram_path(log)   # cópia de trabalho do estado, em RAM (None sem /dev/shm)
@@ -5655,7 +5739,7 @@ class CloudSync:
             if t >= recent_cut:
                 entries["recent/%s/%s" % (sid, key)] = compact_row(row, kv, disks)
                 sent_keys.append(int(t))
-            for res in RES_KEYS:                        # eventos: só nas mudanças de nível
+            for res in EVENT_KEYS:                      # eventos: só nas mudanças de nível (+ backup, 2.37)
                 lv = dg[res][0]
                 if lv is not None and levels.get(res) is not None and lv != levels[res]:
                     entries["events/%s/%s_%s" % (sid, key, res)] = self.event_doc(t, kv, row, dg, res, levels[res], lv, disks)
@@ -5807,6 +5891,9 @@ class CloudSync:
         if ia:
             doc["install_alert"] = dict(ia)
         doc["crypto"] = crypto_of(self).status_doc()   # 2.29: chaves (o que a central usa para o corte do HMAC)
+        bk = dg["backup"][0]                     # 2.37 (opcional): backup, fora de level/main_resource (P1 a)
+        if bk is not None:
+            doc["resources"]["backup"] = {"level": LEVEL_KEYS[bk], "message": self.backup_msg(dg, t, bk)}
         if fs is not None:                      # schema 2: ocupação de cada filesystem real
             doc["filesystems"] = [{k: f[k] for k in ("mount", "device", "fstype", "total_bytes", "free_bytes", "used_pct")}
                                   for f in fs[:FS_MAX]]
@@ -5814,6 +5901,18 @@ class CloudSync:
         if q:                                    # v2.18 (opcional): filas ERP da janela
             doc["queues"] = q
         return clip(doc)
+
+    def backup_verdict(self, t, lv):
+        """Verificação do BackupKeeper que vale para a janela de t com o nível lv (None = sem ela: janela antiga
+        reenviada ou outro nível)."""
+        vd = getattr(self.backup, "verdict", None) if self.backup is not None else None
+        if not vd or vd.get("lv") != lv or t < vd["at"] - 60:
+            return None
+        return vd
+
+    def backup_msg(self, dg, t, lv):
+        vd = self.backup_verdict(t, lv)
+        return clip(vd["message"], 1024) if vd and vd.get("message") else dg["backup"][1]
 
     def queue_doc(self, row, dg, t, win):
         """status/<sid>/queues: estado e totais das filas ERP na janela; o detalhe por fila e os limites aplicados vêm
@@ -5860,7 +5959,7 @@ class CloudSync:
         keys = {"cpu": ("cpu_avg", "cpu_max", "rq_avg", "psi_cpu", "st_avg", "hot_avg"),
                 "mem": ("mem_avg", "mem_max", "swio", "psi_mem", "psi_mem_full"),
                 "disk": ("psi_io", "psi_io_full"), "space": ("fs_used_max",),
-                "queue": ()}[res]
+                "queue": (), "backup": ()}[res]
         m = {k: g(k) for k in keys}
         if res == "queue":                       # filas ERP (v2.18): totais da janela que mudou o nível
             m.update({n: g(k) for k, n in (("queue_in", "in_queues"), ("queue_nq", "not_queued"),
@@ -5871,9 +5970,18 @@ class CloudSync:
             for d in disks:
                 for k in ("util_avg", "await", "qd_avg", "iops_avg"):
                     m[rtdb_key(d) + "_" + k] = g(d + "." + k)
+        msg, vd = dg[res][1], None
+        if res == "backup":                      # 2.37: métricas e código da verificação que mudou o nível
+            msg = self.backup_msg(dg, t, new)
+            vd = self.backup_verdict(t, new)
+            if vd:
+                m.update({k: v for k, v in vd["metrics"].items() if k in ("bytes_dados", "mediana_bytes", "dur_s",
+                                                                          "copias")})
         doc = {**self.ident_doc(), "resource": res, "from": LEVEL_KEYS.get(old), "to": LEVEL_KEYS.get(new),
                "at": utc_iso(t), "at_ms": int(t * 1000), "window_s": float(kv.get("win") or 0),
-               "message": dg[res][1], "metrics": m}
+               "message": msg, "metrics": m}
+        if res == "backup" and vd and vd.get("codigo"):
+            doc["codigo"] = vd["codigo"]
         w = row.get("_fs_worst")
         if res == "space" and w is not None:     # o filesystem que define o nível
             doc["mount"] = w["mount"]
@@ -6021,8 +6129,9 @@ def compact_row(row, kv, disks):
     ls = row.get("lv_space")
     if ls is not None and ls == ls:
         d["ls"] = int(ls)
-    for k, short in (("lv_queue", "lq"), ("queue_in", "qi"), ("queue_nq", "qn"), ("queue_wait", "qw")):
-        v = row.get(k)                          # v2.18 (opcionais): filas ERP (nível e totais)
+    for k, short in (("lv_queue", "lq"), ("queue_in", "qi"), ("queue_nq", "qn"), ("queue_wait", "qw"),
+                     ("lv_backup", "lb")):
+        v = row.get(k)                          # v2.18 (opcionais): filas ERP (nível e totais); 2.37: backup
         if v is not None and v == v:
             d[short] = int(v)
     return db_recent(kv, d)                     # 2.28 e: conexões ao banco (opcionais)
@@ -6063,8 +6172,9 @@ def bucket_add(b, start, row, kv, disks):
         b["ls"] = int(v)
     if f is not None and f == f and (b.get("fsm") is None or f > b["fsm"]):
         b["fsm"] = f
-    for k, short in (("lv_queue", "lq"), ("queue_in", "qim"), ("queue_nq", "qnm"), ("queue_wait", "qwm")):
-        v = row.get(k)                          # filas ERP (v2.18): pior nível e picos do bloco
+    for k, short in (("lv_queue", "lq"), ("queue_in", "qim"), ("queue_nq", "qnm"), ("queue_wait", "qwm"),
+                     ("lv_backup", "lbm")):
+        v = row.get(k)                          # filas ERP (v2.18): pior nível e picos do bloco; 2.37: backup
         if v is not None and v == v and (b.get(short) is None or v > b[short]):
             b[short] = int(v)
     db_bucket_add(b, kv, w)                     # 2.28 e: conexões ao banco
@@ -6081,7 +6191,7 @@ def bucket_doc(b):
     d.update(u=avg("u"), cm=x.get("cpu_max"), qm=x.get("rq_max"), mm=x.get("mem_max"), pim=x.get("psi_io_max"),
              pcm=x.get("psi_cpu_max"), um=x.get("um"), aw=round(x["aw"], 2) if x.get("aw") is not None else None,
              lv=b["lv"], n=b["n"], w=round(b["w"], 1))
-    for k in ("fsm", "ls", "lq", "qim", "qnm", "qwm"):
+    for k in ("fsm", "ls", "lq", "qim", "qnm", "qwm", "lbm"):
         if b.get(k) is not None:
             d[k] = b[k]
     return db_bucket_doc(b, d)                  # 2.28 e
@@ -6113,7 +6223,11 @@ AGENT_CFG_INTS = {("biz", "heartbeat_s"): (30, 3600), ("biz", "status_s"): (60, 
                   # 2.32 túnel web (C2 Manager Web): alvo e limites por sessão (padrões em WEB_DEFAULTS)
                   ("web", "port"): (1, 65535), ("web", "max_streams"): (1, 32), ("web", "max_kbps"): (0, 10 ** 6),
                   ("web", "idle_s"): (60, 86400), ("web", "session_max_s"): (300, 28800),
-                  ("web", "max_bytes"): (1 << 20, 4 << 30)}
+                  ("web", "max_bytes"): (1 << 20, 4 << 30),
+                  # 2.37 monitor do backup (docs/MONITOR_BACKUP.md §7): limites (E2/E3) e ajuste por servidor
+                  ("backup", "size_crit_pct"): (10, 95), ("backup", "size_warn_pct"): (10, 99),
+                  ("backup", "full_read_max_gb"): (0, 2000), ("backup", "full_read_max_s"): (600, 21600),
+                  ("backup", "agenda_cod"): (0, 10 ** 9)}
 AGENT_CFG_STRS = (("schedule", "days"), ("schedule", "hours"), ("collect", "biz_hours"), ("update", "window"))
 HOURS_RE = re.compile(r"^([0-9]|1[0-9]|2[0-3])-([0-9]|1[0-9]|2[0-4])$")
 
@@ -6164,6 +6278,10 @@ def agent_cfg_clean(merged, sample=5):
                 ok = sql_relays_parse(v) is not None
             elif (sec, k) == ("stats", "enabled"):      # estatísticas de pedidos (v2.26): ligadas pela central
                 ok = isinstance(v, bool)
+            elif (sec, k) in (("backup", "enabled"), ("backup", "fix")):   # 2.37: verificação (padrão ligada) e
+                ok = isinstance(v, bool)                # correção com Autorizo (padrão DESLIGADA: BACKUP_FIX_ON)
+            elif (sec, k) in (("backup", "dir_dump"), ("backup", "script"), ("backup", "copia_dir")):
+                ok = backup_cfg_path_ok(v)              # 2.37: ajuste do servidor fora do padrão (caminho absoluto)
             elif (sec, k) == ("mesh", "on_demand"):     # 2.30: Mesh sob demanda, só por este campo assinado
                 ok = isinstance(v, bool)
             elif (sec, k) == ("update", "hold"):        # 2.35: segura a autoatualização (canários; folha por servidor)
@@ -6194,6 +6312,8 @@ class AgentConfig:
     def __init__(self, path, sample=5):
         self.path, self.sample = path, sample
         self.cfg, self.source, self.at, self.ignored = {}, "padrao", None, []
+        self.refused = []                       # 2.29 D9: documentos recusados (sem esig/esig errado/repetição), motivo
+        self.saved_refused = []                 # refused gravado na cópia em disco (o --diagnostico mostra)
         self.cli = self.running = None          # coleta da linha de comando / em uso (só no coletor)
         self.persisted = True                   # a última configuração está na cópia em disco (vale no reinício)
         self.out = None
@@ -6203,6 +6323,8 @@ class AgentConfig:
             self.source = "central" if d.get("source") == "central" else "padrao"
             self.at = d.get("at") if is_num(d.get("at")) else None
             self.ignored = [x for x in d.get("ignored") or [] if isinstance(x, str)][:50]
+            self.refused = [x for x in d.get("refused") or [] if isinstance(x, str)][:4]
+            self.saved_refused = list(self.refused)
 
     def say(self, msg):
         if self.out:
@@ -6235,8 +6357,13 @@ class AgentConfig:
         d = {"source": self.source, "band": cfg.get("band", "off"), "status_s": cfg["interval_normal"]}
         if self.at is not None:
             d["at"] = self.at
-        if self.ignored:
-            d["ignored"] = clip(",".join(self.ignored), 512)
+        # 2.37: documento recusado (2.29 D9) também vai aqui (a central mostra "recusou: ..."): sem isso o agente caía
+        # nos padrões em silêncio (stats.enabled false = estatísticas paradas em toda a frota desde a 2.29)
+        txt = [",".join(self.ignored)] if self.ignored else []
+        if self.refused:
+            txt.insert(0, "agent_config recusado: " + "; ".join(self.refused))
+        if txt:
+            d["ignored"] = clip(" | ".join(txt), 512)
         return d
 
     def hold(self):
@@ -6263,16 +6390,17 @@ class AgentConfig:
         changed = sorted(k for k in set(cfg) | set(self.cfg) if cfg.get(k) != self.cfg.get(k))
         if bad and bad != self.ignored:
             self.say("Configuração da central: ignorado (fora dos limites): " + ", ".join(bad))
-        dirty = changed or (source, at, bad) != (self.source, self.at, self.ignored)
+        dirty = changed or (source, at, bad) != (self.source, self.at, self.ignored) or self.refused != self.saved_refused
         self.cfg, self.source, self.at, self.ignored = cfg, source, at, bad
         if changed:
             self.say("Configuração da central aplicada (%s): %s" % (source, ", ".join(changed)))
         if dirty and self.path:
             try:
                 os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-                write_private(self.path, json.dumps({"cfg": cfg, "source": source, "at": at, "ignored": bad},
-                                                    separators=(",", ":")))
-                self.persisted = True
+                write_private(self.path, json.dumps({"cfg": cfg, "source": source, "at": at, "ignored": bad,
+                                                     "refused": self.refused}, separators=(",", ":"),
+                                                    ensure_ascii=False))
+                self.persisted, self.saved_refused = True, list(self.refused)
             except OSError:
                 self.persisted = False           # sem cópia: na próxima partida lê do Firebase de novo
         return changed
@@ -6345,6 +6473,7 @@ class SyncManager:
         self.mesh = None                              # MeshKeeper (v2.24): signals/<sid>/mesh_at
         self.svc = None                               # ServiceKeeper (v2.28): signals/<sid>/svc_at
         self.mw = None                                # MwKeeper (2.32): signals/<sid>/mw_at
+        self.backup = None                            # BackupKeeper (2.37): signals/<sid>/backup_at
         self.signals_seen, self.signals_at = None, 0.0   # últimos valores lidos (None = ainda não leu) e quando
         self.signals_lock = threading.Lock()          # a escuta (thread 'avisos') e o heartbeat aplicam os avisos
         self.signals_listener = None                  # v2.25: escuta SSE de signals/<sid> (sync.signals_stream)
@@ -6539,10 +6668,13 @@ class SyncManager:
             self.acfg_next = time.time() + (AGENT_CFG_REFRESH if getattr(e, "denied", False) else AGENT_CFG_RETRY)
             return None
         self.acfg_next = time.time() + AGENT_CFG_REFRESH
+        fix0 = acfg.get("backup", "fix")
         changed = acfg.set(default, server)
         if changed:
             with self.lock:
                 self.hb_force = True
+            if acfg.get("backup", "fix") != fix0 and getattr(self, "backup", None) is not None:
+                self.backup.cfg_changed()                 # 2.37: correcao.ligada republicada já (a central espera)
         if acfg.restart_needed() and self.on_restart is not None:
             self.on_restart()
         return changed
@@ -6567,6 +6699,8 @@ class SyncManager:
         with self.signals_lock:
             prev, self.signals_seen = self.signals_seen, cur
         if prev is None:
+            if cur["mesh_kvm_at"] is not None and self.mesh is not None:
+                self.mesh.kvm_signal(cur["mesh_kvm_at"], first=True)   # 2.37: só o rastro (não confere)
             return None                               # 1ª leitura depois de iniciar: só registra
         woke = []
         rel = cur["release"]
@@ -6601,6 +6735,9 @@ class SyncManager:
         if cur["mesh_kvm_at"] != prev["mesh_kvm_at"] and self.mesh is not None:
             self.mesh.kvm_signal(cur["mesh_kvm_at"])       # 2.34: Área de Trabalho/Terminal aberto na central
             woke.append("mesh_kvm")
+        if cur["backup_at"] != prev["backup_at"] and getattr(self, "backup", None) is not None:
+            self.backup.wake()                            # 2.37: verificar o backup agora
+            woke.append("backup")
         return woke
 
     def check_rename(self):
@@ -10572,7 +10709,7 @@ def clipboard_dacl_users_rx(sddl):
     fora de SYSTEM/Administradores com escrita (win_dacl_writers)?"""
     if not isinstance(sddl, str) or not sddl.startswith("D:P") or win_dacl_writers(sddl):
         return False
-    sids = [sid for typ, _, _, sid in WIN_ACE_RE.findall(sddl) if typ in ("A", "OA", "XA", "ZA")]
+    sids = [sid for typ, _, _, sid in win_sddl_dacl_aces(sddl)[1] if typ in ("A", "OA", "XA", "ZA")]
     return bool(sids) and all(x in CLIPBOARD_ADMIN_SIDS + CLIPBOARD_RX_SIDS for x in sids) and any(
         x in CLIPBOARD_RX_SIDS for x in sids)
 
@@ -14225,6 +14362,7 @@ class QueueReader:
         self.dbc_fails, self.dbc_retry = 0, 0.0
         self.dbc_error = None             # último erro da amostra (só diagnóstico local)
         self.dbc_waits = {}               # (pid, início) -> espera de lock em andamento (o que já foi gravado)
+        self.pgdump = None                # 2.37 E2: {dia, ini, fim} (ms) em que a amostra viu o pg_dump (backup)
         self.locks_path = None            # SYNC_DIR/db_locks.jsonl (None = não grava as cadeias)
         self.locks_pruned = 0.0
 
@@ -14286,6 +14424,7 @@ class QueueReader:
                 self.db.max_conn = self.dbc_maxconn       # db_status.max_connections (DbAgent.status_doc)
         s = dbconn_sample(pg.query(DBCONN_SQL_GROUP_10 if self.dbc_v10 else DBCONN_SQL_GROUP_96, [], 0)[2])
         s["maxconn"] = self.dbc_maxconn
+        self.pgdump_note(s)
         locks = pg.query(DBCONN_SQL_LOCKS, [], DBCONN_LOCKS_MAX)[2] if s["lockw"] else []
         pg.simple("ROLLBACK")
         self.dbc_fails, self.dbc_error = 0, None
@@ -14294,6 +14433,22 @@ class QueueReader:
             del self.dbc_samples[:-DBCONN_KEEP]           # janela longa (5 min fora do horário): 30 amostras
         self.dbc_locks(locks)
         return s
+
+    def pgdump_note(self, s):
+        """2.37 E2 (MONITOR_BACKUP.md §2.4): 1ª e última vez do dia (relógio local) em que o pg_dump estava conectado."""
+        if not s["apps"].get("pg_dump"):
+            return
+        t = int(s["t"] * 1000)
+        day = time.strftime("%Y%m%d", time.localtime(s["t"]))
+        with self.dbc_lock:
+            if self.pgdump is None or self.pgdump["dia"] != day:
+                self.pgdump = {"dia": day, "ini": t, "fim": t}
+            else:
+                self.pgdump["fim"] = max(self.pgdump["fim"], t)
+
+    def pgdump_seen(self):
+        with self.dbc_lock:
+            return dict(self.pgdump) if self.pgdump else None
 
     def dbc_locks(self, rows, now=None):
         """Cadeias de lock -> SYNC_DIR/db_locks.jsonl: uma linha quando a espera aparece, outra quando os bloqueadores
@@ -14427,6 +14582,21 @@ def dbconn_window(xs):
          "pct_max": 100.0 * mx("tot") / maxconn if maxconn else None, "app_n": len(apps),
          "apps": sorted(apps.items(), key=lambda a: (-a[1], a[0]))[:DBCONN_APPS]}
     return r
+
+
+def bkp_fields(b):
+    """Campo da linha DATA (2.37, no fim da linha, depois dos db_*): nível do backup (0/1/2) ou NA."""
+    lv = b.get("lv")
+    return " bkp_lv=%s" % (lv if lv in (0, 1, 2) else "NA")
+
+
+def bkp_parse(kv):
+    """Nível do backup de uma linha DATA (None = sem o campo ou NA)."""
+    try:
+        v = int(kv["bkp_lv"])
+    except (KeyError, ValueError):
+        return None
+    return v if v in (0, 1, 2) else None
 
 
 def db_fields(d):
@@ -17109,14 +17279,14 @@ class OrderStats:
         d = d if isinstance(d, dict) else {}
         st = {"sql_versao": ostat_int(d.get("sql_versao")), "variante": ostat_txt(d.get("variante"), 32),
               "carga": ostat_carga(d.get("carga"))}
-        for k in ("fechamento_dia", "error_code", "error", "state"):
+        for k in ("fechamento_dia", "error_code", "error", "state", "envio_erro"):
             st[k] = d[k] if isinstance(d.get(k), str) else ""
         st["papel"] = d["papel"] if d.get("papel") in ORDER_STATS_ROLES else ""
         st["erro"] = ostat_erro(d.get("erro"))
         st["empresas"] = ostat_companies([[v] for v in d.get("empresas")] if isinstance(d.get("empresas"), list) else ())
         dono = d.get("dono") if isinstance(d.get("dono"), dict) else {}
         st["dono"] = {k: ostat_txt(dono.get(k), 128) for k in ("sid", "nome", "plataforma")}
-        for k in ("apurado_at", "fechamento_at", "enviado_at", "instalado_at"):
+        for k in ("apurado_at", "fechamento_at", "enviado_at", "instalado_at", "envio_erro_at"):
             st[k] = d[k] if is_num(d.get(k)) else 0
         return st
 
@@ -17189,8 +17359,13 @@ class OrderStats:
             return ORDER_STATS_WAIT
         if not self.enabled():
             self.close_pg()
-            self.set_state("desligado", "central", "estatísticas de pedidos não ligadas pela central "
-                           "(agent_config stats.enabled)")
+            refused = getattr(self.acfg, "refused", None) if self.acfg is not None else None
+            if refused:                                   # 2.37: o motivo real (2.29 D9), não "não ligadas"
+                self.set_state("desligado", "config_recusada", "agent_config da central recusado (%s): stats.enabled "
+                               "não vale; a central precisa regravar a configuração assinada" % "; ".join(refused))
+            else:
+                self.set_state("desligado", "central", "estatísticas de pedidos não ligadas pela central "
+                               "(agent_config stats.enabled)")
             return ORDER_STATS_WAIT
         c = self.db.cfg
         if c is None:                                     # o DbAgent ainda não leu db_config/{sid}
@@ -17281,6 +17456,17 @@ class OrderStats:
         self.sent = self.reserve_sent = None              # depois do erro: próximo envio inteiro (tira o info.erro)
         return "ok"
 
+    def send_failed(self, now, e):
+        """2.37: envio de stats/{sid} recusado/sem rede fica no estado (--diagnostico), não só na 1ª linha do log."""
+        self.st["envio_erro"], self.st["envio_erro_at"] = clip(str(e), 300), int(now * 1000)
+        self.save()
+
+    def send_ok(self, now):
+        self.st["enviado_at"] = int(now * 1000)
+        if self.st["envio_erro"]:
+            self.st["envio_erro"], self.st["envio_erro_at"] = "", 0
+            self.save()
+
     def check_owner(self, c, now):
         """c2stat.f_dono: este agente é o dono (apura e envia) ou reserva. Reserva -> dono = próximo envio inteiro
         e já; dono -> reserva = stats/{sid} de reserva (uma vez por dono)."""
@@ -17328,9 +17514,10 @@ class OrderStats:
             self.send_at = now + min(ORDER_STATS_SEND_RETRY[1], ORDER_STATS_SEND_RETRY[0] * 2 ** (self.send_fails - 1))
             if self.send_fails == 1:
                 self.say("Estatísticas de pedidos: envio falhou (%s); tentando de novo." % e)
+            self.send_failed(now, e)
             return "erro"
         self.reserve_sent, self.send_fails, self.sent = key, 0, None
-        self.st["enviado_at"] = int(now * 1000)
+        self.send_ok(now)
         self.save()
         return "ok"
 
@@ -17548,9 +17735,10 @@ class OrderStats:
             self.send_at = now + min(ORDER_STATS_SEND_RETRY[1], ORDER_STATS_SEND_RETRY[0] * 2 ** (self.send_fails - 1))
             if self.send_fails == 1:
                 self.say("Estatísticas de pedidos: envio falhou (%s); tentando de novo." % e)
+            self.send_failed(now, e)
             return "erro"
         self.sent, self.send_fails = sent, 0
-        self.st["enviado_at"] = int(now * 1000)
+        self.send_ok(now)
         self.save(force=False)
         return "ok"
 
@@ -17581,6 +17769,5014 @@ def order_stats_report(ident, out=print):
         out("  papel: dono (este agente apura e envia o banco)")
     if st.get("error_code"):
         out("  estado: %s | erro %s: %s" % (st.get("state") or "-", st["error_code"], st.get("error") or ""))
+    if st.get("envio_erro"):
+        out("  envio de stats/{sid} FALHANDO desde %s: %s" % (ms("envio_erro_at"), st["envio_erro"]))
+
+
+# --------------------------------------------------------------------------
+# ---- 2.37 monitor do backup (E1: descoberta, só leitura, sem nível; docs/MONITOR_BACKUP.md) ----
+# --------------------------------------------------------------------------
+BACKUP_FILE = "backup.json"        # SYNC_DIR/backup.json: papel + histerese, histórico dos ciclos, último documento
+BACKUP_APP = "c2_backup"           # application_name da conexão de leitura (identificável no pg_stat_activity)
+BACKUP_TICK = 900                  # s entre ciclos leves (o aviso signals/{sid}/backup_at antecipa)
+BACKUP_DISCOVER_EVERY = 6 * 3600   # s entre descobertas de script/pasta no disco (também no aviso e na troca de papel)
+BACKUP_RESEND = 6 * 3600           # s: backup_status/{sid} inteiro de novo mesmo sem mudança
+BACKUP_WAIT = 30                   # s entre verificações sem a configuração do banco (DbAgent ainda não leu)
+BACKUP_BACKOFF = (60, 900)         # s até tentar de novo depois de uma falha (dobra até o teto)
+BACKUP_SEND_RETRY = 60             # s até reenviar um backup_status recusado/sem rede
+BACKUP_STMT_MS, BACKUP_LOCK_MS = 10000, 200   # statement_timeout / lock_timeout de cada leitura (§2.2)
+BACKUP_HYST = 3                    # ciclos seguidos com outro papel para trocar (reinício do agente do Linux)
+BACKUP_ON = True                   # agent_config backup.enabled (padrão: ligado sozinho)
+BACKUP_FIX_ON = False              # agent_config backup.fix (padrão: correção com Autorizo DESLIGADA; a central liga)
+BACKUP_PROTO = 1
+BACKUP_CYCLE_S = 26 * 3600         # ciclo = execução mais recente com início nas últimas 26 h (cobre as 23:00)
+BACKUP_HIST = 35                   # ciclos guardados no backup.json
+BACKUP_FILES_MAX = 12              # arquivos em backup_status.arquivos
+BACKUP_ACHADOS_MAX = 20
+BACKUP_READ_MAX = 256 << 10        # bytes lidos de um script (o resto não interessa)
+BACKUP_TAIL = 4096                 # bytes do fim do curl.log
+BACKUP_SCAN_MAX = 5000             # entradas lidas da pasta do dump
+BACKUP_OLD_S = 8 * 86400           # arquivo de dump "antigo"
+BACKUP_FREE_STEP = 256 << 20      # bytes: degrau do espaço livre publicado
+BACKUP_HOME = "/home/c2"           # Linux: pasta do usuário c2 (script C2 em c2_backup/, legado backup.sh)
+BACKUP_LINUX_DIRS = ("/home/c2/dump", "/dados/dump", "/dados/backup", "/dados")   # candidatos (Latifrios: /dados)
+BACKUP_SMB_CONF = "/etc/samba/smb.conf"   # compartilhamento do xcopy (\\<linux>\c2\dump) -> pasta real (com ROOTFS)
+BACKUP_ROLES = ("banco", "copia", "copia_agenda", "sem_banco")
+BACKUP_FORMS = ("A", "A2", "B", "C", "outro")
+BACKUP_ERR = ("desligado", "conexao", "autenticacao", "tempo_esgotado", "sem_permissao", "sql", "sem_agenda",
+              "interno")
+
+# 4ª coluna (E2): data e hora do relógio do banco (fim da janela, 12:00 das novas tentativas), sem depender do fuso
+BACKUP_Q_CLOCK = ("SELECT (extract(epoch FROM now()) * 1000)::bigint::text, current_setting('TimeZone'), "
+                  "current_setting('server_version_num'), to_char(now(), 'YYYYMMDD HH24:MI')")
+# "agente banco presente" (§1): a conexão contínua da thread filas (ou a c2_backup) do agente do Linux é local
+BACKUP_Q_PEER = ("SELECT 1 FROM pg_stat_activity WHERE application_name IN ('c2_monitor_filas', 'c2_backup') AND "
+                 "(client_addr IS NULL OR client_addr << '127.0.0.0/8' OR client_addr = inet_server_addr()) AND "
+                 "usename = current_user AND pid <> pg_backend_pid() LIMIT 1")
+BACKUP_Q_TAREFAS = "SELECT cod::text, coalesce(bat, ''), timeout::text FROM admin.tarefa_remota ORDER BY cod LIMIT 200"
+BACKUP_Q_AGENDAS = ("SELECT a.cod::text, coalesce(a.nome, ''), to_char(a.hora, 'HH24:MI'), a.dia::text, "
+                    "to_char(a.hora_ini, 'HH24:MI'), to_char(a.hora_fim, 'HH24:MI'), coalesce(a.pausa, ''), "
+                    "coalesce(a.tipo_intrvl, ''), t.seq::text, coalesce(t.params, '') "
+                    "FROM admin.agenda a JOIN admin.agenda_tarefa t ON t.cod_agenda = a.cod "
+                    "WHERE upper(t.nome) = 'TAREFAREMOTA' ORDER BY a.cod, t.seq LIMIT 500")
+BACKUP_Q_PARMS = ("SELECT upper(nome), coalesce(valor, '') FROM admin.parm_sist "
+                  "WHERE upper(nome) IN ('DIR_AFV_LOCAL', 'USA_SCRIPT_BACKUP_EXTERNO')")
+# data_hora_ini/fim são timestamp SEM fuso (hora local do banco): extract(epoch) direto as leria como UTC (3 h de erro
+# em America/Recife, visto em campo 2026-12-06); ::timestamptz usa o TimeZone da sessão. HH24:MI = relógio do banco,
+# o mesmo da janela da agenda (hora_ini/hora_fim), para "fora do horário" não depender do fuso da máquina do agente.
+BACKUP_Q_LOG = ("SELECT (extract(epoch FROM data_hora_ini::timestamptz) * 1000)::bigint::text, "
+                "(extract(epoch FROM data_hora_fim::timestamptz) * 1000)::bigint::text, "
+                "to_char(data_hora_ini, 'HH24:MI') FROM admin.agenda_log_exec "
+                "WHERE cod_agenda = $1::numeric AND data_hora_ini > now() - interval '8 days' "
+                "ORDER BY data_hora_ini DESC LIMIT 60")
+# exec_tarefa_remota: só a existência da linha (a coluna timeout = início + tarefa_remota.timeout, tipo não conferido)
+BACKUP_Q_EXEC = "SELECT count(*)::text FROM admin.exec_tarefa_remota WHERE cod_tarefa_remota = $1::numeric"
+BACKUP_Q_MANUT = "SELECT EXISTS (SELECT 1 FROM admin.log_tamanho_database WHERE data = current_date)::text"
+# E5 (plano de correção): linhas de exec_tarefa_remota da tarefa de backup com o carimbo (timeout = início +
+# tarefa_remota.timeout; texto = o que amarra o DELETE, M-7) e agendas sem o passo TAREFAREMOTA (item agenda_tarefa)
+BACKUP_Q_EXEC_ROWS = ("SELECT cod::text, timeout::text, (extract(epoch FROM timeout::timestamptz) * 1000)::bigint::text "
+                      "FROM admin.exec_tarefa_remota WHERE cod_tarefa_remota = $1::numeric ORDER BY cod LIMIT 20")
+BACKUP_Q_SEM_PASSO = ("SELECT a.cod::text, coalesce(a.nome, ''), coalesce((SELECT string_agg(t.seq::text, ',' ORDER BY "
+                      "t.seq) FROM admin.agenda_tarefa t WHERE t.cod_agenda = a.cod), '') FROM admin.agenda a WHERE NOT "
+                      "EXISTS (SELECT 1 FROM admin.agenda_tarefa t WHERE t.cod_agenda = a.cod AND upper(t.nome) = "
+                      "'TAREFAREMOTA') ORDER BY a.cod LIMIT 50")
+
+BACKUP_BAT_HINT = re.compile(r"(?i)pg_dump|backup\.(bat|sh)\b|\bputty|\bplink")
+_BK_ARG = r'("([^"]+)"|(\S+))'
+BACKUP_SSH_RE = re.compile(r"(?i)\b(putty|plink)(\.exe)?\b")
+BACKUP_M_RE = re.compile(r"(?i)\s-m\s+" + _BK_ARG)
+BACKUP_HOST_RE = re.compile(r"(?i)\b[\w.-]+@([0-9A-Za-z][\w.:-]*)|-ssh\s+([0-9A-Za-z][\w.:-]*)(?=\s|$)")
+BACKUP_CALL_RE = re.compile(r"(?i)^\s*call\s+" + _BK_ARG)
+BACKUP_XCOPY_RE = re.compile(r"(?i)\bxcopy(?:\.exe)?\s+" + _BK_ARG + r"\s+" + _BK_ARG)
+BACKUP_ERRLV0_RE = re.compile(r"(?i)\bif\s+errorlevel\s+0\b")
+# forma B de campo: "del /Q \\<ip>\c2\dump\*" depois do xcopy (Cescom, Distririo, DPP; DPP apaga em outro IP)
+BACKUP_DEL_UNC_RE = re.compile(r"(?i)^\s*(?:\(?\s*)?(?:del|erase|rd|rmdir)\b[^\r\n]*?\\\\([0-9A-Za-z][\w.-]*)\\")
+BACKUP_UNC_HOST_RE = re.compile(r"^\\\\([0-9A-Za-z][\w.-]*)\\")
+# segredos que podem estar no texto (R13): -pw do putty/plink e PGPASSWORD do backup.bat; nunca saem do agente
+BACKUP_MASK_RES = (re.compile(r'(?i)((?:^|[\s"])-pw"?\s+)("[^"\r\n]*"?|\S+)'),
+                   # set "PGPASSWORD=a b" / set PGPASSWORD=a b: até a aspa ou o fim da linha (a senha pode ter espaço)
+                   re.compile(r'(?i)(PGPASSWORD\s*=\s*)("[^"\r\n]*"?|[^"\r\n]+)'))
+BACKUP_SECRET_RES = (re.compile(r'(?i)(?:^|[\s"])-pw"?\s+\S'), re.compile(r'(?i)PGPASSWORD\s*=\s*(?:"[^"]|[^\s"&])'))
+BACKUP_DAY_RE = re.compile(r"^(?P<dia>[^./\\]*)\.(?P<tipo>schema|dados)\.backup$", re.I)
+BACKUP_KNOWN_RE = re.compile(r"(?i)^(dump_backup_c2[^/\\]*\.(backup|zip)|curl\.log|c2_backup_(status|inicio)\.txt|"
+                             r"c2_backup_linhas\.tmp|\.c2_backup\.lock|[^/\\]*\.parcial|[^/\\]*\.log)$")
+
+
+BACKUP_HMAC_FILE = "backup_hmac.key"   # SYNC_DIR: chave local aleatória (64 hex, 600 / ACL privada; SYNC_DIR é bloqueado)
+_backup_hkey = [None]
+
+
+def backup_hmac_load(sync_dir):
+    """Chave do backup_digest: lida do SYNC_DIR ou criada (os.urandom, write_private). Falha = chave só em memória."""
+    path = os.path.join(sync_dir, BACKUP_HMAC_FILE)
+    try:
+        with open(path, "r") as f:
+            h = f.read(200).strip()
+        if re.match(r"^[0-9a-f]{64}\Z", h):
+            _backup_hkey[0] = bytes.fromhex(h)
+            return _backup_hkey[0]
+    except (OSError, ValueError):
+        pass
+    k = os.urandom(32)
+    with contextlib.suppress(OSError):
+        write_private(path, k.hex() + "\n", durable=True)
+    _backup_hkey[0] = k
+    return k
+
+
+def backup_digest(data):
+    """HMAC-SHA256 (hex) com a chave local do backup: o que se publica no lugar do SHA-256 puro de um texto que pode ter
+    -pw/PGPASSWORD (hash puro permitiria ataque offline à senha). bat_sha256, script.sha256 e o plano_sha256 (E5)."""
+    if _backup_hkey[0] is None:
+        _backup_hkey[0] = os.urandom(32)            # sem SYNC_DIR (testes/ferramentas): chave do processo
+    if not isinstance(data, bytes):
+        data = str(data or "").encode("utf-8", "replace")
+    return hmac.new(_backup_hkey[0], data, hashlib.sha256).hexdigest()
+
+
+def backup_unc(p):
+    """Caminho UNC (\\\\host\\... ou //host/...): no Windows, qualquer acesso a ele manda o hash NTLM da conta do
+    agente para o host (Sentinela ALTA-1 d). Recusado antes de qualquer os.path/stat."""
+    p = (p or "").strip().strip('"').strip()
+    return p.startswith("\\\\") or p.startswith("//") or p.startswith("\\/") or p.startswith("/\\")
+
+
+def backup_cfg_path_ok(v):
+    """Caminho do ajuste por servidor (agent_config backup.dir_dump/script/copia_dir): absoluto, até 260, nunca UNC
+    nem com '..'."""
+    return (isinstance(v, str) and 2 <= len(v) <= 260 and "\0" not in v and not backup_unc(v) and ".." not in v
+            and (v.startswith("/") or re.match(r"^[A-Za-z]:\\", v) is not None))
+
+
+def backup_mask(s):
+    """Texto com os valores de -pw / PGPASSWORD trocados por ***. Vale para tudo o que sai do agente."""
+    if not isinstance(s, str):
+        return s
+    for r in BACKUP_MASK_RES:
+        s = r.sub(lambda m: m.group(1) + "***", s)
+    return s
+
+
+def backup_has_secret(s):
+    return any(r.search(s or "") for r in BACKUP_SECRET_RES)
+
+
+def backup_txt(s, n):
+    """Texto publicável: mascarado (segredos) e no limite das regras."""
+    return clip(backup_mask(str(s or "")), n)
+
+
+def backup_arg(m, i):
+    return m.group(i + 1) or m.group(i + 2) or ""
+
+
+def backup_win_rel(p):
+    """Caminho do Windows relativo (A': sem <DIR_AFV>, unidade, UNC nem variável)."""
+    return not re.match(r'(?i)^("?<DIR_AFV>|[A-Za-z]:|\\\\|%)', p or "")
+
+
+def backup_bat_info(bat):
+    """Forma do tarefa_remota.bat (BL §1.1): A (putty + xcopy), A2 (A com caminho relativo), B (putty + xcopy + apaga
+    no Linux/if errorlevel 0), C (call backup.bat), outro. Devolve só a forma e o que dá para publicar (sem o texto,
+    sem host nem senha): putty (-m), call, xcopy origem/destino, defeitos e sha256 do texto."""
+    bat = bat or ""
+    lines = bat.splitlines()
+    info = {"forma": "outro", "sha256": hashlib.sha256(bat.encode("utf-8", "replace")).hexdigest(),
+            "hmac": backup_digest(bat), "m": "",
+            "call": "", "xcopy_src": "", "xcopy_dst": "", "senha": backup_has_secret(bat), "defeitos": []}
+    ssh_idx, hosts, xi, errlv0, dels = [], [], None, False, []
+    for i, ln in enumerate(lines):
+        m = BACKUP_DEL_UNC_RE.search(ln)
+        if m:
+            dels.append((i, m.group(1).lower()))
+        if BACKUP_SSH_RE.search(ln):
+            ssh_idx.append(i)
+            h = BACKUP_HOST_RE.search(ln)
+            hosts.append((h.group(1) or h.group(2)).lower() if h else "")
+            m = BACKUP_M_RE.search(ln)
+            if m and not info["m"]:
+                info["m"] = backup_arg(m, 1)
+        m = BACKUP_CALL_RE.search(ln)
+        if m and not info["call"] and re.search(r"(?i)\.(bat|cmd)$", backup_arg(m, 1)):
+            info["call"] = backup_arg(m, 1)
+        m = BACKUP_XCOPY_RE.search(ln)
+        if m and xi is None:
+            xi, info["xcopy_src"], info["xcopy_dst"] = i, backup_arg(m, 1), backup_arg(m, 4)
+            if not re.search(r"(?i)\s/h\b", ln):
+                info["defeitos"].append("xcopy_sem_h")
+        errlv0 = errlv0 or bool(BACKUP_ERRLV0_RE.search(ln))
+    if info["call"] and re.search(r"(?i)backup", info["call"]):
+        info["forma"] = "C"
+    elif ssh_idx and xi is not None:
+        after = [hosts[k] for k, i in enumerate(ssh_idx) if i > xi] + [h for i, h in dels if i > xi]
+        if errlv0 or after:
+            info["forma"] = "B"
+            src = BACKUP_UNC_HOST_RE.match(info["xcopy_src"].strip('"'))
+            ref = src.group(1).lower() if src else hosts[0]
+            if ref and any(h and h != ref for h in after):
+                info["defeitos"].append("ip_remocao")
+        else:
+            info["forma"] = "A2" if backup_win_rel(info["xcopy_dst"]) else "A"
+    if errlv0:
+        info["defeitos"].append("if_errorlevel_0")
+    if info["senha"]:
+        info["defeitos"].append("senha_no_texto")
+    info["envio_http"] = backup_envio_http(bat)
+    if info["envio_http"]:
+        info["defeitos"].append("envio_http")
+    return info
+
+
+BACKUP_ENVIO_HTTP_RE = re.compile(r"(?i)\bc2tecnologia\.dyndns\.org\b")
+
+
+def backup_envio_http(bat):
+    """A-1: o tarefa_remota.bat tem o curl HTTP para c2tecnologia.dyndns.org (ulservice)? Linha comentada não conta."""
+    for ln in (bat or "").splitlines():
+        if BACKUP_CURL_RE.search(ln) and BACKUP_ENVIO_HTTP_RE.search(ln) and not re.match(r"(?i)^\s*(rem\b|::)", ln):
+            return True
+    return False
+
+
+def backup_script_info(text, path):
+    """Forma do script de backup (backup.bat da forma C ou backup.sh legado/C2): tipo, pasta do dump, bin, nomes dos
+    dias e defeitos conhecidos. Nunca guarda o texto nem a senha (só senha_no_texto)."""
+    text = text or ""
+    is_bat = path.lower().endswith((".bat", ".cmd"))
+    info = {"caminho": path, "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+            "hmac": backup_digest(text),
+            "tem_dash_i": bool(re.search(r"(?im)pg_dump(?:\.exe)?\"?[^\n]*?\s-i(?=\s|$)", text)),
+            "senha_no_texto": backup_has_secret(text), "dir_dump": "", "dir_bin": "", "nomes": "outro",
+            "domingo_vazio": False, "defeitos": []}
+    if "c2-backup-sh-v1" in text or "c2-backup-bat-v1" in text:
+        info["tipo"] = "c2_v1"
+    else:
+        info["tipo"] = "legado_bat" if is_bat else "legado_sh"
+    for key, names in (("dir_dump", r"(?:dirDUMP|DIR_DUMP)"), ("dir_bin", r"(?:dirBIN|DIR_BIN|dirPSQL|DIRBIN)")):
+        if is_bat:
+            m = re.search(r'(?im)^\s*set\s+"?%s\s*=\s*"?([^"\r\n]*?)"?\s*$' % names, text)
+        else:
+            m = re.search(r'(?m)^\s*%s\s*=\s*["\']?([^"\'\r\n#]*?)["\']?\s*(?:#.*)?$' % names, text)
+        if m and not re.search(r"\{\{", m.group(1)):
+            info[key] = m.group(1).strip()
+    if is_bat:
+        info["nomes"] = "ingles"                         # %1 = <DIA_DA_SEMANA> = MONDAY..SUNDAY (Java)
+    elif re.search(r"date\s+\+%A", text):
+        info["nomes"] = "extenso"                        # Montesion: nome completo do dia, sem o defeito do domingo
+    elif re.search(r"date\s+\+%[uw]", text) or info["tipo"] == "c2_v1":
+        info["nomes"] = "abrev"
+        # legado: if de 0 a 6 com %u (1..7): domingo = 7 sem nome -> arquivos ocultos e rm de tudo (R1)
+        info["domingo_vazio"] = (info["tipo"] != "c2_v1" and "%u" in text
+                                 and not re.search(r"\b7\)|-eq\s+\"?7\b|==?\s*\"?7\"?\s*\]", text))
+    dump_at = re.search(r"(?im)pg_dump", text)
+    if dump_at and info["tipo"] != "c2_v1" and re.search(r"(?im)^\s*(rm|del)\s", text[:dump_at.start()]):
+        info["defeitos"].append("apaga_antes")
+    if info["domingo_vazio"]:
+        info["defeitos"].append("domingo")
+    if info["tem_dash_i"]:
+        info["defeitos"].append("opcao_i")
+    if info["senha_no_texto"]:
+        info["defeitos"].append("senha_no_texto")
+    return info
+
+
+def backup_open(path):
+    """Descritor de leitura de um arquivo COMUM sem seguir link (Sentinela M-3): lstat antes, O_NOFOLLOW onde existe
+    e fstat depois (mesmo arquivo). Link/pasta/dispositivo/troca no meio = None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode) or (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
+        os.close(fd)
+        return None
+    return fd
+
+
+def backup_read(path, limit=BACKUP_READ_MAX, tail=False):
+    """Até limit bytes (do começo ou do fim) de um arquivo comum, como texto; None = ausente/não comum/erro."""
+    fd = backup_open(path)
+    if fd is None:
+        return None
+    try:
+        if tail:
+            size = os.fstat(fd).st_size
+            if size > limit:
+                os.lseek(fd, size - limit, os.SEEK_SET)
+        data = b""
+        while len(data) < limit:
+            chunk = os.read(fd, limit - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    for enc in ("utf-8", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
+
+def backup_ci_path(p):
+    """Windows: caminho como está; se não existir, procura cada parte sem diferenciar maiúsculas (nos testes o
+    disco do Mac/Linux diferencia). Nada encontrado = o próprio caminho."""
+    if not p or os.path.exists(p):
+        return p
+    head, parts = p, []
+    while head and not os.path.exists(head):
+        head, tail = os.path.split(head)
+        if not tail:
+            return p
+        parts.append(tail)
+    cur = head
+    for name in reversed(parts):
+        try:
+            hit = next((n for n in os.listdir(cur) if n.lower() == name.lower()), None)
+        except OSError:
+            return p
+        if hit is None:
+            return p
+        cur = os.path.join(cur, hit)
+    return cur
+
+
+def backup_win_path(p, dir_afv):
+    """Caminho do tarefa_remota/backup.bat no disco: troca <DIR_AFV> (DIR_AFV_LOCAL) e as barras (só os testes, fora
+    do Windows, usam '/'). Marcador sem valor = ''."""
+    p = (p or "").strip().strip('"')
+    if "<DIR_AFV>" in p.upper():
+        if not dir_afv:
+            return ""
+        p = re.sub(r"(?i)<DIR_AFV>", lambda m: dir_afv.rstrip("\\/"), p)
+    if re.search(r"<[A-Z_]+>", p) or backup_unc(p):
+        return ""                                         # UNC (do banco ou do script): nunca tocado (ALTA-1 d)
+    if os.sep == "/":
+        p = p.replace("\\", "/")
+    return backup_ci_path(p)
+
+
+def backup_smb_path(src):
+    """xcopy de \\\\<linux>\\<share>\\<resto> -> pasta real pelo [share] path = do smb.conf (Linux; None = não achou)."""
+    m = re.match(r"^\\\\[^\\]+\\([^\\]+)(.*)$", (src or "").strip().strip('"'))
+    if not m:
+        return None
+    share, rest = m.group(1).lower(), [x for x in m.group(2).split("\\") if x and x != "*.*" and "*" not in x]
+    base = (backup_smb_shares().get(share) or {}).get("path")
+    if not base or ".." in rest or ".." in base.split("/"):
+        return None
+    return os.path.join(base, *rest)
+
+
+def backup_smb_shares():
+    """[compartilhamento] -> {path, force_user, force_group, valid_users} do smb.conf (ROOTFS). Nome do parâmetro como
+    no Samba (sem diferenciar maiúsculas nem espaços); comentários ';'/'#'; [global] e impressoras fora. Último vence."""
+    out, cur = {}, None
+    keys = {"path": "path", "directory": "path", "forceuser": "force_user", "forcegroup": "force_group",
+            "validusers": "valid_users"}
+    for ln in (backup_read(ROOTFS + BACKUP_SMB_CONF, 1 << 20) or "").splitlines():
+        ln = ln.strip()
+        if not ln or ln[0] in ";#":
+            continue
+        h = re.match(r"^\[([^\]]+)\]", ln)
+        if h:
+            cur = h.group(1).strip().lower()
+            if cur not in ("global", "printers", "print$"):
+                out.setdefault(cur, {"path": "", "force_user": "", "force_group": "", "valid_users": ""})
+            continue
+        kv = re.match(r"^([^=]+)=(.*)$", ln)
+        k = keys.get(re.sub(r"\s+", "", kv.group(1)).lower()) if kv else None
+        if k and cur in out:
+            out[cur][k] = kv.group(2).strip()
+    return out
+
+
+def backup_unix_group(user):
+    """Grupo primário de um usuário (/etc/passwd + /etc/group do ROOTFS; sem ele, pwd/grp). None = não achou."""
+    gid = None
+    for line in read_text(ROOTFS + "/etc/passwd", 1 << 20).splitlines():
+        p = line.split(":")
+        if len(p) >= 4 and p[0] == user and p[3].isdigit():
+            gid = int(p[3])
+            break
+    if gid is not None:
+        for line in read_text(ROOTFS + "/etc/group", 1 << 20).splitlines():
+            p = line.split(":")
+            if len(p) >= 3 and p[2].isdigit() and int(p[2]) == gid:
+                return p[0]
+    if pwd is not None and not ROOTFS:
+        with contextlib.suppress(KeyError, ImportError, OverflowError, TypeError):
+            import grp
+            return grp.getgrgid(pwd.getpwnam(user).pw_gid).gr_name
+    return None
+
+
+def backup_smb_acesso(dir_dump, src=""):
+    """M-2 (complemento, docs/MONITOR_BACKUP.md §6.4): quem lê a pasta do dump pelo Samba. Compartilhamento = o da
+    origem do xcopy (src) se o path dele cobre a pasta (ou o [homes] do usuário do nome); senão o de path mais longo que
+    a cobre. Usuário = force user, senão o único nome de valid users; grupo = force group, o @grupo único de valid users
+    ou o grupo primário do usuário. {"share", "usuario", "grupo", "umask": "077"|"027", "motivo"}: 027 só com o grupo
+    de um usuário que não é c2 (o dono) nem root (lê tudo). Não determinável = 077 (o copia_atrasada mostra depois)."""
+    out = {"share": "", "usuario": "", "grupo": "", "umask": "077", "motivo": ""}
+    d = os.path.normpath(dir_dump) if isinstance(dir_dump, str) and dir_dump.startswith("/") else ""
+    if not d:
+        out["motivo"] = "pasta do dump desconhecida"
+        return out
+    shares = backup_smb_shares()
+
+    def cobre(path):
+        path = os.path.normpath(path) if path.startswith("/") else ""
+        return bool(path) and (d == path or d.startswith(path.rstrip("/") + "/"))
+    m = re.match(r"^\\\\[^\\]+\\([^\\]+)", (src or "").strip().strip('"'))
+    want = m.group(1).lower() if m else ""
+    name, sh = "", None
+    if want in shares and cobre(shares[want]["path"]):
+        name, sh = want, shares[want]
+    elif want and want not in shares and "homes" in shares:
+        hp = re.sub(r"(?i)%[Su]", want, shares["homes"]["path"]) or "/home/" + want
+        if cobre(hp):
+            name, sh = "homes", dict(shares["homes"], force_user=shares["homes"]["force_user"] or want)
+    if sh is None:
+        best = [(len(v["path"]), k) for k, v in shares.items() if cobre(v["path"])]
+        if best:
+            name = max(best)[1]
+            sh = shares[name]
+    if sh is None:
+        out["motivo"] = "nenhum compartilhamento do Samba serve a pasta"
+        return out
+    out["share"] = name
+    vu = [x.strip('"') for x in re.split(r"[\s,]+", sh["valid_users"]) if x.strip('"')]
+    user = sh["force_user"]
+    if not user and len(vu) == 1 and not vu[0].startswith(("@", "+", "&", "%")):
+        user = vu[0]
+    out["usuario"] = user
+    if user in ("c2", "root"):
+        out["motivo"] = "acesso pelo usuário %s" % user
+        return out
+    grupo = sh["force_group"].lstrip("@+&")
+    if not grupo and not user and len(vu) == 1 and vu[0][:1] in ("@", "+", "&"):
+        grupo = vu[0].lstrip("@+&")
+    if not grupo and user:
+        grupo = backup_unix_group(user) or ""
+    if not grupo:
+        out["motivo"] = "usuário do Samba não determinado"
+        return out
+    out["grupo"], out["umask"] = grupo, "027"
+    out["motivo"] = "acesso pelo usuário %s (grupo %s)" % (user or "do grupo", grupo)
+    return out
+
+
+def backup_db_local(c):
+    """O PostgreSQL do db_config é desta máquina? socket Unix, loopback, ou o IP de saída para ele é o próprio."""
+    host = (c.get("host") or "127.0.0.1").strip()
+    if host.startswith("/") or host.lower() in ("localhost", "localhost.localdomain", ""):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, int(c.get("port") or 5432), 0, socket.SOCK_DGRAM)
+    except (OSError, ValueError):
+        return False
+    for fam, typ, proto, _, addr in infos:
+        try:
+            if ipaddress.ip_address(addr[0].split("%")[0]).is_loopback:
+                return True
+            s = socket.socket(fam, typ, proto)
+            try:
+                s.connect(addr)
+                if s.getsockname()[0] == addr[0]:
+                    return True
+            finally:
+                s.close()
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def backup_scan(path):
+    """Pasta do dump: só lstat (nunca segue link, nunca abre dump). Devolve None se a pasta não existe."""
+    try:
+        it = os.scandir(path)
+    except OSError:
+        return None
+    out = {"dumps": [], "desconhecidos": 0, "desconhecidos_mtime": 0, "status": None, "curl": None,
+           "nao_regulares": 0}
+    with it:
+        for n, e in enumerate(it):
+            if n >= BACKUP_SCAN_MAX:
+                break
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                continue
+            reg = stat.S_ISREG(st.st_mode)
+            name, mt = e.name, int(st.st_mtime * 1000)
+            m = BACKUP_DAY_RE.match(name)
+            low = name.lower()
+            if m or (low.startswith("dump_backup_c2") and low.endswith((".backup", ".zip"))):
+                kind = m.group("tipo").lower() if m else ("zip" if low.endswith(".zip") else "texto")
+                out["dumps"].append({"nome": name, "bytes": st.st_size if reg else 0, "mtime": mt, "regular": reg,
+                                     "tipo": kind, "dia": m.group("dia").lower() if m else "",
+                                     "oculto": bool(m) and not m.group("dia")})
+                out["nao_regulares"] += 0 if reg else 1
+            elif low == "c2_backup_status.txt":
+                out["status"] = (os.path.join(path, name), mt) if reg else None
+            elif low == "curl.log":
+                out["curl"] = (os.path.join(path, name), mt) if reg else None
+            elif not BACKUP_KNOWN_RE.match(name):
+                out["desconhecidos"] += 1                 # I-1: só a contagem e o mtime mais recente, nada de nomes
+                out["desconhecidos_mtime"] = max(out["desconhecidos_mtime"], mt)
+    try:
+        du = shutil.disk_usage(path)
+        out["livre"], out["usado_pct"] = du.free, round(100.0 * (du.total - du.free) / du.total, 1) if du.total else 0
+    except OSError:
+        out["livre"] = out["usado_pct"] = None
+    return out
+
+
+def backup_status_txt(path):
+    """c2_backup_status.txt (script C2, §6): estado e fim. Só chave=valor conhecidas."""
+    d = {}
+    for ln in (backup_read(path, 16 << 10) or "").splitlines():
+        k, sep, v = ln.partition("=")
+        if sep and k.strip() in ("formato", "estado", "inicio", "fim", "dia", "modelo"):
+            d[k.strip()] = v.strip()
+    return d
+
+
+def backup_status_arquivos(path):
+    """Linhas arquivo=<nome> <rc> <bytes> [<sha256>] do c2_backup_status.txt do script C2 (§6, §6.4): [(nome, rc, bytes,
+    sha256 ou "")]. Nome só [A-Za-z0-9_.-] sem '..' (o que o bloco da forma B aceita); linha fora do formato = ignorada."""
+    out = []
+    for ln in (backup_read(path, 16 << 10) or "").splitlines():
+        m = re.match(r"^arquivo=([A-Za-z0-9_.-]{1,128}) (-?[0-9]{1,6}) ([0-9]{1,15})(?: ([0-9a-fA-F]{64}))?\s*$", ln)
+        if m and ".." not in m.group(1):
+            out.append((m.group(1), int(m.group(2)), int(m.group(3)), (m.group(4) or "").lower()))
+    return out
+
+
+def backup_int(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def backup_median(vals):
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    k = len(vals) // 2
+    return vals[k] if len(vals) % 2 else (vals[k - 1] + vals[k]) // 2
+
+
+def backup_hm(s):
+    """'HH:MM' -> minutos do dia; None se inválido."""
+    m = re.match(r"^([01]?[0-9]|2[0-3]):([0-5][0-9])$", s or "")
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def backup_when(ms):
+    return time.strftime("%d/%m %H:%M", time.localtime(ms / 1000.0)) if ms else "-"
+
+
+def backup_size(n):
+    for unit, f in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= f:
+            return ("%.1f %s" % (n / float(f), unit)).replace(".", ",")
+    return "%d B" % n
+
+
+# ---- 2.37 E2: verificação diária e nível (docs/MONITOR_BACKUP.md §2.1, §3.3 itens 1, 2, 4, 5 e §4) ----
+BACKUP_VERIFY_AFTER = 600          # s depois do fim da execução de hoje até a verificação do ciclo (§2.1)
+BACKUP_VERIFY_RETRY = 3600         # s entre verificações de um ciclo que não ficou NORMAL ...
+BACKUP_VERIFY_UNTIL = 12 * 60      # ... até 12:00 (relógio do banco); depois, só no ciclo seguinte
+BACKUP_WIN_DEFAULT = 6 * 60        # min de janela quando a agenda não tem hora_fim (VM: 00:00-06:00)
+BACKUP_MIN_SCHEMA = 64 << 10       # custom de schema menor que isso = vazio (BL R20)
+BACKUP_MIN_DADOS = 1 << 20         # custom de dados menor que isso = vazio
+BACKUP_SIZE_CRIT, BACKUP_SIZE_WARN, BACKUP_SIZE_HIGH = 50, 80, 200   # % da mediana (P12; os 2 primeiros: agent_config)
+BACKUP_MED_N, BACKUP_MED_MIN = 7, 3   # mediana dos últimos 7 ciclos sem CRÍTICO; critério só com >= 3 no histórico
+BACKUP_I1_FROM = 1735689600000     # 2025-01-01T00:00Z: arquivo desconhecido mais novo que isso = ATENÇÃO (Sentinela I-1)
+BACKUP_DIAS = 8                    # ciclos em backup_status.dias
+BACKUP_INTEG_KEEP = 64             # resultados de integridade guardados (chave nome|mtime|bytes: não relê o mesmo arquivo)
+# Sentinela M-3: limites do leitor do índice do dump custom (nada é alocado além disso; o resto é pulado com seek)
+BACKUP_TOC_MAX = 200000            # entradas do índice (tocCount)
+BACKUP_STR_MAX = 64 << 10          # bytes de um texto do índice mantido em memória
+BACKUP_TOC_S = 60                  # s de prazo para o índice + cabeçalhos dos blocos de um arquivo
+BACKUP_DATA_DESCS = ("TABLE DATA", "BLOBS")   # entradas com dados (SEQUENCE SET fica no próprio índice)
+BACKUP_COMP_ALGS = {0: "none", 1: "zlib", 2: "lz4", 3: "zstd"}   # byte de compressão do cabeçalho 1.15+ (pg_compress.h)
+BACKUP_LIST_S = 60                 # s de prazo do pg_restore --list
+BACKUP_LIST_MEM = 1 << 30          # bytes de memória do pg_restore --list (RLIMIT_AS / Job Object)
+BACKUP_LIST_ERR = 8192             # bytes do stderr guardados (só para classificar; nunca publicados)
+BACKUP_TEXT_END = b"PostgreSQL database dump complete"
+BACKUP_ZIP_S = 3600                # s de prazo da conferência do zip (CRC de todos os membros)
+BACKUP_ZIP_MEMBERS = 64            # membros conferidos no máximo (mais = não verificado)
+BACKUP_RATE = DISK_RATE            # B/s lidos do zip (ritmo da retenção; pausa com PSI io alto)
+BACKUP_ZIP_RATIO = 8               # Sentinela B-3: descomprimido de um membro no máximo 8x o file_size declarado ...
+BACKUP_ZIP_MAX = 64 << 30          # ... e 64 GiB (também a soma declarada do zip); passou = integridade "zip"
+BACKUP_ZIP_TYPES = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+BACKUP_LOG_TAIL = 1 << 20          # bytes do fim do <dia>.log do script C2
+BACKUP_LOG_ERR_RE = re.compile(r"(?m)^(?:pg_dump: \[|pg_dump: error|.*\b(?:FATAL|ERROR)\b)")
+BACKUP_PGV_RE = re.compile(r"(\d+)(?:\.(\d+))?")
+BACKUP_INT_BAD = ("toc", "blocos", "list", "texto", "zip")   # integridade que falhou (CRÍTICO no ciclo)
+# nível de cada achado (§4); o que não está aqui é ATENÇÃO
+BACKUP_NIVEL = {"sem_execucao": 2, "sem_dump": 2, "vazio": 2, "pequeno": 2, "integridade": 2, "sem_fim": 2,
+                "agenda": 2, "script_falhou": 2, "opcao_invalida": 2}
+BACKUP_LV_MSG = {0: "Backup do banco conferido (NORMAL).", 1: "Backup do banco com ATENÇÃO (detalhe na seção Backup).",
+                 2: "Backup do banco com problema CRÍTICO (detalhe na seção Backup)."}
+
+
+class BackupTocError(Exception):
+    def __init__(self, code, msg):
+        Exception.__init__(self, msg)
+        self.code, self.msg = code, msg
+
+
+def backup_toc_read(f, size, deadline):
+    """Índice de um dump custom do pg_dump (pg_backup_archiver.c ReadHead/ReadToc + _ReadExtraToc do custom) e o
+    cabeçalho de cada bloco de dados (tipo + dumpId); o último bloco é percorrido até o terminador (pega o arquivo
+    truncado no meio dele). Limites do Sentinela M-3: tocCount <= BACKUP_TOC_MAX, texto <= BACKUP_STR_MAX em memória
+    (maior = pulado com seek, sempre dentro do arquivo), posição < tamanho, prazo. Levanta BackupTocError."""
+    phase = ["toc"]
+
+    def need(n):
+        b = f.read(n)
+        if len(b) != n:
+            raise BackupTocError(phase[0], "o arquivo termina no meio do %s (truncado)"
+                                 % ("índice" if phase[0] == "toc" else "bloco de dados"))
+        return b
+
+    def late():
+        if time.time() > deadline:
+            raise BackupTocError("nao_verificado", "prazo da conferência esgotado")
+
+    if need(5) != b"PGDMP":
+        raise BackupTocError("toc", "sem o cabeçalho PGDMP (não é um dump custom do pg_dump)")
+    vmaj, vmin = need(2)
+    vrev = need(1)[0] if vmaj > 1 or (vmaj == 1 and vmin > 0) else 0
+    if vmaj != 1 or vmin < 7 or vmin > 16:
+        raise BackupTocError("nao_verificado", "formato %d.%d.%d do dump não conferido por esta versão do agente"
+                             % (vmaj, vmin, vrev))
+    isz, osz, fmt = need(3)
+    if not 1 <= isz <= 8 or not 1 <= osz <= 16:
+        raise BackupTocError("toc", "cabeçalho inválido (tamanhos %d/%d)" % (isz, osz))
+    if fmt != 1:
+        raise BackupTocError("toc", "formato %d no cabeçalho (o custom é 1)" % fmt)
+
+    def rint():
+        sign = need(1)[0]
+        v = int.from_bytes(need(isz), "little")
+        return -v if sign else v
+
+    def rstr(keep=False):
+        n = rint()
+        if n < 0:
+            return None                                   # texto nulo (como o ReadStr)
+        if n > size - f.tell():
+            if n > BACKUP_STR_MAX:                        # E2/M-3: texto grande para fora do arquivo = não conferido
+                raise BackupTocError("nao_verificado", "texto do índice de %d bytes passa do fim do arquivo" % n)
+            raise BackupTocError(phase[0], "texto do índice passa do fim do arquivo (truncado ou corrompido)")
+        if not keep or n > BACKUP_STR_MAX:
+            f.seek(n, 1)                                  # pula sem ler nem alocar (posição nova <= tamanho)
+            return ""
+        return need(n).decode("utf-8", "replace")
+
+    if vmin >= 15:
+        comp = BACKUP_COMP_ALGS.get(need(1)[0], "outro")   # algoritmo de compressão (1.15+)
+    else:
+        comp = "none" if rint() == 0 else "zlib"          # nível de compressão (-1 = padrão do zlib)
+    for _ in range(7):
+        rint()                                            # data da criação
+    rstr()                                                # banco
+    dump_ver = ""
+    if vmin >= 10:
+        rstr()                                            # versão do servidor
+        dump_ver = rstr(True) or ""                       # versão do pg_dump
+    count = rint()
+    if count < 0:
+        raise BackupTocError("toc", "índice com quantidade de entradas inválida")
+    if count > BACKUP_TOC_MAX:
+        raise BackupTocError("nao_verificado", "índice com %d entradas (acima do limite de %d)" % (count, BACKUP_TOC_MAX))
+    if count * (isz + 1) > size:
+        raise BackupTocError("toc", "índice com %d entradas não cabe no arquivo" % count)
+    data, other = [], 0
+    for i in range(count):
+        if i % 256 == 0:
+            late()
+        did = rint()
+        had = rint() if vmin >= 8 else 1
+        if vmin >= 8:
+            rstr()                                        # tableoid
+        rstr()                                            # oid
+        rstr()                                            # tag
+        desc = rstr(True) or ""
+        if vmin >= 11:
+            rint()                                        # section
+        rstr()                                            # defn
+        rstr()                                            # dropStmt
+        rstr()                                            # copyStmt (>= 1.3)
+        rstr()                                            # namespace (>= 1.6)
+        if vmin >= 10:
+            rstr()                                        # tablespace
+        if vmin >= 14:
+            rstr()                                        # tableam
+        if vmin >= 16:
+            rint()                                        # relkind
+        rstr()                                            # owner
+        if vmin >= 9:
+            rstr()                                        # with oids
+        for k in range(BACKUP_TOC_MAX + 1):               # dependências (>= 1.5), até o texto nulo
+            if rstr() is None:
+                break
+            if k % 4096 == 4095:
+                late()
+        else:
+            raise BackupTocError("toc", "entrada do índice com dependências demais")
+        flag = need(1)[0]                                 # ReadOffset (custom): estado + posição
+        if flag not in (1, 2, 3):
+            raise BackupTocError("toc", "estado de posição de dados inválido no índice (%d)" % flag)
+        off = 0
+        for k, b in enumerate(need(osz)):
+            if k < 8:
+                off |= b << (8 * k)
+            elif b:
+                raise BackupTocError("toc", "posição de dados grande demais no índice")
+        if desc in BACKUP_DATA_DESCS and had:
+            data.append((did, desc, flag, off))
+        else:
+            other += 1
+    phase[0] = "blocos"
+    for did, desc, flag, off in data:
+        if flag != 2:
+            raise BackupTocError("blocos", "dados de %s sem posição no índice (pg_dump interrompido?)" % desc)
+        if off >= size:
+            raise BackupTocError("blocos", "posição de dados além do fim do arquivo (truncado)")
+    last, blocks = None, []
+    for n, (did, desc, flag, off) in enumerate(sorted(data, key=lambda e: e[3])):
+        if n % 64 == 0:
+            late()
+        f.seek(off)
+        typ, bid = need(1)[0], rint()
+        if typ not in (1, 3) or bid != did:
+            raise BackupTocError("blocos", "bloco de dados na posição %d não confere com o índice" % off)
+        last = typ
+        blocks.append((off, did, typ))
+    if last is not None:                                  # o último bloco vai até o terminador (fim do arquivo)
+        def chunks():
+            k = 0
+            while True:
+                k += 1
+                if k % 4096 == 0:
+                    late()
+                n = rint()
+                if n == 0:
+                    return
+                if n < 0 or n > size - f.tell():
+                    raise BackupTocError("blocos", "último bloco de dados cortado (arquivo truncado)")
+                f.seek(n, 1)
+        if last == 1:
+            chunks()
+        else:
+            k = 0
+            while True:                                   # objetos grandes: oid + blocos, até o oid 0
+                k += 1
+                if k % 4096 == 0:
+                    late()
+                if rint() == 0:
+                    break
+                chunks()
+    return {"code": "ok", "dump_version": dump_ver, "entries": count, "data": len(data), "fmt": "%d.%d" % (vmaj, vmin),
+            "comp": comp, "isz": isz, "blocks": blocks}
+
+
+def backup_toc(path, deadline=None):
+    """§3.3 item 1: índice + cabeçalho de todos os blocos de um dump custom. Só arquivo comum, sem seguir link (M-3).
+    {code: ok|toc|blocos|nao_verificado, msg?, dump_version?}."""
+    fd = backup_open(path)
+    if fd is None:
+        return {"code": "nao_verificado", "msg": "não é um arquivo comum (link?) ou não abriu"}
+    with os.fdopen(fd, "rb", buffering=1 << 16) as f:
+        try:
+            return backup_toc_read(f, os.fstat(f.fileno()).st_size, deadline or time.time() + BACKUP_TOC_S)
+        except BackupTocError as e:
+            return {"code": e.code, "msg": e.msg}
+        except (OSError, ValueError, OverflowError) as e:
+            return {"code": "nao_verificado", "msg": "erro de leitura (%s)" % type(e).__name__}
+
+
+def backup_text_ok(path):
+    """§3.3 item 4: dump texto completo = os últimos 4 KB têm '-- PostgreSQL database dump complete'."""
+    fd = backup_open(path)
+    if fd is None:
+        return {"code": "nao_verificado", "msg": "não é um arquivo comum (link?)"}
+    try:
+        size = os.fstat(fd).st_size
+        os.lseek(fd, max(0, size - BACKUP_TAIL), os.SEEK_SET)
+        tail = os.read(fd, BACKUP_TAIL)
+    except OSError as e:
+        return {"code": "nao_verificado", "msg": "erro de leitura (%s)" % type(e).__name__}
+    finally:
+        os.close(fd)
+    if BACKUP_TEXT_END in tail:
+        return {"code": "ok"}
+    return {"code": "texto", "msg": "dump texto sem o final 'PostgreSQL database dump complete' (interrompido)"}
+
+
+def backup_zip_check(path, deadline=None, pacer=None, stop=None):
+    """§3.3 item 4 (zip da forma C/cópia): CRC de todos os membros (zipfile lê até o fim de cada um) e o final do dump
+    texto em cada membro .backup. Lido em blocos de 1 MiB no ritmo BACKUP_RATE, com pausa se o PSI io passar de
+    PSI_BUSY. {code: ok|zip|nao_verificado, msg?}."""
+    deadline = deadline or time.time() + BACKUP_ZIP_S
+    fd = backup_open(path)
+    if fd is None:
+        return {"code": "nao_verificado", "msg": "não é um arquivo comum (link?)"}
+    with os.fdopen(fd, "rb") as raw:
+        try:
+            z = zipfile.ZipFile(raw)
+        except (zipfile.BadZipFile, OSError, ValueError) as e:
+            return {"code": "zip", "msg": "zip ilegível (%s)" % type(e).__name__}
+        with z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if len(infos) > BACKUP_ZIP_MEMBERS:
+                return {"code": "nao_verificado", "msg": "zip com %d membros (acima do limite)" % len(infos)}
+            if not infos:
+                return {"code": "zip", "msg": "zip vazio"}
+            bad = next((i for i in infos if i.compress_type not in BACKUP_ZIP_TYPES), None)
+            if bad is not None:
+                return {"code": "zip", "msg": "membro %s do zip com compressão %d (só stored/deflated)"
+                                              % (clip(bad.filename, 64), bad.compress_type)}
+            if sum(i.file_size for i in infos) > BACKUP_ZIP_MAX:
+                return {"code": "zip", "msg": "zip declara mais de %s descomprimidos" % backup_size(BACKUP_ZIP_MAX)}
+            for info in infos:
+                cap, total = min(BACKUP_ZIP_RATIO * info.file_size, BACKUP_ZIP_MAX), 0
+                try:
+                    with z.open(info) as m:
+                        tail = b""
+                        while True:
+                            if stop is not None and stop.is_set():
+                                return {"code": "nao_verificado", "msg": "interrompido"}
+                            if time.time() > deadline:
+                                return {"code": "nao_verificado", "msg": "prazo da conferência do zip esgotado"}
+                            while (io_pressure() or 0.0) > PSI_BUSY and time.time() < deadline:
+                                (stop.wait if stop is not None else time.sleep)(1.0)
+                            chunk = m.read(1 << 20)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > cap:
+                                return {"code": "zip", "msg": "membro %s do zip descomprime além do declarado"
+                                                              % clip(info.filename, 64)}
+                            tail = (tail + chunk)[-BACKUP_TAIL:]
+                            if pacer is not None:
+                                pacer.add(len(chunk))             # ritmo pelo descomprimido (B-3)
+                except (zipfile.BadZipFile, zlib.error, OSError, EOFError, RuntimeError, NotImplementedError) as e:
+                    return {"code": "zip", "msg": "membro %s do zip com erro (%s)" % (clip(info.filename, 64),
+                                                                                   type(e).__name__)}
+                if info.filename.lower().endswith(".backup") and BACKUP_TEXT_END not in tail:
+                    return {"code": "zip", "msg": "membro %s do zip sem o final do dump (interrompido)"
+                                                  % clip(info.filename, 64)}
+    return {"code": "ok"}
+
+
+def backup_log_errors(path):
+    """§3.3 item 5: <dia>.log do script C2 com erro do pg_dump/FATAL/ERROR (só o fim do arquivo, sem seguir link)."""
+    text = backup_read(path, BACKUP_LOG_TAIL, tail=True)
+    if text is None:
+        return None
+    return len(BACKUP_LOG_ERR_RE.findall(text))
+
+
+def backup_pgver(s):
+    """'pg_restore (PostgreSQL) 9.6.1' / '12.22' -> (9, 6) / (12, 22); None se ilegível."""
+    m = BACKUP_PGV_RE.search(s or "")
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+
+
+def backup_ver_ok(have, want):
+    """pg_restore lê o dump? versão do pg_restore >= a do pg_dump que gerou (9.x compara major.minor; 10+ o major)."""
+    if have is None or want is None:
+        return False
+    key = lambda v: (v[0], v[1]) if v[0] < 10 else (v[0], 0)
+    return key(have) >= key(want)
+
+
+def backup_list_env():
+    return {"SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows")} if IS_WINDOWS else {}
+
+
+def backup_list_limits(user, mem=BACKUP_LIST_MEM, cpu=BACKUP_LIST_S, io_idle=False):
+    """preexec_fn do pg_restore no Linux (Sentinela M-3): RLIMIT_AS/RLIMIT_CPU, nice 19, E/S ociosa (io_idle, leitura
+    completa: ioprio_set já resolvido antes do fork) e, como root sem setpriv, o usuário c2 (grupos dele, gid e uid;
+    nunca root)."""
+    import resource                                       # antes do fork (import no filho pode travar com threads)
+    nr = IOPRIO_SET.get(platform.machine().lower()) if io_idle and sys.platform.startswith("linux") else None
+    libc = None
+    if nr is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            libc = ctypes.CDLL(None, use_errno=True)
+
+    def f():
+        for lim, val in ((resource.RLIMIT_AS, (mem, mem)), (resource.RLIMIT_CPU, (cpu, cpu + 5))):
+            try:
+                resource.setrlimit(lim, val)
+            except (ValueError, OSError):
+                if sys.platform.startswith("linux"):
+                    raise                                 # Linux: sem o limite não roda (o pai vê o erro)
+        with contextlib.suppress(OSError):
+            os.nice(19)
+        if libc is not None:
+            libc.syscall(nr, IOPRIO_WHO_PROCESS, 0, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT)
+        if user is not None:
+            os.initgroups(user.pw_name, user.pw_gid)
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+    return f
+
+
+def backup_win_job(handle, mem=BACKUP_LIST_MEM, secs=BACKUP_LIST_S, k32=None):
+    """Windows (Sentinela M-3): Job Object com limite de memória e de tempo de CPU por processo, que mata o processo ao
+    fechar. Devolve o handle do job (fechar = matar) ou None se não deu (o chamador mata o processo)."""
+    try:
+        k32 = k32 or ctypes.windll.kernel32
+    except (AttributeError, OSError):
+        return None
+    dword = ctypes.c_uint32
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", dword), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", dword),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", dword), ("SchedulingClass", dword)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = Extended()
+    # PROCESS_TIME 0x2 | PRIORITY_CLASS 0x20 | PROCESS_MEMORY 0x100 | KILL_ON_JOB_CLOSE 0x2000
+    info.BasicLimitInformation.LimitFlags = 0x2 | 0x20 | 0x100 | 0x2000
+    info.BasicLimitInformation.PerProcessUserTimeLimit = int(secs) * 10 ** 7      # unidades de 100 ns
+    info.BasicLimitInformation.PriorityClass = 0x40                               # IDLE_PRIORITY_CLASS
+    info.ProcessMemoryLimit = int(mem)
+    ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))   # 9 = ExtendedLimitInformation
+    if not ok or not k32.AssignProcessToJobObject(job, handle):
+        k32.CloseHandle(job)
+        return None
+    return job
+
+
+def backup_user_c2():
+    try:
+        import pwd
+        return pwd.getpwnam("c2")
+    except (ImportError, KeyError):
+        return None
+
+
+def backup_pg_restore_list(binary, path):
+    """§3.3 item 2: pg_restore --list do arquivo (só lê o índice), como no M-3, pelo mesmo backup_full_child da
+    leitura completa: Linux como c2 (setpriv; sem o usuário c2, não roda), ambiente vazio, RLIMIT_AS/CPU; Windows
+    suspenso -> Job Object (memória, tempo) -> retomado. {code: ok|list|nao_verificado, msg?}. Erro de abrir o arquivo
+    (permissão) não é defeito do dump."""
+    r = backup_full_child([binary, "--list", "--", path], time.time() + BACKUP_LIST_S, threading.Event(),
+                          mem=BACKUP_LIST_MEM, cpu=BACKUP_LIST_S, cwd=os.path.dirname(binary) or None, io_idle=False)
+    if r.get("why") == "prazo":
+        return {"code": "nao_verificado", "msg": "pg_restore --list passou do prazo"}
+    if r.get("why"):
+        return {"code": "nao_verificado", "msg": (r.get("msg") or "pg_restore --list interrompido").replace(
+            "leitura completa", "o pg_restore")}
+    err = (r["err"] or "")[:BACKUP_LIST_ERR]
+    if r["rc"] == 0:
+        return {"code": "ok"}
+    if re.search(r"(?i)could not open input file|permission denied|permiss", err) or r["rc"] < 0:
+        return {"code": "nao_verificado", "msg": "pg_restore sem acesso ao arquivo ou interrompido"}
+    return {"code": "list", "msg": "pg_restore --list recusou o arquivo"}
+
+
+BACKUP_TRUST_UIDS = (0,)           # Linux: dono aceito do pg_restore e de cada pasta até a raiz (root)
+BACKUP_TRUST_SIDS = WIN_OWNERS_OK + ("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",)  # + TrustedInstaller
+BACKUP_VER_S = 10                  # s de prazo do pg_restore --version
+
+
+def backup_trusted_exe(path):
+    """Sentinela ALTA-1 (b): o executável só roda se ele e TODAS as pastas até a raiz são do root (Linux; sem escrita
+    de grupo/outros, sem link no caminho) ou, no Windows, win_obj_trusted (dono SYSTEM/Administradores/TrustedInstaller,
+    DACL sem gravação para outro SID e sem reparse point; UNC recusado antes).
+    Mesmo critério do pg_ctl do ServiceKeeper (svc_check), estendido ao caminho inteiro. Devolve o caminho real ou
+    None."""
+    if not path or backup_unc(path) or not os.path.isabs(path):
+        return None
+    real = os.path.realpath(path)
+    if backup_unc(real):
+        return None
+    cur, first = real, True
+    while True:
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if IS_WINDOWS:
+            # E4b (Sentinela, Médio): dono E DACL (sem gravação para outro SID: pasta na raiz de um disco herda
+            # "Authenticated Users: Modify") E sem reparse point, no exe e em cada pasta até a raiz. Só o componente
+            # raiz X:\ aceita "criar arquivo/pasta" de outro SID (padrão do Windows; MONITOR_BACKUP.md §13)
+            if win_obj_trusted(cur, owners=BACKUP_TRUST_SIDS, root_add_ok=os.path.dirname(cur) == cur):
+                return None
+        else:
+            if stat.S_ISLNK(st.st_mode) or st.st_uid not in BACKUP_TRUST_UIDS or st.st_mode & 0o022:
+                return None
+        if first and not (stat.S_ISREG(st.st_mode) and os.access(cur, os.X_OK)):
+            return None
+        first = False
+        up = os.path.dirname(cur)
+        if up == cur:
+            return real
+        cur = up
+
+
+def backup_pg_restore_find(cands, want):
+    """O pg_restore das pastas do PostgreSQL EM EXECUÇÃO (Linux: /proc/<pid>/exe do postmaster; Windows: ImagePath do
+    serviço), nunca do script nem do PATH (ALTA-1 a), com caminho confiável (b) e versão >= a do dump; o --version
+    também roda como c2 / no Job Object (c). None = nenhum."""
+    exe = "pg_restore.exe" if IS_WINDOWS else "pg_restore"
+    seen = set()
+    for d in cands:
+        if not d:
+            continue
+        p = backup_trusted_exe(os.path.join(d, exe))
+        if p is None or p in seen:
+            continue
+        seen.add(p)
+        r = backup_full_child([p, "--version"], time.time() + BACKUP_VER_S, threading.Event(), mem=256 << 20,
+                              cpu=BACKUP_VER_S, cwd=os.path.dirname(p), io_idle=False)
+        if r.get("why") or r["rc"] != 0:
+            continue
+        if backup_ver_ok(backup_pgver(r["out"]), want):
+            return p
+    return None
+
+
+def backup_win_pg_bins():
+    """Windows: pasta do executável dos serviços do PostgreSQL (ImagePath de HKLM\\...\\Services com pg_ctl.exe ou
+    postgres.exe). UNC recusado."""
+    out = []
+    for name in svc_reg_subkeys(SVC_WIN_KEY)[:2000]:
+        image = reg_value(SVC_WIN_KEY + "\\" + name, "ImagePath")
+        m = re.match(r'^\s*(?:"([^"]+)"|(\S+))', image or "")
+        exe = (m.group(1) or m.group(2)) if m else ""
+        if not re.search(r"(?i)[\\/](pg_ctl|postgres)\.exe$", exe) or backup_unc(exe):
+            continue
+        d = ntpath.dirname(exe)
+        if d and d not in out:
+            out.append(d)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def backup_postmaster_bins():
+    """Linux: pasta do executável do postmaster em execução (/proc/<pid>/exe dos processos postgres/postmaster)."""
+    out = []
+    try:
+        pids = [p for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids[:5000]:
+        comm = read_file("%s/%s/comm" % (PROC, pid)).strip()
+        if comm not in ("postgres", "postmaster"):
+            continue
+        with contextlib.suppress(OSError):
+            d = os.path.dirname(os.readlink("%s/%s/exe" % (PROC, pid)))
+            if d not in out:
+                out.append(d)
+        if len(out) >= 3:
+            break
+    return out
+
+
+
+# ---- 2.37 E3: leitura completa do dump (docs/MONITOR_BACKUP.md §2.1, §3.3 item 3, §13 M-3; decisão P3 (a)) ----
+BACKUP_GB = 1 << 30                # bytes de um "GB" do full_read_max_gb
+BACKUP_FULL_GB = 20                # GB: até isso a leitura completa é diária; maior = semanal (full_read_max_gb)
+BACKUP_FULL_S = 7200               # s de prazo de uma leitura completa (agent_config backup.full_read_max_s)
+BACKUP_FULL_WEEK = 7 * 86400       # s entre leituras completas de um arquivo acima de full_read_max_gb
+BACKUP_FULL_PEND = 8 * 86400       # s sem leitura completa OK = ATENÇÃO leitura_pendente (§4)
+BACKUP_FULL_MEM = 1 << 30          # bytes de memória do pg_restore / da reserva (RLIMIT_AS / Job Object)
+BACKUP_FULL_RATE = 4 * DISK_RATE   # B/s lidos do dump (8 MiB/s: 20 GB em ~43 min; pausa com PSI io alto)
+BACKUP_FULL_CREDIT = 2.0           # s de leitura acumulável depois de uma pausa (sem rajada quando o disco folga)
+BACKUP_FULL_POLL = 0.5             # s entre conferências do processo filho (ritmo, PSI, prazo, horário comercial)
+BACKUP_FULL_IO_WAIT = 300          # s até tentar de novo uma leitura adiada por PSI io alto
+BACKUP_FULL_OUT = 64 << 10         # bytes guardados do stdout/stderr do filho (nunca publicados)
+BACKUP_BIZ = (6, 20)               # horário comercial padrão (o do agente vem do --biz-hours / agent_config collect)
+BACKUP_SETPRIV = ("/usr/bin/setpriv", "/bin/setpriv")   # Linux: troca para o usuário c2 (caminho fixo, nunca o PATH)
+BACKUP_CHUNK = 1 << 20             # bytes por leitura e de saída por chamada do zlib (memória limitada)
+# pg_restore -f /dev/null: mensagens que provam defeito no arquivo (o resto = não utilizável -> reserva em Python)
+BACKUP_FULL_BAD_RE = re.compile(r"(?i)could not (?:uncompress|decompress|read input file|read from input file)|"
+                                r"unexpected end of file|did not find magic|corrupt|unrecognized data block type|"
+                                r"found unexpected block ID|could not find block ID|error during file seek|"
+                                r"invalid (?:distance|code|block|stored|literal)|incorrect (?:header|data) check|"
+                                r"data block \d+ has wrong seek position|unexpected data offset flag")
+BACKUP_FULL_CODES = {"ok": "ok", "falhou": "falhou", "pulada": "pulada", "nv": "pendente"}
+
+
+def backup_full_read(path, deadline=None, rate=None):
+    """§3.3 item 3, reserva em Python (roda no processo filho --conferir-dump): índice como no item 1 e TODOS os blocos
+    de dados lidos até o fim, descomprimindo o zlib em fluxo (no máximo BACKUP_CHUNK de entrada e de saída por vez,
+    nada guardado). Fluxo zlib corrompido/incompleto, dado depois do fim do fluxo ou bloco cortado = falhou.
+    lz4/zstd (1.15+) = nao_verificado (sem leitor na biblioteca padrão). {code: ok|falhou|nao_verificado, msg?, ...}."""
+    deadline = deadline or time.time() + BACKUP_FULL_S
+    fd = backup_open(path)
+    if fd is None:
+        return {"code": "nao_verificado", "msg": "não é um arquivo comum (link?) ou não abriu"}
+    with os.fdopen(fd, "rb", buffering=BACKUP_CHUNK) as f:
+        size = os.fstat(f.fileno()).st_size
+        try:
+            toc = backup_toc_read(f, size, deadline)
+        except BackupTocError as e:
+            return {"code": "falhou" if e.code in ("toc", "blocos") else "nao_verificado", "msg": e.msg}
+        except (OSError, ValueError, OverflowError) as e:
+            return {"code": "nao_verificado", "msg": "erro de leitura (%s)" % type(e).__name__}
+        if toc["comp"] not in ("none", "zlib"):
+            return {"code": "nao_verificado", "msg": "compressão %s sem leitor no agente" % toc["comp"]}
+        pacer = Pacer(rate) if rate else None
+        st = {"in": 0, "out": 0}
+        isz, comp = toc["isz"], toc["comp"]
+
+        def need(n):
+            b = f.read(n)
+            if len(b) != n:
+                raise BackupTocError("falhou", "o arquivo termina no meio de um bloco de dados (truncado)")
+            return b
+
+        def rint():
+            sign = need(1)[0]
+            v = int.from_bytes(need(isz), "little")
+            return -v if sign else v
+
+        def stream(what):
+            """Um fluxo de dados (tabela ou objeto grande): pedaços com tamanho até o 0; zlib conferido até o fim."""
+            d = zlib.decompressobj(zlib.MAX_WBITS | 32) if comp == "zlib" else None   # zlib ou gzip
+            fed = 0
+            while True:
+                n = rint()
+                if n == 0:
+                    break
+                if n < 0 or n > size - f.tell():
+                    raise BackupTocError("falhou", "pedaço de dados de %s passa do fim do arquivo (truncado)" % what)
+                while n:
+                    if time.time() > deadline:
+                        raise BackupTocError("nao_verificado", "prazo da leitura completa esgotado")
+                    b = need(min(n, BACKUP_CHUNK))
+                    n -= len(b)
+                    fed += len(b)
+                    st["in"] += len(b)
+                    if pacer is not None:
+                        pacer.add(len(b))
+                    if d is None:
+                        st["out"] += len(b)
+                        continue
+                    if d.eof:
+                        raise BackupTocError("falhou", "dados depois do fim do fluxo comprimido de %s" % what)
+                    out = d.decompress(b, BACKUP_CHUNK)
+                    st["out"] += len(out)
+                    while d.unconsumed_tail and not d.eof:
+                        out = d.decompress(d.unconsumed_tail, BACKUP_CHUNK)
+                        st["out"] += len(out)
+                    if d.unused_data:
+                        raise BackupTocError("falhou", "dados depois do fim do fluxo comprimido de %s" % what)
+            if d is not None and fed and not d.eof:
+                raise BackupTocError("falhou", "fluxo comprimido de %s incompleto (pg_dump interrompido?)" % what)
+
+        try:
+            for off, did, typ in toc["blocks"]:
+                f.seek(off)
+                if (need(1)[0], rint()) != (typ, did):
+                    raise BackupTocError("falhou", "bloco de dados na posição %d não confere com o índice" % off)
+                what = "dumpId %d" % did
+                if typ == 1:
+                    stream(what)
+                else:
+                    while rint() != 0:                    # objetos grandes: oid + fluxo, até o oid 0
+                        stream(what)
+        except BackupTocError as e:
+            return {"code": e.code, "msg": e.msg, "in": st["in"]}
+        except zlib.error as e:
+            return {"code": "falhou", "msg": "dados comprimidos corrompidos (%s)" % clip(str(e), 80), "in": st["in"]}
+        except (OSError, ValueError, OverflowError) as e:
+            return {"code": "nao_verificado", "msg": "erro de leitura (%s)" % type(e).__name__}
+    return {"code": "ok", "in": st["in"], "out": st["out"], "blocks": len(toc["blocks"]), "comp": comp}
+
+
+def backup_conferir_main(argv):
+    """python -I usage_monitor.py --conferir-dump <arquivo> [--ritmo B/s] [--prazo s]: a reserva em Python da leitura
+    completa, num processo filho (como c2, limitado, prioridade baixa). Uma linha JSON na saída; código 0 = ok,
+    1 = falhou (defeito no arquivo), 2 = não verificado."""
+    args, path, rate, secs = list(argv), None, None, BACKUP_FULL_S
+    try:
+        while args:
+            a = args.pop(0)
+            if a == "--ritmo":
+                rate = max(1, int(args.pop(0)))
+            elif a == "--prazo":
+                secs = max(1, int(args.pop(0)))
+            elif path is None:
+                path = a
+            else:
+                raise ValueError(a)
+    except (IndexError, ValueError):
+        path = None
+    if not path:
+        sys.stdout.write(json.dumps({"code": "nao_verificado", "msg": "uso: --conferir-dump ARQ [--ritmo N] "
+                                     "[--prazo S]"}) + "\n")
+        return 2
+    r = backup_full_read(path, time.time() + secs, rate)
+    sys.stdout.write(json.dumps({k: v for k, v in r.items() if k in ("code", "msg", "in", "out", "blocks")},
+                                ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return {"ok": 0, "falhou": 1}.get(r["code"], 2)
+
+
+def backup_setpriv(user):
+    """Linux como root: prefixo do setpriv (caminho fixo) para rodar como c2 (uid, gid e os grupos dele); None = sem
+    setpriv (o preexec troca de usuário, como no pg_restore --list)."""
+    for p in BACKUP_SETPRIV:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return [p, "--reuid=%d" % user.pw_uid, "--regid=%d" % user.pw_gid, "--init-groups", "--"]
+    return None
+
+
+def backup_proc_rchar(pid):
+    """Bytes lidos pelo processo (rchar de /proc/<pid>/io); None sem acesso (o ritmo fica só com a prioridade)."""
+    for ln in read_file("%s/%d/io" % (PROC, pid)).splitlines():
+        if ln.startswith("rchar:"):
+            with contextlib.suppress(ValueError, IndexError):
+                return int(ln.split()[1])
+    return None
+
+
+def backup_kill(p):
+    """Mata o leitor e o que ele tiver criado (grupo próprio no Linux; no Windows o Job Object fecha junto)."""
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        p.kill()
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        p.wait(5)
+
+
+def backup_win_start(handle, mem, secs, k32=None, ntdll=None):
+    """Windows (Sentinela ALTA-1): processo criado SUSPENSO -> AssignProcessToJobObject -> NtResumeProcess (o
+    subprocess fecha o handle da thread; retomar pelo processo). Sem job ou sem retomar = None (o job fechado mata)."""
+    job = backup_win_job(handle, mem, secs, k32) if k32 is not None else backup_win_job(handle, mem, secs)
+    if job is None:
+        return None
+    try:
+        k32 = k32 or ctypes.windll.kernel32
+        ntdll = ntdll or ctypes.windll.ntdll
+        ok = ntdll.NtResumeProcess(handle) == 0
+    except (AttributeError, OSError):
+        ok = False
+    if not ok:
+        with contextlib.suppress(Exception):
+            k32.CloseHandle(job)
+        return None
+    return job
+
+
+def backup_full_child(argv, deadline, stop, abort=None, rate=None, mem=BACKUP_FULL_MEM, cpu=BACKUP_FULL_S, cwd=None,
+                      io_idle=True):
+    """Roda um leitor de dump (pg_restore -f /dev/null ou a reserva em Python) como no Sentinela M-3: Linux como c2
+    (root: setpriv, ou o preexec sem ele; sem o usuário c2 não roda), ambiente vazio, RLIMIT_AS/RLIMIT_CPU, nice 19 e
+    E/S ociosa; Windows num Job Object (memória, tempo de CPU, IDLE_PRIORITY_CLASS; sem ele não roda). Ritmo: no Linux,
+    o filho é parado (SIGSTOP) enquanto os bytes lidos (rchar) passam de `rate` ou o PSI io passa de PSI_BUSY.
+    Sai antes com stop (parado), prazo de parede (prazo) ou abort() (ex.: comercial). {rc, out, err} ou {why, msg?}."""
+    user, pre = None, None
+    if not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0:
+        user = backup_user_c2()
+        if user is None:
+            return {"why": "nv", "msg": "sem o usuário c2 para rodar a leitura completa"}
+        pre = backup_setpriv(user)
+    if pre:
+        argv = pre + list(argv)
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=backup_list_env(), cwd=cwd, close_fds=True, start_new_session=not IS_WINDOWS,
+                             preexec_fn=None if IS_WINDOWS else backup_list_limits(None if pre else user, mem, cpu,
+                                                                                    io_idle),
+                             # CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS | CREATE_SUSPENDED (job antes de rodar)
+                             creationflags=(0x08000000 | 0x40 | 0x4) if IS_WINDOWS else 0)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return {"why": "nv", "msg": "leitor não executou (%s)" % type(e).__name__}
+    job = None
+    if IS_WINDOWS:
+        job = backup_win_start(int(getattr(p, "_handle", 0) or 0), mem, cpu)
+        if job is None:
+            backup_kill(p)
+            return {"why": "nv", "msg": "sem o Job Object para limitar a leitura completa"}
+    bufs = {"out": b"", "err": b""}
+
+    def drain(name, pipe):
+        with contextlib.suppress(OSError, ValueError):
+            for chunk in iter(lambda: pipe.read(4096), b""):
+                if len(bufs[name]) < BACKUP_FULL_OUT:
+                    bufs[name] += chunk[:BACKUP_FULL_OUT - len(bufs[name])]
+    th = [threading.Thread(target=drain, args=(n, s), name="backup-leitura-" + n, daemon=True)
+          for n, s in (("out", p.stdout), ("err", p.stderr))]
+    for t in th:
+        t.start()
+    why, paused, t0 = None, False, time.monotonic()
+    try:
+        while p.poll() is None:
+            why = "parado" if stop.is_set() else "prazo" if time.time() > deadline else (abort() if abort else None)
+            if why:
+                backup_kill(p)
+                break
+            pause = (io_pressure() or 0.0) > PSI_BUSY
+            rc = backup_proc_rchar(p.pid) if rate and not IS_WINDOWS else None
+            if rc is not None:
+                el = time.monotonic() - t0
+                if rc / float(rate) > el + BACKUP_FULL_POLL:
+                    pause = True
+                elif rc / float(rate) < el - BACKUP_FULL_CREDIT:
+                    t0 = time.monotonic() - rc / float(rate) - BACKUP_FULL_CREDIT
+            if pause != paused and not IS_WINDOWS:
+                with contextlib.suppress(OSError):
+                    os.kill(p.pid, signal.SIGSTOP if pause else signal.SIGCONT)
+                paused = pause
+            stop.wait(BACKUP_FULL_POLL)
+    finally:
+        if paused and p.poll() is None:
+            with contextlib.suppress(OSError):
+                os.kill(p.pid, signal.SIGCONT)
+        if job is not None:
+            with contextlib.suppress(Exception):
+                ctypes.windll.kernel32.CloseHandle(job)
+        with contextlib.suppress(subprocess.SubprocessError, OSError):
+            p.wait(10)
+        for t in th:
+            t.join(5)
+    if why:
+        return {"why": why}
+    return {"rc": p.returncode, "out": bufs["out"].decode("utf-8", "replace"),
+            "err": bufs["err"].decode("utf-8", "replace")}
+
+
+def backup_full_why(why, via):
+    """Leitura interrompida: prazo = definitiva para o arquivo (pulada); horário comercial = pulada, tenta de novo fora
+    dele; parada do agente = sem resultado."""
+    if why == "prazo":
+        return {"r": "pulada", "via": via, "fim": True, "msg": "prazo da leitura completa esgotado"}
+    if why == "comercial":
+        return {"r": "pulada", "via": via, "fim": False, "msg": "interrompida: começou o horário comercial"}
+    return {"r": "parado", "via": via, "fim": False}
+
+
+def backup_full_check(path, exe, deadline, stop, abort=None, rate=BACKUP_FULL_RATE, script=None):
+    """§3.3 item 3 de um arquivo custom: pg_restore -f /dev/null (Windows -f NUL) e, se o pg_restore não servir
+    (ausente, sem acesso, sem memória, versão), a reserva em Python num filho com os mesmos limites. Defeito só com
+    prova: rc do pg_restore com mensagem de arquivo quebrado (BACKUP_FULL_BAD_RE) ou a reserva achando o defeito.
+    {r: ok|falhou|pulada|nv|parado, via?, msg?, fim (resultado definitivo para este arquivo)}."""
+    secs = max(1, int(deadline - time.time()))
+    if exe:
+        r = backup_full_child([exe, "-f", "NUL" if IS_WINDOWS else "/dev/null", "--", path], deadline, stop, abort,
+                              rate, cpu=secs, cwd=os.path.dirname(exe) or None)
+        if r.get("why") and r["why"] != "nv":
+            return backup_full_why(r["why"], "pg_restore")
+        if not r.get("why") and r["rc"] == 0:
+            return {"r": "ok", "via": "pg_restore", "fim": True}
+        if not r.get("why") and BACKUP_FULL_BAD_RE.search(r["err"] or ""):
+            return {"r": "falhou", "via": "pg_restore", "fim": True,
+                    "msg": "pg_restore não conseguiu ler o arquivo inteiro"}
+    argv = [sys.executable, "-I", script or os.path.abspath(__file__), "--conferir-dump", path, "--prazo", str(secs)]
+    if rate:
+        argv += ["--ritmo", str(int(rate))]
+    r = backup_full_child(argv, deadline, stop, abort, None, cpu=secs, cwd=None if IS_WINDOWS else "/")
+    if r.get("why"):
+        return backup_full_why(r["why"], "python") if r["why"] != "nv" else {"r": "nv", "fim": True, "msg": r["msg"]}
+    res = None
+    for ln in reversed((r["out"] or "").splitlines()):
+        with contextlib.suppress(ValueError):
+            res = json.loads(ln)
+            break
+    res = res if isinstance(res, dict) else {}
+    if r["rc"] == 0 and res.get("code") == "ok":
+        return {"r": "ok", "via": "python", "fim": True}
+    if r["rc"] == 1 and res.get("code") == "falhou":
+        return {"r": "falhou", "via": "python", "fim": True, "msg": clip(str(res.get("msg") or ""), 200)}
+    msg = str(res.get("msg") or "leitura em Python não concluiu (rc %s)" % r["rc"])
+    if "prazo" in msg:
+        return backup_full_why("prazo", "python")
+    return {"r": "nv", "via": "python", "fim": True, "msg": clip(msg, 200)}
+
+
+class BackupKeeper:
+    """Thread 'backup' (2.37, E1 de docs/MONITOR_BACKUP.md): descobre e publica, SEM nível, como o backup do banco
+    afv é feito neste servidor. Liga sozinha com Firebase + sync.db_access + sync.backup_check + agent_config
+    backup.enabled (padrões true). A cada BACKUP_TICK (e no aviso signals/{sid}/backup_at): papel (§1, com histerese
+    de BACKUP_HYST ciclos), agenda (admin.agenda*/tarefa_remota/agenda_log_exec/exec_tarefa_remota/parm_sist, conexão
+    própria BACKUP_APP em READ ONLY, aberta e fechada por ciclo, uma transação curta por consulta) e arquivos (só
+    lstat na pasta do dump; scripts e logs lidos sem seguir link). Nada é escrito no banco nem nos arquivos do
+    cliente. Segredos dos scripts (putty -pw, PGPASSWORD) nunca saem do agente: só sha256 e senha_no_texto.
+    Estado em SYNC_DIR/backup.json; backup_status/{sid} quando muda e a cada BACKUP_RESEND."""
+
+    def __init__(self, cloud, db, acfg=None, out=None):
+        self.cloud, self.live, self.ident, self.db, self.acfg, self.out = cloud, cloud.live, cloud.ident, db, acfg, out
+        self.sid = self.ident.install_id
+        self.path = os.path.join(cloud.dir, BACKUP_FILE)
+        backup_hmac_load(cloud.dir)               # chave do HMAC publicado (bat_sha256/script.sha256)
+        self.stop_ev, self.wake_ev = threading.Event(), threading.Event()
+        self.thread = self.pg = None
+        self.st = self.load()
+        self.fails, self.retry_at = 0, 0.0
+        self.disc, self.disc_key, self.disc_at = None, None, 0.0
+        self.sent, self.sent_at = None, 0.0
+        self.send_fail_said = False
+        self.queues = None                # QueueReader (pg_dump visto na amostra de conexões, §2.4)
+        self.force_verify = False         # aviso da central: verificar o ciclo agora
+        v = self.st["verif"]
+        self.level = v.get("lv") if self.st["papel"] not in ("", "sem_banco") and v.get("lv") in (0, 1, 2) else None
+        self.verdict = None               # {at, lv, message, metrics, codigo}: o que o status/evento da janela usa
+        self.st_running = False           # c2_backup_status.txt em 'executando' (o ciclo ainda não terminou)
+        self.biz = None                   # E3: () -> (início, fim) do horário comercial do agente (BIZ_HOURS)
+        self.full_todo = []               # E3: [(caminho, arquivo)] do ciclo verificado ainda sem leitura completa
+        self.full_io_said = False
+        self.fixer = BackupFixer(self)    # E5: plano de correção + ordens c2-backup-fix-v1
+
+    # ---- estado ----
+    def load(self):
+        d = read_json(self.path)
+        d = d if isinstance(d, dict) else {}
+        st = {"papel": d.get("papel") if d.get("papel") in BACKUP_ROLES else "",
+              "cand": d.get("cand") if d.get("cand") in BACKUP_ROLES else "",
+              "cand_n": d.get("cand_n") if is_int(d.get("cand_n")) else 0,
+              "hist": [h for h in d.get("hist") or [] if isinstance(h, dict)][-BACKUP_HIST:],
+              "ultimo": d.get("ultimo") if isinstance(d.get("ultimo"), dict) else None,
+              "enviado_at": d.get("enviado_at") if is_num(d.get("enviado_at")) else 0,
+              # E2: última verificação do ciclo (chave, quando, nível, frase, achados) e integridade por arquivo
+              "verif": d.get("verif") if isinstance(d.get("verif"), dict) else {},
+              "integ": {k: v for k, v in (d.get("integ") or {}).items() if isinstance(v, dict)}
+              if isinstance(d.get("integ"), dict) else {},
+              # E3: leitura completa por arquivo (chave nome|mtime|bytes), última OK, última de arquivo grande
+              # (semanal) e desde quando o agente faz leitura completa (base do leitura_pendente)
+              "full": {k: v for k, v in (d.get("full") or {}).items() if isinstance(v, dict)}
+              if isinstance(d.get("full"), dict) else {},
+              "full_ok_at": d.get("full_ok_at") if is_int(d.get("full_ok_at")) else 0,
+              "full_big_at": d.get("full_big_at") if is_int(d.get("full_big_at")) else 0,
+              "full_since": d.get("full_since") if is_int(d.get("full_since")) else int(time.time() * 1000)}
+        return st
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            write_private(self.path, json.dumps(self.st, separators=(",", ":"), ensure_ascii=False))
+        except OSError:
+            pass
+
+    def say(self, s):
+        if self.out:
+            self.out(backup_mask(s))
+
+    # ---- ciclo de vida ----
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="backup", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.wake_ev.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(5)
+        self.close_pg()
+
+    def wake(self):
+        """Aviso da central (signals/{sid}/backup_at): verificar agora, com nova descoberta e verificação do ciclo."""
+        self.disc_at, self.retry_at = 0.0, 0.0
+        self.force_verify = True
+        self.fixer.wake()                                 # E5: o mesmo aviso traz as ordens de correção
+        self.wake_ev.set()
+
+    def cfg_changed(self):
+        """agent_config backup.fix mudou: republica o backup_status (correcao.ligada) no próximo ciclo, sem verificação."""
+        self.disc_at, self.retry_at = 0.0, 0.0
+        self.wake_ev.set()
+
+    def take(self):
+        """Nível do backup para a linha DATA (bkp_lv): o da última verificação do ciclo; None = sem nível (sem_banco,
+        desligado ou ainda sem verificação). Vale o dia inteiro: só muda numa verificação."""
+        return {"lv": self.level}
+
+    def close_pg(self):
+        if self.pg is not None:
+            self.pg.close()
+            self.pg = None
+
+    def loop(self):
+        while not self.stop_ev.is_set():
+            try:
+                wait = self.step()
+            except Exception as e:                        # nunca derruba a thread
+                self.close_pg()
+                self.publish(self.base_doc(self.st["papel"] or "sem_banco", error=("interno", "erro interno: %s"
+                                                                                  % type(e).__name__)))
+                wait = self.fail(time.time())
+            self.wake_ev.wait(max(0.05, wait))
+            self.wake_ev.clear()
+
+    def fail(self, now):
+        self.fails += 1
+        self.retry_at = now + min(BACKUP_BACKOFF[1], BACKUP_BACKOFF[0] * 2 ** (self.fails - 1))
+        return self.retry_at - now
+
+    def enabled(self):
+        return self.acfg.get("backup", "enabled", BACKUP_ON) is True if self.acfg is not None else BACKUP_ON
+
+    def fix_on(self):
+        """agent_config backup.fix (assinado; recusado/ausente = BACKUP_FIX_ON, desligado): 2.37 sai só vigiando."""
+        return self.acfg.get("backup", "fix", BACKUP_FIX_ON) is True if self.acfg is not None else BACKUP_FIX_ON
+
+    def acfg_get(self, key):
+        v = self.acfg.get("backup", key) if self.acfg is not None else None
+        return v if v not in (None, "") else None
+
+    def step(self, now=None):
+        """Um ciclo. Devolve os s até o próximo."""
+        now = time.time() if now is None else now
+        cfg = self.ident.sync_cfg()
+        if not (cfg["backup_check"] and cfg["db_access"]):
+            self.close_pg()
+            self.level = None
+            self.publish(self.base_doc("sem_banco", motivo="verificação do backup desligada neste servidor (sync.%s)"
+                                       % ("backup_check" if not cfg["backup_check"] else "db_access"),
+                                       error=("desligado", "desligado neste servidor")))
+            return BACKUP_TICK
+        if not self.enabled():
+            self.level = None
+            self.publish(self.base_doc("sem_banco", motivo="verificação do backup desligada pela central "
+                                       "(agent_config backup.enabled)", error=("desligado", "desligado pela central")))
+            return BACKUP_TICK
+        c = self.db.cfg
+        if c is None:                                     # o DbAgent ainda não leu db_config/{sid}
+            return BACKUP_WAIT
+        if self.fixer.due(now):                           # E5: ordens de correção (aviso backup_at ou 1 h)
+            try:
+                if self.fixer.poll(now):
+                    return 1.0                            # backup_status com o resultado e o plano novo já
+            except DbError as e:
+                self.close_pg()
+                self.say("Backup: leitura para a ordem de correção falhou (%s)" % e)
+        if now < self.retry_at:
+            return self.retry_at - now
+        try:
+            doc = self.cycle(c, now)
+        except DbError as e:
+            self.close_pg()
+            code = SysEvents.db_code(e)
+            code = code if code in BACKUP_ERR else ("sql" if code in ("sem_tabela",) else "interno")
+            self.publish(self.base_doc(self.st["papel"] or "sem_banco", error=(code, str(e))))
+            return self.fail(now)
+        self.fails = 0
+        if not self.publish(doc):
+            return BACKUP_SEND_RETRY
+        if self.full_todo:                                # E3: depois da verificação do ciclo, fora do horário comercial
+            changed, wait = self.full_reads()
+            if changed:
+                self.force_verify = True                  # nível, frase e arquivos com o resultado (já, sem esperar)
+                return 1.0
+            if wait:
+                return min(BACKUP_TICK, wait)
+        return BACKUP_TICK
+
+    # ---- papel (§1) ----
+    def role(self, cand):
+        st = self.st
+        if not st["papel"]:
+            st["papel"], st["cand"], st["cand_n"] = cand, "", 0
+            self.say("Backup: papel deste agente = %s." % cand)
+            self.save()
+            return cand
+        if cand == st["papel"]:
+            st["cand"], st["cand_n"] = "", 0
+        elif cand == st["cand"]:
+            st["cand_n"] += 1
+        else:
+            st["cand"], st["cand_n"] = cand, 1
+        if st["cand_n"] >= BACKUP_HYST:
+            self.say("Backup: papel deste agente mudou de %s para %s (%d ciclos seguidos)."
+                     % (st["papel"], cand, st["cand_n"]))
+            st["papel"], st["cand"], st["cand_n"] = cand, "", 0
+            self.disc_at = 0.0
+        self.save()
+        return st["papel"]
+
+    # ---- Postgres (só leitura) ----
+    def q(self, c, sql, params=(), optional=False):
+        """Uma consulta numa transação READ ONLY curta (statement/lock_timeout locais). optional: tabela ausente ou
+        erro de SQL = None (as outras leituras seguem); conexão caída = DbError sempre."""
+        if self.pg is None:
+            self.pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
+                             c.get("password") or "", c.get("sslmode"), timeout=10, app=BACKUP_APP)
+        pg = self.pg
+        try:
+            pg.sock.settimeout(BACKUP_STMT_MS / 1000.0 + 5)
+            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d%s"
+                      % (BACKUP_STMT_MS, BACKUP_LOCK_MS, SQL_RO_SNAPSHOT))
+            rows = pg.query(sql, list(params), 600, DB_MAX_MSG)[2]
+            pg.simple("ROLLBACK")
+        except DbError as e:
+            if e.broken:
+                self.close_pg()
+                raise
+            with contextlib.suppress(DbError):
+                pg.simple("ROLLBACK")
+            if optional:
+                return None
+            raise
+        except OSError as e:
+            self.close_pg()
+            raise DbError("conexao", "conexão com o PostgreSQL caiu (%s)" % (e.strerror or e), broken=True)
+        return rows
+
+    def read_db(self, c, local):
+        """Leituras do ciclo: relógio, papel candidato e agenda. Devolve (cand, motivo, db)."""
+        clock = self.q(c, BACKUP_Q_CLOCK)[0]
+        db = {"now": int(clock[0]), "tz": clock[1] or "", "vnum": int(clock[2] or 0),
+              "wall": (clock[3] or "") if len(clock) > 3 else ""}
+        if local:
+            cand, motivo = "banco", ""
+        elif IS_WINDOWS:
+            cand = "copia" if self.q(c, BACKUP_Q_PEER, optional=True) else "copia_agenda"
+            motivo = ""
+        else:
+            cand, motivo = "sem_banco", "o PostgreSQL deste servidor não é local (banco remoto num Linux)"
+        if cand == "sem_banco":
+            return cand, motivo, db
+        db["tarefas"] = {r[0]: (r[1] or "", backup_int(r[2])) for r in self.q(c, BACKUP_Q_TAREFAS)}
+        db["agendas"] = self.q(c, BACKUP_Q_AGENDAS)
+        db["parms"] = {r[0]: r[1] or "" for r in (self.q(c, BACKUP_Q_PARMS, optional=True) or [])}
+        ag = self.pick_agenda(db)
+        db["agenda"] = ag
+        if ag is not None:
+            rows = self.q(c, BACKUP_Q_LOG, [ag["cod"]])
+            db["log"] = [(int(r[0]), int(r[1]) if r[1] else None) for r in rows]
+            db["log_hm"] = {int(r[0]): r[2] or "" for r in rows if len(r) > 2}
+            ex = self.q(c, BACKUP_Q_EXEC, [ag["tarefa"]], optional=True)
+            db["exec"] = int(ex[0][0]) if ex else None
+            if db["exec"]:                                # E5: exec_travada (carimbo e idade de cada linha)
+                db["exec_rows"] = [(r[0], r[1], int(r[2])) for r in self.q(c, BACKUP_Q_EXEC_ROWS, [ag["tarefa"]],
+                                                                          optional=True) or [] if r[2]]
+        elif any(BACKUP_BAT_HINT.search(b) for b, _ in db["tarefas"].values()):
+            db["sem_passo"] = self.q(c, BACKUP_Q_SEM_PASSO, optional=True) or []   # E5: agenda que perdeu o passo
+        mt = self.q(c, BACKUP_Q_MANUT, optional=True)
+        db["manut"] = (mt[0][0] in ("true", "t")) if mt else None
+        return cand, motivo, db
+
+    def pick_agenda(self, db):
+        """Agenda de backup: a do ajuste (agent_config backup.agenda_cod) ou a 1ª não pausada com TAREFAREMOTA de um
+        tarefa_remota.bat de backup (pg_dump/backup.bat/backup.sh/putty/plink)."""
+        want = self.acfg_get("agenda_cod")
+        cands = []
+        for r in db["agendas"]:
+            cod, nome, hora, dia, hini, hfim, pausa, tipo, seq, params = r
+            tcod = (params or "").split(" ")[0]
+            bat, tout = db["tarefas"].get(tcod, ("", None))
+            if want is not None and str(want) != cod:
+                continue
+            if want is None and not BACKUP_BAT_HINT.search(bat):
+                continue
+            try:
+                cands.append({"cod": cod, "nome": nome, "hora": hora or "", "dia": int(dia) if dia else -1,
+                              "hora_ini": hini or "", "hora_fim": hfim or "", "pausa": pausa == "S",
+                              "tipo": tipo, "tarefa": tcod, "params": params, "bat": bat, "timeout": tout})
+            except ValueError:
+                continue
+        cands.sort(key=lambda a: (a["pausa"], int(a["cod"]) if a["cod"].isdigit() else 10 ** 9))
+        return cands[0] if cands else None
+
+    # ---- descoberta no disco ----
+    def discover(self, papel, db, now):
+        """Script e pasta do dump conforme o papel e a forma do tarefa_remota.bat (cache de BACKUP_DISCOVER_EVERY)."""
+        ag = db.get("agenda")
+        bat = backup_bat_info(ag["bat"]) if ag else None
+        dir_afv = (db.get("parms") or {}).get("DIR_AFV_LOCAL", "")
+        key = (papel, bat["sha256"] if bat else "", dir_afv, self.acfg_get("dir_dump"), self.acfg_get("script"),
+               self.acfg_get("copia_dir"))
+        if self.disc is not None and key == self.disc_key and now < self.disc_at:
+            return self.disc
+        d = {"bat": bat, "script": None, "script_path": "", "dir": "", "dir_afv": dir_afv}
+        manual = self.acfg_get("script")
+        win = IS_WINDOWS
+        if manual:
+            d["script_path"] = manual
+        elif win and papel == "banco" and bat and bat["call"]:
+            d["script_path"] = backup_win_path(bat["call"], dir_afv)
+        elif win and papel in ("copia", "copia_agenda") and bat and bat["m"]:
+            d["script_path"] = self.find_m(bat["m"], dir_afv)
+        elif not win and papel == "banco":
+            for p in (os.path.join(BACKUP_HOME, "c2_backup", "backup.sh"), os.path.join(BACKUP_HOME, "backup.sh")):
+                if os.path.lexists(p):
+                    d["script_path"] = p
+                    break
+        if d["script_path"]:
+            text = backup_read(d["script_path"])
+            d["script"] = backup_script_info(text, d["script_path"]) if text is not None else None
+            d["script_ok"] = text is not None
+        d["dir"] = self.find_dir(papel, d, bat, dir_afv)
+        if not win and papel == "banco":                   # E4/M-2: umask do backup.sh pelo Samba que lê a pasta
+            d["smb"] = backup_smb_acesso(d["dir"], bat["xcopy_src"] if bat else "")
+        self.disc,self.disc_key, self.disc_at = d, key, now + BACKUP_DISCOVER_EVERY
+        return d
+
+    @staticmethod
+    def find_m(m, dir_afv):
+        p = backup_win_path(m, dir_afv)
+        if p and os.path.isabs(p):
+            return p
+        for sub in (("aplicativos", "temp"), ("aplicativos",), ()):
+            if not dir_afv:
+                break
+            q = backup_win_path("\\".join((dir_afv.rstrip("\\/"),) + sub + (m.strip('"'),)), dir_afv)
+            if q and os.path.lexists(q):
+                return q
+        return p
+
+    def find_dir(self, papel, d, bat, dir_afv):
+        over = self.acfg_get("copia_dir" if papel in ("copia", "copia_agenda") else "dir_dump")
+        if over:
+            return over
+        sc = d["script"] or {}
+        if IS_WINDOWS:
+            if papel == "banco":
+                return (backup_win_path(sc.get("dir_dump"), dir_afv) if sc.get("dir_dump") else "") or \
+                    backup_win_path("<DIR_AFV>\\Bases\\E1\\dump", dir_afv)
+            if bat and bat["xcopy_dst"]:
+                p = backup_win_path(bat["xcopy_dst"], dir_afv)
+                if p:
+                    return p
+            return backup_win_path("<DIR_AFV>\\bases\\e1\\dump", dir_afv)
+        cands = []
+        if sc.get("dir_dump"):
+            cands.append(sc["dir_dump"])
+        smb = backup_smb_path(bat["xcopy_src"]) if bat and bat["xcopy_src"] else None
+        if smb:
+            cands.append(smb)
+        cands += list(BACKUP_LINUX_DIRS)
+        first = ""
+        for p in cands:
+            s = backup_scan(p)
+            if s is None:
+                continue
+            first = first or p
+            if s["dumps"]:
+                return p
+        return first or (cands[0] if cands else "")
+
+    # ---- um ciclo ----
+    def cycle(self, c, now):
+        local = backup_db_local(c)
+        try:
+            cand, motivo, db = self.read_db(c, local)
+        finally:
+            self.close_pg()
+        papel = self.role(cand)
+        if papel == "sem_banco":
+            self.level = None
+            return self.base_doc(papel, motivo=motivo or "o PostgreSQL deste servidor não é local")
+        if papel != cand:
+            motivo = "papel calculado agora: %s (troca depois de %d ciclos seguidos)" % (cand, BACKUP_HYST)
+        if papel in ("copia", "copia_agenda") and not IS_WINDOWS:
+            self.level = None
+            return self.base_doc(papel, motivo=motivo)
+        d = self.discover(papel, db, now)
+        return self.build(papel, motivo, db, d, now)
+
+    def build(self, papel, motivo, db, d, now):
+        doc = self.base_doc(papel, motivo=motivo)
+        ach = []
+        agenda_role = papel in ("banco", "copia_agenda")
+        files_role = papel == "banco" or IS_WINDOWS
+        ag, bat = db.get("agenda"), d["bat"]
+        offset = db["now"] - int(now * 1000)              # relógio do banco - relógio local (ms)
+        ex = None
+        if ag is None:
+            doc["error"] = {"code": "sem_agenda", "message": "nenhuma agenda com tarefa remota de backup encontrada"}
+            orf = [k for k, (b, _) in sorted(db.get("tarefas", {}).items()) if BACKUP_BAT_HINT.search(b)]
+            if orf and agenda_role:
+                ach.append(("agenda", "tarefa remota de backup (cod %s) sem agenda que a execute" % orf[0]))
+        else:
+            doc["agenda"] = self.agenda_doc(ag, bat)
+            ex = self.exec_info(ag, db, now)
+            if ex:
+                doc["execucao"] = ex["doc"]
+            if agenda_role:
+                ach += self.agenda_findings(ag, bat, db, ex)
+        seen = self.pgdump_seen(now)
+        if seen:
+            doc.setdefault("execucao", {})["pg_dump_visto"] = seen
+        sc = d.get("script")
+        if sc is not None:
+            doc["script"] = self.script_doc(sc)
+            if sc["tipo"] != "c2_v1" and [x for x in sc["defeitos"] if x != "opcao_i"]:
+                ach.append(("script_legado", "script de backup com defeitos conhecidos: %s"
+                            % ", ".join(x for x in sc["defeitos"] if x != "opcao_i")))
+            if sc["tem_dash_i"] and db["vnum"] >= 90600:
+                ach.append(("opcao_invalida", "backup.bat usa pg_dump -i, opção que não existe a partir do "
+                            "PostgreSQL 9.6 (o servidor é %s): os dumps falham" % pg_vnum_text(db["vnum"])))
+        elif d.get("script_path") and IS_WINDOWS:
+            doc["script"] = {"caminho": backup_txt(d["script_path"], 260), "tipo": "desconhecido"}
+            ach.append(("sem_script", "script de backup não encontrado ou não é um arquivo comum"))
+        # E2: verificação do ciclo (§2.1) — 10 min depois do fim da execução de hoje ou no fim da janela; não ficou
+        # NORMAL = de novo a cada hora até 12:00 (relógio do banco); o aviso da central força
+        self.st_running = self.status_running(d.get("dir"), ex, offset) if files_role else False
+        key, due = self.verify_due(db, ag, ex, offset)
+        v = self.st["verif"]
+        nowms = int(now * 1000)
+        retry = (v.get("key") == key and (v.get("lv") or 0) >= 1 and nowms >= (v.get("at") or 0) + BACKUP_VERIFY_RETRY
+                 * 1000 and self.db_minute(db) < BACKUP_VERIFY_UNTIL)
+        verify = self.force_verify or retry or (v.get("key") != key and nowms >= due)
+        fp = None
+        if files_role:
+            fp = self.files_part(doc, papel, d, ex, offset, now, check=verify)
+            ach += fp["ach"]
+        if verify:
+            self.force_verify = False
+            ach += self.verify_findings(d, db, ag, ex, fp, key)
+            self.conclude(doc, ach, key, now, fp, ex)
+        self.apply(doc, ach, key, due, nowms, self.db_minute(db))
+        self.full_todo = self.full_plan(fp, nowms) if fp and self.st["verif"].get("key") == key else []
+        self.correcao(doc, papel, db, d)
+        return doc
+
+    def correcao(self, doc, papel, db, d):
+        """E5: plano de correção (backup_status.correcao.plano) + último resultado; valor recusado = achado."""
+        fx = self.fixer
+        try:
+            plan = fx.plan(papel, db, d, self.db.cfg or {}) if self.ident.sync_cfg()["backup_fix"] else None
+        except (OSError, BackupFixError) as e:
+            self.say("Backup: plano de correção não montado (%s)" % e)
+            plan = None
+        fx.plan_last = plan
+        cor = {"ligada": fx.enabled()}                    # false = plano só mostrado; ordem recusada (desligado)
+        pd = BackupFixer.doc_of(plan)
+        if pd:
+            cor["plano"] = pd
+        u = fx.ultimo_doc()
+        if u:
+            cor["ultimo"] = u
+        doc["correcao"] = cor
+        if plan and plan["ach"]:
+            achs = doc.setdefault("achados", {})
+            for a in plan["ach"]:
+                if len(achs) >= BACKUP_ACHADOS_MAX:
+                    break
+                achs[str(len(achs))] = {"codigo": a["codigo"], "nivel": a["nivel"], "texto": backup_txt(a["texto"],
+                                                                                                         300)}
+
+    def base_doc(self, papel, motivo="", error=None):
+        doc = {"proto": BACKUP_PROTO, "agent_version": VERSION, "papel": papel, "message": "",
+               "checked_at": int(time.time() * 1000)}
+        if motivo:
+            doc["motivo"] = backup_txt(motivo, 200)
+        if error:
+            doc["error"] = {"code": error[0], "message": backup_txt(error[1], 300)}
+            doc["message"] = backup_txt("Verificação do backup: %s" % error[1], 500)
+        elif motivo:
+            doc["message"] = backup_txt("Backup não verificado aqui: %s" % motivo, 500)
+        return doc
+
+    @staticmethod
+    def agenda_doc(ag, bat):
+        a = {"cod": int(ag["cod"]) if ag["cod"].isdigit() else 0, "nome": backup_txt(ag["nome"], 64),
+             "hora": ag["hora"] if backup_hm(ag["hora"]) is not None else "",
+             "janela": "%s-%s" % (ag["hora_ini"] if backup_hm(ag["hora_ini"]) is not None else "",
+                                  ag["hora_fim"] if backup_hm(ag["hora_fim"]) is not None else ""),
+             "dia": ag["dia"] if -1 <= ag["dia"] <= 6 else -1, "pausa": ag["pausa"],
+             "tarefa_remota": int(ag["tarefa"]) if ag["tarefa"].isdigit() else 0, "forma": bat["forma"],
+             "bat_sha256": bat["hmac"]}
+        if ag["timeout"] is not None and ag["timeout"] >= 0:
+            a["timeout"] = ag["timeout"]
+        if bat["defeitos"]:
+            a["defeitos"] = ",".join(bat["defeitos"])[:200]
+        return a
+
+    @staticmethod
+    def script_doc(sc):
+        s = {"caminho": backup_txt(sc["caminho"], 260), "tipo": sc["tipo"], "sha256": sc["hmac"],
+             "tem_dash_i": sc["tem_dash_i"], "senha_no_texto": sc["senha_no_texto"], "nomes": sc["nomes"],
+             "domingo_vazio": sc["domingo_vazio"]}
+        if sc["defeitos"]:
+            s["defeitos"] = ",".join(sc["defeitos"])[:200]
+        return s
+
+    def exec_info(self, ag, db, now):
+        """Execução do ciclo (a mais recente nas últimas 26 h pelo relógio do banco) e mediana dos 7 dias."""
+        log = db.get("log") or []
+        durs = [(f - i) // 1000 for i, f in log if f and f >= i]
+        cur = next(((i, f) for i, f in log if i >= db["now"] - BACKUP_CYCLE_S * 1000), None)
+        e = {"doc": {}, "cur": cur, "em_exec": bool(db.get("exec")),
+             "hm": (db.get("log_hm") or {}).get(cur[0], "") if cur else "",
+             "durs_prev": [(f - i) // 1000 for i, f in log if f and f >= i and (cur is None or i != cur[0])]}
+        if cur:
+            e["doc"]["inicio"] = cur[0]
+            if cur[1]:
+                e["doc"].update(fim=cur[1], dur_s=max(0, (cur[1] - cur[0]) // 1000))
+            else:
+                e["doc"]["em_execucao_desde"] = cur[0]
+            self.remember(cur, now)
+        med = backup_median(durs)
+        if med is not None:
+            e["doc"]["mediana_dur_s"] = med
+        if db.get("exec") is not None:
+            e["doc"]["em_execucao"] = bool(db["exec"])
+        if db.get("manut") is not None:
+            e["doc"]["manutencao_hoje"] = db["manut"]
+        return e
+
+    def remember(self, cur, now):
+        """Histórico local dos ciclos (35): o tamanho dos arquivos é preenchido pela parte dos arquivos."""
+        d = time.strftime("%Y%m%d", time.localtime(cur[0] / 1000.0))
+        h = next((x for x in self.st["hist"] if x.get("d") == d), None)
+        if h is None:
+            h = {"d": d}
+            self.st["hist"] = (self.st["hist"] + [h])[-BACKUP_HIST:]
+        h.update(inicio=cur[0], fim=cur[1], dur_s=(cur[1] - cur[0]) // 1000 if cur[1] else None)
+
+    def pgdump_seen(self, now):
+        """§2.4: 1ª e última vez que a amostra de conexões (thread filas) viu o pg_dump, se nas últimas 26 h."""
+        q = self.queues
+        seen = q.pgdump_seen() if q is not None and hasattr(q, "pgdump_seen") else None
+        if not seen or seen["fim"] < (now - BACKUP_CYCLE_S) * 1000:
+            return None
+        return {"ini": int(seen["ini"]), "fim": int(seen["fim"])}
+
+    @staticmethod
+    def agenda_findings(ag, bat, db, ex):
+        ach = []
+        if ag["pausa"]:
+            ach.append(("agenda", "agenda de backup %s (%s) está pausada" % (ag["cod"], ag["nome"])))
+        if ag["timeout"] is not None and ag["timeout"] < 3600:
+            ach.append(("script_legado", "tarefa_remota %s com timeout de %d s (mataria o backup no RemoteTasker)"
+                        % (ag["tarefa"], ag["timeout"])))
+        bd = [x for x in bat["defeitos"] if x not in ("xcopy_sem_h", "envio_http")]
+        if bd:
+            ach.append(("script_legado", "tarefa_remota %s com defeitos conhecidos: %s" % (ag["tarefa"], ", ".join(bd))))
+        if bat.get("envio_http"):                         # A-1: defeito próprio (entra no plano mesmo com backup bom)
+            ach.append(("envio_http", "tarefa_remota %s envia a cópia do banco por HTTP sem criptografia para "
+                        "c2tecnologia.dyndns.org (a correção remove o envio)" % ag["tarefa"]))
+        if bat["forma"] == "outro":                       # §6.3: forma não reconhecida = só alerta (ATENÇÃO)
+            ach.append(("forma_outro", "forma do tarefa_remota %s não reconhecida" % ag["tarefa"]))
+        cur = ex["cur"] if ex else None
+        win = (backup_hm(ag["hora_ini"]), backup_hm(ag["hora_fim"]))
+        if cur is None:
+            ach.append(("sem_execucao", "nenhuma execução da agenda %s nas últimas 26 h" % ag["cod"]))
+        else:
+            m = backup_hm(ex.get("hm") or "")                 # relógio do banco (mesmo da janela da agenda)
+            if m is None:
+                lt = time.localtime(cur[0] / 1000.0)
+                m = lt.tm_hour * 60 + lt.tm_min
+            if None not in win and win[0] != win[1] and not in_hours(m, win):
+                ach.append(("fora_do_horario", "execução começou às %02d:%02d, fora da janela %s-%s"
+                            % (m // 60, m % 60, ag["hora_ini"], ag["hora_fim"])))
+            span = ((win[1] - win[0]) % 1440 if None not in win and win[0] != win[1] else 360) + 60
+            if not cur[1] and db["now"] - cur[0] > span * 60000:
+                ach.append(("sem_fim", "execução iniciada em %s sem fim registrado" % backup_when(cur[0])))
+        return ach
+
+    # ---- E2: quando verificar ----
+    @staticmethod
+    def db_minute(db):
+        """Minuto do dia no relógio do banco (to_char do now()); sem ele, o relógio local."""
+        m = backup_hm((db.get("wall") or "")[9:])
+        if m is None:
+            lt = time.localtime(db["now"] / 1000.0)
+            m = lt.tm_hour * 60 + lt.tm_min
+        return m
+
+    @staticmethod
+    def db_date(db):
+        w = db.get("wall") or ""
+        return w[:8] if re.match(r"^[0-9]{8} ", w) else time.strftime("%Y%m%d", time.localtime(db["now"] / 1000.0))
+
+    @staticmethod
+    def status_running(path, ex, offset):
+        """c2_backup_status.txt do script C2 em 'executando' (gravado depois do início da execução do ciclo)."""
+        if not path:
+            return False
+        f = os.path.join(os.path.realpath(path), "c2_backup_status.txt")
+        try:
+            mt = int(os.lstat(f).st_mtime * 1000)
+        except OSError:
+            return False
+        cur = ex["cur"] if ex else None
+        if cur and mt < cur[0] - offset - 60000:
+            return False
+        return backup_status_txt(f).get("estado") == "executando"
+
+    def verify_due(self, db, ag, ex, offset):
+        """(chave do ciclo, ms locais a partir dos quais o ciclo é verificado). Com execução nas últimas 26 h: chave =
+        o início dela; vence no fim da janela que a contém ou 10 min depois do fim (o que vier primeiro; em execução
+        ou com o c2_backup_status.txt em 'executando', 1 h depois do fim da janela, quando o "sem fim" já vale). Sem execução: chave = o dia (banco) e vence
+        no fim da janela de hoje. Sem agenda: o dia, já."""
+        m_now, dbnow = self.db_minute(db), db["now"]
+        date = self.db_date(db)
+        if ag is None:
+            return "s" + date, dbnow - offset
+        hini, hfim, h = backup_hm(ag["hora_ini"]), backup_hm(ag["hora_fim"]), backup_hm(ag["hora"])
+        if hfim is None or hfim == hini:
+            hfim = ((hini if hini is not None else (h or 0)) + BACKUP_WIN_DEFAULT) % 1440
+        cur = ex["cur"] if ex else None
+        if cur is None:
+            return "j" + date, dbnow + (hfim - m_now) * 60000 - offset
+        m_ini = backup_hm(ex.get("hm") or "")
+        if m_ini is None:
+            m_ini = (m_now - (dbnow - cur[0]) // 60000) % 1440
+        due = cur[0] + ((hfim - m_ini) % 1440 or 1440) * 60000
+        if cur[1] and not ex["em_exec"] and not self.st_running:
+            due = min(due, cur[1] + BACKUP_VERIFY_AFTER * 1000)
+        else:
+            due += 61 * 60000                             # ainda executando: o "sem fim" vale 1 h depois da janela
+        return "c%d" % cur[0], due - offset
+
+    # ---- arquivos ----
+    def files_part(self, doc, papel, d, ex, offset, now, check=False):
+        """Pasta do dump (stat), curl.log e c2_backup_status.txt; com check, a integridade (§3.3) dos arquivos ainda
+        não conferidos. Devolve {ach, cyc, dumps, dir} (achados de arquivo e o ciclo, para a verificação)."""
+        out = {"ach": [], "cyc": [], "dumps": [], "dir": "", "status": {}, "gone": []}
+        ach = out["ach"]
+        path = d["dir"]
+        if not path:
+            ach.append(("sem_pasta", "pasta do dump não identificada (DIR_AFV_LOCAL vazio?)"))
+            return out
+        real = os.path.realpath(path)
+        s = backup_scan(real)
+        if s is None:
+            ach.append(("sem_pasta", "pasta do dump não encontrada: %s" % path))
+            return out
+        out["dir"] = real
+        dumps = sorted(s["dumps"], key=lambda x: -x["mtime"])
+        nowms = int(now * 1000)
+        cur = ex["cur"] if ex else None
+        start = (cur[0] - offset - 60000) if cur else nowms - BACKUP_CYCLE_S * 1000   # 1 min de folga
+        cyc = [x for x in dumps if x["mtime"] >= start]
+        out["cyc"], out["dumps"] = cyc, dumps
+        if s["status"]:
+            out["status"] = backup_status_txt(s["status"][0])
+        # E5 (forma B depois da correção): o Windows apaga aqui o que conferiu na cópia (tamanho + SHA-256 do status).
+        # Arquivo listado no status do ciclo com rc 0 e SHA-256, ausente da pasta = "copiado e apagado", não sem_dump.
+        gone = out["gone"]
+        if (papel == "banco" and not IS_WINDOWS and s["status"] and out["status"].get("estado") == "concluido"
+                and s["status"][1] >= start):
+            names = {x["nome"] for x in dumps}
+            for nome, rc, nbytes, sha in backup_status_arquivos(s["status"][0]):
+                m = BACKUP_DAY_RE.match(nome)
+                if rc == 0 and sha and nome not in names:
+                    gone.append({"nome": nome, "bytes": nbytes, "sha": sha,
+                                 "tipo": m.group("tipo").lower() if m and m.group("dia") else "texto"})
+        if check:
+            self.check_files(real, dumps[:BACKUP_FILES_MAX] + [x for x in cyc if x not in dumps[:BACKUP_FILES_MAX]])
+        integ = lambda x: self.integ_of(x)["r"] if self.integ_of(x) else ""
+        pairs = {}
+        for x in dumps:
+            if (x["tipo"] in ("schema", "dados") and x["regular"] and x["bytes"] > 0 and integ(x) not in BACKUP_INT_BAD
+                    and (self.full_of(x) or {}).get("r") != "falhou"):
+                pairs.setdefault(x["dia"], set()).add(x["tipo"])
+        valid = sum(1 for v in pairs.values() if v == {"schema", "dados"})
+        hidden = sum(1 for x in dumps if x["oculto"])
+        old = sum(1 for x in dumps if nowms - x["mtime"] > BACKUP_OLD_S * 1000)
+        p = {"caminho": backup_txt(real, 260), "copias_validas": valid, "ocultos_legados": hidden, "antigos": old,
+             "desconhecidos": s["desconhecidos"], "nao_regulares": s["nao_regulares"]}
+        if gone:
+            p["apagados_conferidos"] = len(gone)
+        if s["desconhecidos"]:
+            p["desconhecidos_mtime"] = s["desconhecidos_mtime"]
+            if s["desconhecidos_mtime"] >= BACKUP_I1_FROM:   # Sentinela I-1: nunca toca no arquivo, só conta
+                ach.append(("desconhecidos", "%d arquivo(s) de tipo desconhecido na pasta do dump, o mais recente de "
+                            "%s" % (s["desconhecidos"], backup_when(s["desconhecidos_mtime"]))))
+        if s["livre"] is not None:
+            # arredondado (BACKUP_FREE_STEP): o livre muda a todo instante e cada mudança regravaria backup_status
+            p["livre_bytes"], p["usado_pct"] = int(s["livre"]) // BACKUP_FREE_STEP * BACKUP_FREE_STEP, s["usado_pct"]
+        if s["curl"]:
+            # campo: Cobata/MIB/Realvec/PCAtacadista redirecionam o curl com '>' (o erro não chega ao curl.log): o
+            # curl nunca passa de ATENÇÃO e a ausência do curl.log não é achado
+            p["curl_at"] = s["curl"][1]
+            tail = backup_read(s["curl"][0], BACKUP_TAIL, tail=True) or ""
+            p["curl_sem_zip"] = bool(re.search(r"(?i)couldn'?t open file|failed to open|can't open", tail))
+            if p["curl_sem_zip"]:
+                ach.append(("curl_sem_zip", "curl.log: o zip do backup C2 não existia no envio (%s)"
+                            % backup_when(s["curl"][1])))
+        doc["pasta"] = p
+        med = self.size_median()
+        arqs = {}
+        for i, x in enumerate(dumps[:BACKUP_FILES_MAX]):
+            r = self.integ_of(x)
+            a = {"nome": backup_txt(x["nome"], 64), "bytes": x["bytes"], "mtime": x["mtime"],
+                 "integridade": "vazio" if x["regular"] and x["bytes"] == 0 else (r["r"] if r else "nao_verificado")}
+            lc, lat = self.full_view(x, nowms)
+            if lc:
+                a["leitura_completa"] = lc
+            if lat:
+                a["leitura_at"] = lat
+            if x["tipo"] == "dados" and med is not None and x in cyc:
+                a["mediana_bytes"] = med
+            arqs[str(i)] = a
+        if arqs:
+            doc["arquivos"] = arqs
+        bad = [x["nome"] for x in dumps if not x["regular"]]
+        if bad:
+            ach.append(("nao_regular", "%d arquivo(s) de dump que não são arquivos comuns (link?) não verificados: %s"
+                        % (len(bad), ", ".join(bad[:3]))))
+        running = bool(cur and not cur[1]) or bool(ex and ex["em_exec"]) or self.st_running
+        if not running and not any(x["tipo"] == "dados" for x in cyc + gone):
+            ach.append(("sem_dump", ("nenhum dump de dados novo na pasta depois do início da execução %s"
+                                     % backup_when(cur[0])) if cur else "nenhum dump de dados nas últimas 26 h"))
+        empty = [x["nome"] for x in cyc + [dict(g, regular=True) for g in gone] if x["regular"] and (x["bytes"] == 0 or (
+            x["tipo"] == "schema" and x["bytes"] < BACKUP_MIN_SCHEMA) or (x["tipo"] == "dados" and x["bytes"] <
+                                                                        BACKUP_MIN_DADOS))]
+        if empty:
+            ach.append(("vazio", "dump vazio ou pequeno demais no ciclo (schema < 64 KB, dados < 1 MB): %s"
+                        % ", ".join(empty[:4])))
+        if hidden:
+            ach.append(("script_legado", "%d dump(s) oculto(s) do defeito do domingo (.schema/.dados.backup)" % hidden))
+        if valid < 3 and not gone:                        # forma B: as cópias ficam no Windows (o agente de lá confere)
+            ach.append(("copias", "só %d cópia(s) válida(s) (schema + dados) na pasta" % valid))
+        last = sum(x["bytes"] for x in cyc if x["regular"] and x["tipo"] in ("schema", "dados"))
+        if s["livre"] is not None and (s["usado_pct"] > 90 or (last and s["livre"] < 1.5 * last)):
+            ach.append(("espaco", "pouco espaço na pasta do dump: %s livres (%s%% usado)"
+                        % (backup_size(s["livre"]), s["usado_pct"])))
+        if cur:
+            h = next((x for x in self.st["hist"] if x.get("inicio") == cur[0]), None)
+            if h is not None:
+                h["dados"] = sum(x["bytes"] for x in cyc if x["tipo"] == "dados" and x["regular"]) + sum(
+                    g["bytes"] for g in gone if g["tipo"] == "dados")
+                h["schema"] = sum(x["bytes"] for x in cyc if x["tipo"] == "schema" and x["regular"]) + sum(
+                    g["bytes"] for g in gone if g["tipo"] == "schema")
+                self.save()
+        if papel in ("copia", "copia_agenda"):
+            newest = next((x for x in dumps if x["tipo"] == "dados"), None)
+            cp = {"caminho": backup_txt(real, 260)}
+            if newest:
+                cp["atraso_s"] = max(0, (nowms - newest["mtime"]) // 1000)
+                if cp["atraso_s"] > BACKUP_CYCLE_S:
+                    ach.append(("copia_atrasada", "cópia no Windows mais recente é de %s" % backup_when(newest["mtime"])))
+            if s["status"]:
+                cp["ultimo_status_at"] = s["status"][1]
+                est = out["status"].get("estado", "")
+                if re.match(r"^[a-z_]{1,16}$", est):
+                    cp["estado"] = est
+            doc["copia"] = cp
+        if out["status"].get("estado") == "falhou":
+            ach.append(("script_falhou", "c2_backup_status.txt com estado=falhou (%s)" % backup_when(s["status"][1])))
+        return out
+
+    # ---- E2: integridade (§3.3 itens 1, 2 e 4) ----
+    @staticmethod
+    def integ_key(x):
+        return "%s|%d|%d" % (x["nome"], x["mtime"], x["bytes"])
+
+    def integ_of(self, x):
+        return self.st["integ"].get(self.integ_key(x))
+
+    def check_files(self, folder, files):
+        """Confere cada arquivo ainda não conferido (chave nome|mtime|bytes: o mesmo arquivo nunca é relido). Custom:
+        índice + blocos em Python e pg_restore --list; texto: o final; zip: CRC de tudo + o final de cada membro."""
+        bin_dirs = None
+        for x in files:
+            k = self.integ_key(x)
+            if k in self.st["integ"] or self.stop_ev.is_set():
+                continue
+            path = os.path.join(folder, x["nome"])
+            if not x["regular"]:
+                r = {"code": "nao_verificado", "msg": "não é um arquivo comum (link?)"}
+            elif x["bytes"] == 0:
+                r = {"code": "vazio"}
+            elif x["tipo"] in ("schema", "dados"):
+                r = backup_toc(path)
+                if r["code"] == "ok":
+                    if bin_dirs is None:
+                        bin_dirs = self.restore_dirs()
+                    want = backup_pgver(r.get("dump_version"))
+                    exe = backup_pg_restore_find(bin_dirs, want) if want else None
+                    lr = backup_pg_restore_list(exe, path) if exe else {"code": "nao_verificado"}
+                    r["list"] = lr["code"]
+                    if lr["code"] == "list":
+                        r = {"code": "list", "msg": lr.get("msg", ""), "list": "list"}
+            elif x["tipo"] == "texto":
+                r = backup_text_ok(path)
+            else:
+                r = backup_zip_check(path, pacer=Pacer(BACKUP_RATE, self.stop_ev), stop=self.stop_ev)
+            if r["code"] == "nao_verificado" and r.get("msg") in ("interrompido",):
+                continue                                  # parada do agente: tenta de novo na próxima
+            if r["code"] not in ("ok", "vazio"):
+                self.say("Backup: %s: %s (%s)." % (x["nome"], r["code"], r.get("msg") or "-"))
+            ent = {"r": r["code"], "at": int(time.time() * 1000)}
+            if r.get("msg"):
+                ent["m"] = clip(r["msg"], 200)
+            if r.get("list"):
+                ent["l"] = r["list"]
+            self.st["integ"][k] = ent
+        if len(self.st["integ"]) > BACKUP_INTEG_KEEP:
+            keep = sorted(self.st["integ"].items(), key=lambda kv: -kv[1].get("at", 0))[:BACKUP_INTEG_KEEP]
+            self.st["integ"] = dict(keep)
+        self.save()
+
+    @staticmethod
+    def restore_dirs():
+        """Pastas onde procurar o pg_restore (§3.3 item 2; Sentinela ALTA-1 a): SÓ a do PostgreSQL em execução
+        (Linux: o postmaster; Windows: o serviço). Nunca o bin do script (gravável pela conta c2) nem o PATH."""
+        return [x for x in (backup_win_pg_bins() if IS_WINDOWS else backup_postmaster_bins()) if x]
+
+    # ---- E3: leitura completa (§3.3 item 3; P3 (a): diária até full_read_max_gb, semanal acima) ----
+    def full_of(self, x):
+        return self.st["full"].get(self.integ_key(x))
+
+    def full_max_gb(self):
+        v = self.acfg_get("full_read_max_gb")
+        return v if is_int(v) and 0 <= v <= 2000 else BACKUP_FULL_GB
+
+    def full_max_s(self):
+        v = self.acfg_get("full_read_max_s")
+        return v if is_int(v) and 600 <= v <= 21600 else BACKUP_FULL_S
+
+    def in_biz(self, now=None):
+        """Horário comercial do agente (BIZ_HOURS, hora local): a leitura completa nunca roda nele."""
+        rng = self.biz() if self.biz is not None else BACKUP_BIZ
+        return in_hours(time.localtime(time.time() if now is None else now).tm_hour, rng)
+
+    def full_big(self, x, nowms):
+        """Arquivo acima de full_read_max_gb ainda dentro da semana da última leitura de arquivo grande."""
+        gb = self.full_max_gb()
+        return (bool(gb) and x["bytes"] > gb * BACKUP_GB
+                and nowms - (self.st["full_big_at"] or 0) < BACKUP_FULL_WEEK * 1000)
+
+    def full_view(self, x, nowms):
+        """(leitura_completa, leitura_at) publicados de um arquivo. Custom: resultado guardado ou pendente/semanal;
+        zip: a conferência da E2 já lê tudo (CRC de cada membro); texto: sem leitura completa (só o final)."""
+        if x["tipo"] == "texto":
+            return None, None
+        if x["tipo"] == "zip":
+            r = self.integ_of(x) or {}
+            return {"ok": "ok", "zip": "falhou"}.get(r.get("r"), "pendente"), r.get("at") if r.get("r") in (
+                "ok", "zip") else None
+        ent = self.full_of(x)
+        if ent and (ent.get("fim") or ent.get("r") == "pulada"):
+            return BACKUP_FULL_CODES.get(ent.get("r"), "pendente"), ent.get("at")
+        if x["regular"] and self.full_big(x, nowms):
+            return "semanal", None
+        return "pendente", None
+
+    def full_plan(self, fp, nowms):
+        """Arquivos custom do ciclo já verificado (índice + blocos OK na E2) que ainda pedem a leitura completa, os
+        menores primeiro. full_read_max_gb = 0 = nunca."""
+        if not self.full_max_gb() or not fp.get("dir"):
+            return []
+        todo = []
+        for x in sorted(fp.get("cyc") or [], key=lambda y: y["bytes"]):
+            if x["tipo"] not in ("schema", "dados") or not x["regular"] or x["bytes"] <= 0:
+                continue
+            if (self.integ_of(x) or {}).get("r") != "ok" or (self.full_of(x) or {}).get("fim"):
+                continue
+            if not self.full_big(x, nowms):
+                todo.append((os.path.join(fp["dir"], x["nome"]), x))
+        return todo
+
+    def full_pending(self, dumps, nowms):
+        """ATENÇÃO leitura_pendente: há dump custom na pasta e nenhuma leitura completa OK há mais de 8 dias (base: a
+        última OK ou a partida da E3 neste agente). full_read_max_gb = 0 (desligada pela central) = sem achado."""
+        if not self.full_max_gb() or not any(x["tipo"] in ("schema", "dados") and x["regular"] for x in dumps):
+            return ""
+        base = max(self.st["full_ok_at"] or 0, self.st["full_since"] or 0)
+        if nowms - base <= BACKUP_FULL_PEND * 1000:
+            return ""
+        return "nenhuma leitura completa do dump concluída desde %s" % backup_when(base)
+
+    def full_reads(self):
+        """Lê por inteiro os arquivos de full_todo, um por vez: fora do horário comercial, com PSI io abaixo de
+        PSI_BUSY e o arquivo ainda igual ao verificado. Devolve (mudou algum resultado, s até tentar de novo)."""
+        changed, dirs = False, None
+        for path, x in list(self.full_todo):
+            if self.stop_ev.is_set() or self.in_biz():
+                break
+            psi = io_pressure()
+            if psi is not None and psi > PSI_BUSY:
+                if not self.full_io_said:
+                    self.say("Backup: leitura completa adiada (disco ocupado, PSI io %.1f%%)." % psi)
+                self.full_io_said = True
+                return changed, BACKUP_FULL_IO_WAIT
+            self.full_io_said = False
+            self.full_todo.remove((path, x))
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or (int(st.st_mtime * 1000), st.st_size) != (x["mtime"], x["bytes"]):
+                continue                                  # trocado depois da verificação: fica para o próximo ciclo
+            toc = backup_toc(path)
+            if toc["code"] != "ok":
+                continue
+            if dirs is None:
+                dirs = self.restore_dirs()
+            want = backup_pgver(toc.get("dump_version"))
+            exe = backup_pg_restore_find(dirs, want) if want else None
+            t0 = time.time()
+            r = backup_full_check(path, exe, t0 + self.full_max_s(), self.stop_ev,
+                                  abort=lambda: "comercial" if self.in_biz() else None)
+            if r["r"] == "parado":
+                break
+            at = int(time.time() * 1000)
+            ent = {"r": r["r"], "at": at, "s": int(time.time() - t0), "fim": bool(r.get("fim"))}
+            if r.get("via"):
+                ent["via"] = r["via"]
+            if r.get("msg"):
+                ent["m"] = clip(r["msg"], 200)
+            self.st["full"][self.integ_key(x)] = ent
+            if r["r"] == "ok":
+                self.st["full_ok_at"] = at
+            gb = self.full_max_gb()
+            if ent["fim"] and r["r"] in ("ok", "falhou") and gb and x["bytes"] > gb * BACKUP_GB:
+                self.st["full_big_at"] = at
+            if len(self.st["full"]) > BACKUP_INTEG_KEEP:
+                keep = sorted(self.st["full"].items(), key=lambda kv: -kv[1].get("at", 0))[:BACKUP_INTEG_KEEP]
+                self.st["full"] = dict(keep)
+            self.save()
+            self.say("Backup: leitura completa de %s (%s) = %s em %d s%s." % (
+                x["nome"], backup_size(x["bytes"]), r["r"], ent["s"], " (%s)" % r["via"] if r.get("via") else "")
+                + (" %s" % r["msg"] if r.get("msg") else ""))
+            changed = True
+        return changed, None
+
+    # ---- E2: achados da verificação e nível (§4) ----
+    def size_median(self, exclude=None):
+        """Mediana dos dados dos últimos BACKUP_MED_N ciclos sem CRÍTICO (>= BACKUP_MED_MIN; senão None)."""
+        vals = [h["dados"] for h in self.st["hist"] if h.get("d") != exclude and is_int(h.get("dados"))
+                and h["dados"] > 0 and h.get("lv") in (0, 1)][-BACKUP_MED_N:]
+        return backup_median(vals) if len(vals) >= BACKUP_MED_MIN else None
+
+    def pct(self, key, dflt):
+        v = self.acfg_get(key)
+        return v if is_int(v) and 10 <= v <= 99 else dflt
+
+    def verify_findings(self, d, db, ag, ex, fp, key):
+        """Achados que só a verificação do ciclo calcula: integridade, tamanho x mediana, duração, log do script C2."""
+        ach = []
+        cur = ex["cur"] if ex else None
+        cyc = (fp or {}).get("cyc") or []
+        for x in cyc:
+            r = self.integ_of(x)
+            if r and r["r"] in BACKUP_INT_BAD:
+                ach.append(("integridade", "%s com defeito (%s): %s" % (x["nome"], r["r"], r.get("m") or "-")))
+            full = self.full_of(x)
+            if full and full.get("r") == "falhou":
+                ach.append(("integridade", "%s: leitura completa falhou (%s): %s" % (x["nome"], full.get("via") or "-",
+                                                                                     full.get("m") or "-")))
+        pend = self.full_pending((fp or {}).get("dumps") or [], int(time.time() * 1000))
+        if pend:
+            ach.append(("leitura_pendente", pend))
+        dados = sum(x["bytes"] for x in cyc if x["tipo"] == "dados" and x["regular"]) + sum(
+            g["bytes"] for g in (fp or {}).get("gone") or [] if g["tipo"] == "dados")
+        hd = time.strftime("%Y%m%d", time.localtime(cur[0] / 1000.0)) if cur else None
+        med = self.size_median(exclude=hd)
+        if med and dados:
+            pct = 100.0 * dados / med
+            crit, warn = self.pct("size_crit_pct", BACKUP_SIZE_CRIT), self.pct("size_warn_pct", BACKUP_SIZE_WARN)
+            if pct < crit:
+                ach.append(("pequeno", "dados do backup com %s, %d%% da mediana dos últimos ciclos (%s)"
+                            % (backup_size(dados), pct, backup_size(med))))
+            elif pct < warn or pct > BACKUP_SIZE_HIGH:
+                ach.append(("tamanho", "dados do backup com %s, %d%% da mediana dos últimos ciclos (%s)"
+                            % (backup_size(dados), pct, backup_size(med))))
+        if cur and cur[1] and ag is not None:
+            dur = (cur[1] - cur[0]) // 1000
+            prev = ex.get("durs_prev") or []
+            mdur = backup_median(prev) if len(prev) >= BACKUP_MED_MIN else None
+            m_ini = backup_hm(ex.get("hm") or "")
+            hfim = backup_hm(ag["hora_fim"])
+            late = (m_ini is not None and hfim is not None and hfim != backup_hm(ag["hora_ini"])
+                    and dur > ((hfim - m_ini) % 1440) * 60)
+            if (mdur and dur > 2 * mdur) or late:
+                ach.append(("demorado", "execução levou %d min%s" % (dur // 60, (" (mediana %d min)" % (mdur // 60))
+                                                                      if mdur else "") + (", terminou depois do fim "
+                                                                      "da janela %s" % ag["hora_fim"] if late else "")))
+        st = (fp or {}).get("status") or {}
+        if st.get("estado") == "concluido" and re.match(r"^[A-Za-z]{2,16}$", st.get("dia", "")) and fp.get("dir"):
+            n = backup_log_errors(os.path.join(fp["dir"], st["dia"] + ".log"))
+            if n:
+                ach.append(("log_erro", "script C2 terminou sem erro, mas o log %s.log tem %d linha(s) de erro"
+                            % (st["dia"], n)))
+        return ach
+
+    def conclude(self, doc, ach, key, now, fp, ex):
+        """Fecha a verificação: nível = pior achado (sem achado = NORMAL; erro sem achado = sem nível), frase, métricas
+        do evento e o dia no histórico (backup_status.dias)."""
+        nowms = int(now * 1000)
+        lv = max(BACKUP_NIVEL.get(k, 1) for k, _ in ach) if ach else (None if doc.get("error") else 0)
+        cyc = (fp or {}).get("cyc") or []
+        gone = (fp or {}).get("gone") or []
+        dados = sum(x["bytes"] for x in cyc if x["tipo"] == "dados" and x["regular"]) + sum(
+            g["bytes"] for g in gone if g["tipo"] == "dados")
+        schema = sum(x["bytes"] for x in cyc if x["tipo"] == "schema" and x["regular"]) + sum(
+            g["bytes"] for g in gone if g["tipo"] == "schema")
+        cur = ex["cur"] if ex else None
+        dur = (cur[1] - cur[0]) // 1000 if cur and cur[1] else None
+        worst = max(ach, key=lambda a: BACKUP_NIVEL.get(a[0], 1))[0] if ach else ""
+        custom = [x for x in cyc if x["tipo"] in ("schema", "dados")]
+        fulls = [self.full_of(x) for x in custom]
+        if lv is None:
+            msg = doc["message"] or "Backup: não verificado."
+        elif lv == 0:
+            msg = "Backup íntegro: dados %s, schema %s%s; %s; %d cópia(s) válida(s)." % (
+                backup_size(dados), backup_size(schema), ", %d min" % (dur // 60) if dur is not None else "",
+                "conferido por inteiro" if custom and all(f and f.get("r") == "ok" for f in fulls)
+                else "índice e blocos conferidos" if custom or not gone
+                else "cópia conferida no Windows e apagada aqui (forma B)",
+                (doc.get("pasta") or {}).get("copias_validas", 0))
+        else:
+            first = next(t for k, t in ach if k == worst)
+            msg = "Backup %s: %s" % ("CRÍTICO" if lv == 2 else "com atenção", first)
+            if len(ach) > 1:
+                msg += " (+%d achado(s))" % (len(ach) - 1)
+        integ = [self.integ_of(x) for x in cyc if x["tipo"] in ("schema", "dados")]
+        ints = "falhou" if any(r and r["r"] in BACKUP_INT_BAD for r in integ) or any(
+            f and f.get("r") == "falhou" for f in fulls) else (
+            "ok" if integ and all(r and r["r"] == "ok" for r in integ) else "nv")
+        metrics = {"bytes_dados": dados, "dur_s": dur, "copias": (doc.get("pasta") or {}).get("copias_validas"),
+                   "mediana_bytes": self.size_median(exclude=time.strftime("%Y%m%d", time.localtime(cur[0] / 1000.0))
+                                                     if cur else None)}
+        self.st["verif"] = {"key": key, "at": nowms, "lv": lv, "msg": backup_txt(msg, 500), "codigo": worst,
+                            "ach": [[k, backup_txt(t, 300)] for k, t in ach[:BACKUP_ACHADOS_MAX]],
+                            "metrics": {k: v for k, v in metrics.items() if v is not None}}
+        if lv is not None:
+            hday = time.strftime("%Y%m%d", time.localtime(cur[0] / 1000.0)) if cur else key[1:9]
+            h = next((x for x in self.st["hist"] if x.get("d") == hday), None)
+            if h is None:
+                h = {"d": hday, "dados": dados}
+                self.st["hist"] = sorted(self.st["hist"] + [h], key=lambda x: x.get("d", ""))[-BACKUP_HIST:]
+            h.update(lv=lv, int=ints)
+        if (self.level is None) != (lv is None) or self.level != lv:
+            self.say("Backup: verificação do ciclo = %s. %s" % (LEVEL_KEYS.get(lv, "sem nível"), msg))
+        self.save()
+
+    def apply(self, doc, ach, key, due, nowms, m_now):
+        """Documento com o resultado da última verificação (o nível vale até a próxima); sem verificação ainda, os
+        achados do ciclo leve como informação, sem nível."""
+        v = self.st["verif"]
+        if v.get("key"):
+            lv = v.get("lv")
+            self.level = lv if lv in (0, 1, 2) else None
+            self.verdict = {"at": (v.get("at") or 0) / 1000.0, "lv": self.level, "message": v.get("msg") or "",
+                            "metrics": v.get("metrics") or {}, "codigo": v.get("codigo") or ""}
+            items = [(a[0], a[1]) for a in v.get("ach") or [] if isinstance(a, list) and len(a) == 2]
+            if self.level is not None:
+                doc["level"] = LEVEL_KEYS[self.level]
+                doc["message"] = backup_txt(v.get("msg"), 500)
+            else:
+                doc["message"] = backup_txt(self.message(doc["papel"], doc, ach), 500)
+        else:
+            self.level, self.verdict, items = None, None, ach
+            doc["message"] = backup_txt(self.message(doc["papel"], doc, ach), 500)
+        doc["achados"] = {str(i): {"codigo": k, "nivel": BACKUP_NIVEL.get(k, 1), "texto": backup_txt(t, 300)}
+                          for i, (k, t) in enumerate(items[:BACKUP_ACHADOS_MAX])}
+        if not doc["achados"]:
+            del doc["achados"]
+        nxt = None
+        if v.get("key") != key:
+            nxt = due
+        elif (v.get("lv") or 0) >= 1:
+            nxt = (v.get("at") or 0) + BACKUP_VERIFY_RETRY * 1000
+            if m_now + max(0, nxt - nowms) // 60000 >= BACKUP_VERIFY_UNTIL:
+                nxt = None                                # depois de 12:00: só no ciclo seguinte
+        if nxt is not None:
+            doc["proxima_em"] = max(0, int(nxt)) // 60000 * 60000     # minuto cheio: o relógio do banco oscila
+        dias = [h for h in self.st["hist"] if h.get("lv") in (0, 1, 2) and re.match(r"^[0-9]{8}$", h.get("d", ""))]
+        if dias:
+            doc["dias"] = {}
+            for h in sorted(dias, key=lambda x: x["d"])[-BACKUP_DIAS:]:
+                e = {"lv": h["lv"], "bytes": h.get("dados") if is_int(h.get("dados")) and h["dados"] >= 0 else 0,
+                     "int": h.get("int") if h.get("int") in ("ok", "falhou", "nv") else "nv"}
+                if is_int(h.get("dur_s")) and h["dur_s"] >= 0:
+                    e["dur_s"] = h["dur_s"]
+                doc["dias"][h["d"]] = e
+
+    @staticmethod
+    def message(papel, doc, ach):
+        if doc.get("error"):
+            return "Backup: %s" % doc["error"]["message"]
+        parts = ["papel %s" % papel]
+        a = doc.get("agenda")
+        if a:
+            parts.append("agenda %s às %s (forma %s%s)" % (a["cod"], a["hora"] or "?", a["forma"],
+                                                          ", PAUSADA" if a["pausa"] else ""))
+        e = doc.get("execucao") or {}
+        if e.get("inicio"):
+            parts.append("última execução %s%s" % (backup_when(e["inicio"]), ", %d min" % (e["dur_s"] // 60)
+                                                   if e.get("dur_s") is not None else ", sem fim"))
+        p = doc.get("pasta")
+        if p:
+            parts.append("%d cópia(s) válida(s) na pasta" % p["copias_validas"])
+        txt = "Backup ainda não verificado neste ciclo: " + "; ".join(parts) + "."
+        if ach:
+            txt += " %d achado(s)." % len(ach)
+        return txt
+
+    # ---- Firebase ----
+    def publish(self, doc):
+        """backup_status/{sid} inteiro quando muda (sem contar checked_at) ou a cada BACKUP_RESEND. True = em dia."""
+        now = time.time()
+        canon = json.dumps({k: v for k, v in doc.items() if k != "checked_at"}, sort_keys=True)
+        if canon == self.sent and now - self.sent_at < BACKUP_RESEND:
+            return True
+        try:
+            self.live.patch("", {"backup_status/" + self.sid: dict(doc, at={".sv": "timestamp"})}, timeout=30)
+        except CloudError as e:
+            if not self.send_fail_said:
+                self.say("Backup: envio do backup_status falhou (%s); tentando de novo." % e)
+            self.send_fail_said = True
+            return False
+        self.send_fail_said = False
+        self.sent, self.sent_at = canon, now
+        self.st["ultimo"], self.st["enviado_at"] = doc, int(now * 1000)
+        self.save()
+        return True
+
+
+def backup_report(ident, out=print):
+    """Linha "Backup" do --diagnostico (só lê o backup.json gravado pela thread; sem segredos)."""
+    cfg = ident.sync_cfg()
+    on = cfg["backup_check"] and cfg["db_access"]
+    out("Backup do banco (verificação diária): %s" % ("ligado" if on else "DESLIGADO (sync.%s)" % (
+        "backup_check" if not cfg["backup_check"] else "db_access")))
+    st = read_json(os.path.join(ident.base, SYNC_DIR, BACKUP_FILE))
+    if not isinstance(st, dict) or not isinstance(st.get("ultimo"), dict):
+        out("  ainda sem estado (a thread não rodou)")
+        return
+    d = st["ultimo"]
+    m = lambda s: backup_mask(str(s))
+    out("  papel: %s%s | enviado: %s" % (m(d.get("papel")), " (%s)" % m(d["motivo"]) if d.get("motivo") else "",
+                                         backup_when(st.get("enviado_at"))))
+    v = st.get("verif") if isinstance(st.get("verif"), dict) else {}
+    out("  nível: %s | verificado: %s%s" % (d.get("level") or "sem nível", backup_when(v.get("at")),
+                                           " | próxima: %s" % backup_when(d["proxima_em"]) if is_int(d.get("proxima_em"))
+                                           else ""))
+    out("  %s" % m(d.get("message")))
+    a = d.get("agenda")
+    if isinstance(a, dict):
+        out("  agenda %s %s às %s, janela %s, forma %s%s%s" % (
+            a.get("cod"), m(a.get("nome")), a.get("hora"), a.get("janela"), a.get("forma"),
+            ", PAUSADA" if a.get("pausa") else "", ", defeitos " + m(a["defeitos"]) if a.get("defeitos") else ""))
+    e = d.get("execucao")
+    if isinstance(e, dict) and e.get("inicio"):
+        out("  última execução: %s, %s" % (backup_when(e["inicio"]), "%d s" % e["dur_s"] if e.get("dur_s") is not None
+                                            else "sem fim"))
+    s = d.get("script")
+    if isinstance(s, dict):
+        out("  script: %s (%s)%s" % (m(s.get("caminho")), s.get("tipo"),
+                                    ", defeitos " + m(s["defeitos"]) if s.get("defeitos") else ""))
+    p = d.get("pasta")
+    if isinstance(p, dict):
+        out("  pasta: %s | cópias válidas %s | ocultos %s | desconhecidos %s | livre %s" % (
+            m(p.get("caminho")), p.get("copias_validas"), p.get("ocultos_legados"), p.get("desconhecidos"),
+            backup_size(p["livre_bytes"]) if is_int(p.get("livre_bytes")) else "-"))
+    for k in sorted((d.get("arquivos") or {}), key=lambda x: int(x) if str(x).isdigit() else 99):
+        x = d["arquivos"][k]
+        out("  arquivo %s: %s, integridade %s%s" % (m(x.get("nome")), backup_size(x["bytes"]) if is_int(x.get("bytes"))
+                                                    else "-", m(x.get("integridade")), ", leitura completa %s%s" % (
+                                                        m(x["leitura_completa"]), " em %s" % backup_when(x["leitura_at"])
+                                                        if is_int(x.get("leitura_at")) else "")
+                                                    if x.get("leitura_completa") else ""))
+    for k in sorted((d.get("achados") or {}), key=lambda x: int(x) if str(x).isdigit() else 99):
+        x = d["achados"][k]
+        out("  achado %s%s: %s" % (m(x.get("codigo")), {1: " (ATENÇÃO)", 2: " (CRÍTICO)"}.get(x.get("nivel"), ""),
+                                    m(x.get("texto"))))
+    if isinstance(d.get("error"), dict):
+        out("  erro %s: %s" % (m(d["error"].get("code")), m(d["error"].get("message"))))
+    cor = d.get("correcao") if isinstance(d.get("correcao"), dict) else {}   # E5
+    out("  correção (sync.backup_fix): %s" % ("ligada" if cfg["backup_fix"] else "DESLIGADA"))
+    pl = cor.get("plano") if isinstance(cor.get("plano"), dict) else {}
+    for k, it in sorted((pl.get("itens") or {}).items()):
+        if isinstance(it, dict):
+            out("  item de correção %s: %s" % (m(k), m(it.get("resumo"))))
+    u = cor.get("ultimo") if isinstance(cor.get("ultimo"), dict) else None
+    if u:
+        out("  última ordem %s: %s %s%s (Desfazer %s)" % (m(u.get("aid")), m(u.get("acao")), m(u.get("resultado")),
+                                                         " (%s)" % m(u["code"]) if u.get("code") else "",
+                                                         m(u.get("desfazer"))))
+# ---- 2.37 E4: scripts padrão da C2 (docs/MONITOR_BACKUP.md §6; lista branca M-1 do §13) ----
+# Os modelos ficam aqui, no usage_monitor.py, e por isso são cobertos pela assinatura da release (c2sig). Nada aqui
+# grava arquivo nem banco: só gera texto. A ordem de correção (E5) chama backup_gerar_script / backup_pgpass /
+# backup_tarefa_transformar e compara o SHA-256 do que está no disco com o do modelo gerado com os mesmos parâmetros.
+# Valor fora da lista branca = BackupParamInvalido(campo): o item sai do plano e vira o achado parametro_invalido
+# (backup_achado_param), sem o valor (que pode ser malicioso ou segredo) no texto.
+BACKUP_SH_ID, BACKUP_BAT_ID = "c2-backup-sh-v1", "c2-backup-bat-v1"
+BACKUP_SH_PATH = "/home/c2/c2_backup/backup.sh"           # P5 a: chamado pelo bat (putty -m arquivo de 1 linha)
+BACKUP_CHAMAR = "<DIR_AFV>\\aplicativos\\temp\\c2_backup_chamar.txt"
+# A-1 (decidido pelo usuário, 2026-12-06): o curl HTTP para c2tecnologia.dyndns.org sai do tarefa_remota em todas as
+# formas, inclusive a C; o curl.log que ele gravava vai para backup_fix/<aid>/ (lista "mover", ação da E5). "manter" (só
+# o erro no curl.log, 2>&1) fica como reserva. Único ponto de troca.
+ENVIO_HTTP = "remover"
+ENVIO_HTTP_OPCOES = ("manter", "remover")
+BACKUP_SCRIPT_VARIANTES = ("linux", "windows")
+BACKUP_DIAS_PADRAO = ("seg", "ter", "qua", "qui", "sex", "sab", "dom")      # date +%u 1..7 (P6 a: nomes do legado + dom)
+BACKUP_SCHEMAS_PADRAO = ("--schema=admin", "--schema=e1", "--schema=winthor")
+BACKUP_SCHEMAS_C2_PADRAO = BACKUP_SCHEMAS_PADRAO + ("--schema=public",)
+# exclusões do dump de dados custom (util/backup.sh e SS/backup.bat, BL §2.1; a repetida do legado sai)
+BACKUP_EXCLUI_PADRAO = tuple("--exclude-table=" + t for t in (
+    "admin.conx_permanente_conx", "admin.conx_permanente_log*", "admin.conx_permanente_info*", "admin.tasker_fila*",
+    "admin.total*", "admin.carga_tabl_rems", "admin.mail*", "admin.log_atlz_img", "admin.log_conx",
+    "admin.log_conx_socket", "admin.log_imp_txt", "admin.log_imp_txt_seg", "admin.log_tab_imp_txt",
+    "admin.log_tab_imp_txt_valor_txt", "admin.log_atlz_imp_txt", "admin.log_erro_imp_txt", "admin.tasker_log_exec",
+    "e1.*_imp", "e1.*_aux", "e1.*_img", "e1.mix*"))
+# exclusões do "backup C2" de admin (dump_backup_c2_dados_admin): lista própria no legado, maior que a do custom
+BACKUP_EXCLUI_C2_PADRAO = tuple("--exclude-table=" + t for t in (
+    "admin.agenda_log_exec", "admin.atlz_info", "admin.cadclint_adm", "admin.carga_tabl_rems*",
+    "admin.carga_tabl_rems_tmp", "admin.conx*", "admin.horarios_conexao_log", "admin.log_*", "admin.meta_val*",
+    "admin.metasnewdiaaux", "admin.recarga_usr_tabl*", "admin.sendmail_emails", "admin.tasker_fila_exec",
+    "admin.tasker_log_exec", "admin.temp_*", "admin.totalizadores*", "admin.adams_log_imp_manif", "admin.cmd_usr",
+    "admin.agenda_fila_exec", "admin.agenda_log_pausa", "admin.controle_usr", "admin.controle_usr_rems",
+    "admin.equip", "admin.equip_usr", "admin.horarios_conexao", "admin.lib_imp_rems", "admin.mensagem_numrecadofv",
+    "admin.notificacao", "admin.*_temp", "admin.*_tmp", "admin.mailmsg_emails*", "admin.mailmsg_log*",
+    "admin.rcaresultadodia_flags"))
+BACKUP_TABS_E1_PADRAO = tuple("--table=e1." + t for t in ("params_com", "paramsusuario_com", "paramsist_com",
+                                                          "parampre_com"))
+# M-1 (Sentinela): formatos aceitos em todo {{ }}
+BACKUP_RE_LINUX = re.compile(r"^/[A-Za-z0-9._/-]{1,255}\Z")
+BACKUP_RE_WIN = re.compile(r"^[A-Za-z]:\\[A-Za-z0-9 ._\\-]{1,240}\Z")
+# exceção controlada (M-1): o único '(' ou ')' aceito num caminho do Windows é o segmento literal \Program Files (x86)\
+# (sem diferenciar maiúsculas; também no fim do caminho). O backup.bat põe TODA expansão de caminho entre aspas, inclusive
+# dentro de bloco ( ... ), senão o ')' fecharia o bloco.
+BACKUP_RE_X86 = re.compile(r"(?i)\\program files \(x86\)(?=\\|\Z)")
+BACKUP_RE_GRUPO = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")     # grupo do usuário do Samba (umask 027)
+BACKUP_RE_IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}\Z")
+BACKUP_RE_HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}\Z")
+BACKUP_RE_TOKEN = re.compile(r"^--(schema|exclude-table|table)=[a-z0-9_]+(\.[a-z0-9_*]+)?\Z")
+# nome do dia (Montesion: date +%A no idioma do servidor): letras, dígitos, '-' e as letras acentuadas do português
+BACKUP_RE_DIA = re.compile(u"^[A-Za-z0-9áàâãéêíóôõúç"
+                           u"ÁÀÂÃÉÊÍÓÔÕÚÇ-]{1,32}\\Z")
+BACKUP_TOKENS_MAX = 200
+# listas de opções do pg_dump: campo -> tipo de token aceito
+BACKUP_LISTAS = {"schemas": "schema", "schemas_c2": "schema", "exclui": "exclude-table", "exclui_c2": "exclude-table",
+                 "tabs_e1": "table"}
+BACKUP_LISTAS_PADRAO = {"schemas": BACKUP_SCHEMAS_PADRAO, "schemas_c2": BACKUP_SCHEMAS_C2_PADRAO,
+                        "exclui": BACKUP_EXCLUI_PADRAO, "exclui_c2": BACKUP_EXCLUI_C2_PADRAO,
+                        "tabs_e1": BACKUP_TABS_E1_PADRAO}
+
+BACKUP_SH_MODELO = r'''#!/bin/sh
+# C2 Tecnologia - backup do banco afv (modelo c2-backup-sh-v1). Gerado pelo C2 Server Monitor: nao editar
+# (o agente confere o SHA-256). Disparo: agenda do C2 Manager -> tarefa_remota -> putty -> este arquivo.
+# Sem senha aqui: ~c2/.pgpass ou pg_hba, como antes. Uso: backup.sh | backup.sh --conferir
+set -u
+set -f                      # sem expansao de * nas exclusoes
+umask {{umask}}
+DIR_DUMP="{{dir_dump}}"
+GRUPO="{{grupo}}"                    # Samba com outro usuario: grupo dele na pasta (setgid; umask 027), senao vazio
+DIR_BIN="{{dir_bin}}"
+BANCO="{{banco}}"
+CONN="-U {{usuario}}{{conn_extra}} --no-password"
+SCHEMAS="{{schemas}}"
+SCHEMAS_C2="{{schemas_c2}}"
+EXCLUI="{{exclui}}"
+EXCLUI_C2="{{exclui_c2}}"
+TABS_E1="{{tabs_e1}}"
+CONFERE_COPIA={{confere_copia}}             # 1 = SHA-256 de cada arquivo no status (a forma B confere a copia)
+MODELO=1
+case "$(LC_ALL=C date +%u)" in
+  1) DIA="{{d1}}";; 2) DIA="{{d2}}";; 3) DIA="{{d3}}";; 4) DIA="{{d4}}";;
+  5) DIA="{{d5}}";; 6) DIA="{{d6}}";; 7) DIA="{{d7}}";; *) DIA="";;
+esac
+[ -n "$DIA" ] || { echo "ERRO: dia da semana nao identificado" >&2; exit 2; }
+ST="$DIR_DUMP/c2_backup_status.txt"
+LOG="$DIR_DUMP/$DIA.log"
+
+if [ "${1:-}" = "--conferir" ]; then
+  OK=1
+  [ -d "$DIR_DUMP" ] || { echo "ERRO: falta a pasta $DIR_DUMP"; OK=0; }
+  for b in pg_dump pg_restore psql; do [ -x "$DIR_BIN/$b" ] || { echo "ERRO: falta $DIR_BIN/$b"; OK=0; }; done
+  for c in date flock stat mv tail grep df; do
+    command -v "$c" >/dev/null 2>&1 || { echo "ERRO: falta o comando $c"; OK=0; }
+  done
+  if [ -n "$GRUPO" ]; then
+    if [ "$(stat -c %G -- "$DIR_DUMP" 2>/dev/null)" != "$GRUPO" ] || [ ! -g "$DIR_DUMP" ]; then
+      echo "ERRO: pasta sem o grupo $GRUPO (setgid)"; OK=0
+    fi
+  fi
+  if [ "$CONFERE_COPIA" = 1 ]; then
+    command -v sha256sum >/dev/null 2>&1 || { echo "ERRO: falta o comando sha256sum"; OK=0; }
+  fi
+  "$DIR_BIN/pg_dump" --version 2>&1
+  "$DIR_BIN/psql" -X $CONN -d "$BANCO" -At -c "select 1" >/dev/null 2>&1 || { echo "ERRO: sem conexao ao banco"; OK=0; }
+  if ( : > "$DIR_DUMP/.c2_teste" ) 2>/dev/null; then rm -f -- "$DIR_DUMP/.c2_teste"; else echo "ERRO: pasta sem escrita"; OK=0; fi
+  df -Pk "$DIR_DUMP" 2>/dev/null | tail -n 1
+  if [ $OK = 1 ]; then echo "OK: conferido"; exit 0; fi
+  exit 1
+fi
+[ -z "${1:-}" ] || { echo "ERRO: opcao desconhecida (uso: backup.sh | backup.sh --conferir)" >&2; exit 2; }
+[ -d "$DIR_DUMP" ] || { echo "ERRO: falta a pasta $DIR_DUMP" >&2; exit 4; }
+
+exec 9>"$DIR_DUMP/.c2_backup.lock"
+flock -n 9 || { echo "ERRO: backup ja em execucao" >&2; exit 3; }
+T0=$(date +%s)
+NL='
+'
+LINHAS=""
+status() {
+  { echo "formato=c2-backup-status-v1"; echo "modelo=$MODELO"; echo "estado=$1"; echo "dia=$DIA"
+    echo "inicio=$T0"; echo "fim=$(date +%s)"; printf '%s' "$LINHAS"; } > "$ST.tmp" && mv -f -- "$ST.tmp" "$ST"
+}
+: > "$DIR_DUMP/c2_backup_inicio.txt"
+status executando
+echo "== inicio $(date '+%F %T')" > "$LOG"
+"$DIR_BIN/psql" -X $CONN -d "$BANCO" -At -c "select sp_manutencao_base_dados(1)" >> "$LOG" 2>&1
+LINHAS="manutencao=$?$NL"
+FALHAS=0
+
+dump() {   # $1 nome final, $2 formato c|p, resto: opcoes do pg_dump
+  nome=$1; fmt=$2; shift 2
+  final="$DIR_DUMP/$nome"; parc="$final.parcial"
+  rm -f -- "$parc"
+  echo "== $(date '+%F %T') $nome" >> "$LOG"
+  "$DIR_BIN/pg_dump" $CONN --verbose --format="$fmt" --file="$parc" "$@" "$BANCO" >> "$LOG" 2>&1
+  rc=$?
+  if [ $rc = 0 ] && [ ! -s "$parc" ]; then rc=92; fi
+  if [ $rc = 0 ] && [ "$fmt" = c ]; then "$DIR_BIN/pg_restore" --list "$parc" > /dev/null 2>> "$LOG" || rc=90; fi
+  if [ $rc = 0 ] && [ "$fmt" = p ]; then tail -c 4096 "$parc" | grep -q 'PostgreSQL database dump complete' || rc=91; fi
+  if [ $rc = 0 ]; then mv -f -- "$parc" "$final" || rc=93; fi
+  if [ $rc != 0 ]; then FALHAS=$((FALHAS + 1)); rm -f -- "$parc"; echo "== FALHOU $nome rc=$rc" >> "$LOG"; fi
+  sz=$(stat -c %s -- "$final" 2>/dev/null || echo 0)
+  h=""
+  if [ $rc = 0 ] && [ "$CONFERE_COPIA" = 1 ]; then h=" $(sha256sum -- "$final" 2>> "$LOG" | cut -c1-64)"; fi
+  LINHAS="${LINHAS}arquivo=$nome $rc $sz$h$NL"
+}
+
+dump "$DIA.schema.backup" c --schema-only $SCHEMAS
+dump "$DIA.dados.backup"  c --data-only --disable-triggers $SCHEMAS $EXCLUI
+dump dump_backup_c2_schema.backup        p --schema-only $SCHEMAS_C2
+dump dump_backup_c2_dados_admin.backup   p --data-only --disable-triggers --schema=admin $EXCLUI_C2
+dump dump_backup_c2_dados_e1.backup      p --data-only --disable-triggers --schema=e1 $TABS_E1
+dump dump_backup_c2_dados_winthor.backup p --data-only --disable-triggers --schema=winthor
+
+if [ $FALHAS = 0 ]; then
+  rm -f -- "$DIR_DUMP/$DIA.schema.log" "$DIR_DUMP/$DIA.data.log"          # logs vazios do script antigo
+  if [ "$DIA" = "{{d7}}" ]; then                                            # sobras ocultas do defeito do domingo (P10)
+    rm -f -- "$DIR_DUMP/.schema.backup" "$DIR_DUMP/.dados.backup" "$DIR_DUMP/.schema.log" "$DIR_DUMP/.data.log"
+  fi
+  status concluido; echo "== fim $(date '+%F %T') concluido" >> "$LOG"; exit 0
+fi
+status falhou; echo "== fim $(date '+%F %T') falhou ($FALHAS)" >> "$LOG"; exit 1
+'''
+
+BACKUP_BAT_MODELO = r'''@echo off
+rem C2 Tecnologia - backup do banco afv (modelo c2-backup-bat-v1). Gerado pelo C2 Server Monitor: nao editar.
+rem Disparo: agenda do C2 Manager -> tarefa_remota: call <DIR_AFV>\aplicativos\backup.bat <DIA_DA_SEMANA>
+rem Sem senha aqui: PGPASSFILE (ACL SYSTEM + Administradores + conta do SocketServer). Uso: backup.bat DIA | CONFERIR
+setlocal EnableExtensions DisableDelayedExpansion
+set "DIRDUMP={{dir_dump}}"
+set "DIRBIN={{dir_bin}}"
+set "PGHOST={{host}}"
+set "PGPORT={{porta}}"
+set "PGUSER={{usuario}}"
+set "PGDATABASE={{banco}}"
+set "PGPASSFILE={{dir_afv}}\aplicativos\c2_backup\pgpass.conf"
+set "PGCLIENTENCODING=LATIN1"
+set "SCHEMAS={{schemas}}"
+set "SCHEMAS_C2={{schemas_c2}}"
+set "EXCLUI={{exclui}}"
+set "EXCLUI_C2={{exclui_c2}}"
+set "TABS_E1={{tabs_e1}}"
+set "MODELO=1"
+set "DIA=%~1"
+if /I "%DIA%"=="CONFERIR" goto conferir
+for %%D in (MONDAY TUESDAY WEDNESDAY THURSDAY FRIDAY SATURDAY SUNDAY) do if /I "%DIA%"=="%%D" goto dia_ok
+echo ERRO: dia invalido (esperado MONDAY..SUNDAY ou CONFERIR)
+exit /b 2
+:dia_ok
+if not exist "%DIRDUMP%\" (echo ERRO: falta a pasta "%DIRDUMP%"& exit /b 4)
+set "LOG=%DIRDUMP%\%DIA%.log"
+set "ST=%DIRDUMP%\c2_backup_status.txt"
+set "LINHAS=%DIRDUMP%\c2_backup_linhas.tmp"
+set "FALHAS=0"
+> "%DIRDUMP%\c2_backup_inicio.txt" echo inicio
+(echo formato=c2-backup-status-v1& echo modelo=%MODELO%& echo estado=executando& echo dia=%DIA%) > "%ST%.tmp"
+move /Y "%ST%.tmp" "%ST%" >NUL
+> "%LOG%" echo == inicio %DATE% %TIME%
+"%DIRBIN%\psql.exe" -X -w -At -c "select sp_manutencao_base_dados(1)" >> "%LOG%" 2>&1
+> "%LINHAS%" echo manutencao=%ERRORLEVEL%
+
+set "OPTS=--schema-only %SCHEMAS%"
+call :dump "%DIA%.schema.backup" c
+set "OPTS=--data-only --disable-triggers %SCHEMAS% %EXCLUI%"
+call :dump "%DIA%.dados.backup" c
+set "OPTS=--schema-only %SCHEMAS_C2%"
+call :dump "dump_backup_c2_schema.backup" p
+set "OPTS=--data-only --disable-triggers --schema=admin %EXCLUI_C2%"
+call :dump "dump_backup_c2_dados_admin.backup" p
+set "OPTS=--data-only --disable-triggers --schema=e1 %TABS_E1%"
+call :dump "dump_backup_c2_dados_e1.backup" p
+set "OPTS=--data-only --disable-triggers --schema=winthor"
+call :dump "dump_backup_c2_dados_winthor.backup" p
+
+if "%FALHAS%"=="0" (set "EST=concluido") else (set "EST=falhou")
+(echo formato=c2-backup-status-v1& echo modelo=%MODELO%& echo estado=%EST%& echo dia=%DIA%& type "%LINHAS%") > "%ST%.tmp"
+move /Y "%ST%.tmp" "%ST%" >NUL
+del /Q "%LINHAS%" 2>NUL
+>> "%LOG%" echo == fim %DATE% %TIME% %EST%
+if "%FALHAS%"=="0" exit /b 0
+exit /b 1
+
+:dump
+set "F=%DIRDUMP%\%~1"
+set "RC=0"
+if exist "%F%.parcial" del /F /Q "%F%.parcial"
+>> "%LOG%" echo == %~1 %DATE% %TIME%
+"%DIRBIN%\pg_dump.exe" -w --verbose --format=%~2 --file="%F%.parcial" %OPTS% >> "%LOG%" 2>&1
+if not "%ERRORLEVEL%"=="0" set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" if not exist "%F%.parcial" set "RC=92"
+if "%RC%"=="0" for %%A in ("%F%.parcial") do if "%%~zA"=="0" set "RC=92"
+if "%RC%"=="0" if /I "%~2"=="c" "%DIRBIN%\pg_restore.exe" --list "%F%.parcial" >NUL 2>> "%LOG%" || set "RC=90"
+if "%RC%"=="0" move /Y "%F%.parcial" "%F%" >NUL || set "RC=93"
+if not "%RC%"=="0" set /a FALHAS+=1 >NUL
+if not "%RC%"=="0" if exist "%F%.parcial" del /F /Q "%F%.parcial"
+if not "%RC%"=="0" >> "%LOG%" echo == FALHOU %~1 rc=%RC%
+set "SZ=0"
+if exist "%F%" for %%A in ("%F%") do set "SZ=%%~zA"
+>> "%LINHAS%" echo arquivo=%~1 %RC% %SZ%
+exit /b 0
+
+:conferir
+set "OK=1"
+if not exist "%DIRDUMP%\" (echo ERRO: falta a pasta "%DIRDUMP%"& set "OK=0")
+for %%E in (pg_dump.exe pg_restore.exe psql.exe) do if not exist "%DIRBIN%\%%E" (echo ERRO: falta "%DIRBIN%\%%E"& set "OK=0")
+if not exist "%PGPASSFILE%" (echo ERRO: falta "%PGPASSFILE%"& set "OK=0")
+"%DIRBIN%\pg_dump.exe" --version
+"%DIRBIN%\psql.exe" -X -w -At -c "select 1" >NUL 2>&1 || (echo ERRO: sem conexao ao banco& set "OK=0")
+(> "%DIRDUMP%\c2_backup_teste.tmp" echo t) 2>NUL || (echo ERRO: pasta sem escrita& set "OK=0")
+del /Q "%DIRDUMP%\c2_backup_teste.tmp" 2>NUL
+if "%OK%"=="1" (echo OK: conferido& exit /b 0)
+exit /b 1
+'''
+
+# Forma B (decisão P4): apaga no Linux só o que foi conferido na cópia do Windows (status concluido, rc 0, tamanho
+# igual nos dois lados e SHA-256 da cópia = o gravado pelo backup.sh), e só no compartilhamento do host do putty.
+# Os nomes vêm do status copiado do Linux: só entram depois de conferidos por findstr num arquivo (nunca reinterpretados
+# pelo cmd: !variável! com expansão atrasada e nada de for /f ('comando "%%a"'), que reabriria a linha num cmd filho).
+BACKUP_FORMA_B_BLOCO = r'''rem C2 (forma B, P4): apaga no Linux so o que foi conferido na copia do Windows (tamanho e SHA-256)
+setlocal EnableExtensions EnableDelayedExpansion
+set "C2_ORIG={{orig}}"
+set "C2_COPIA={{copia}}"
+set "C2_ST=!C2_COPIA!\c2_backup_status.txt"
+set "C2_TMP=!C2_COPIA!\c2_backup_confere.tmp"
+set "C2_OK=0"
+set "C2_N=0"
+rem o status vem do Linux com LF: findstr /x nao casa sem CR; for /f le as linhas LF
+if exist "!C2_ST!" for /f "usebackq tokens=1,* delims==" %%k in ("!C2_ST!") do if "%%k"=="estado" if "%%l"=="concluido" set "C2_OK=1"
+if "!C2_OK!"=="1" for /f "usebackq tokens=2-5 delims== " %%a in (`findstr /b /c:"arquivo=" "!C2_ST!"`) do (
+  set "C2_A=%%a"
+  set /a C2_N+=1
+  set "C2_A!C2_N!=!C2_A!"
+  > "!C2_TMP!" echo(!C2_A!
+  findstr /r /x /i /c:"[abcdefghijklmnopqrstuvwxyz0123456789_][abcdefghijklmnopqrstuvwxyz0123456789_.-]*" "!C2_TMP!" >NUL 2>&1 || set "C2_OK=0"
+  findstr /c:".." "!C2_TMP!" >NUL 2>&1 && set "C2_OK=0"
+  if not "%%b"=="0" set "C2_OK=0"
+  if "%%d"=="" set "C2_OK=0"
+  if "!C2_OK!"=="1" if not exist "!C2_COPIA!\!C2_A!" set "C2_OK=0"
+  if "!C2_OK!"=="1" if not exist "!C2_ORIG!\!C2_A!" set "C2_OK=0"
+  if "!C2_OK!"=="1" for %%F in ("!C2_COPIA!\!C2_A!") do if not "%%~zF"=="%%c" set "C2_OK=0"
+  if "!C2_OK!"=="1" for %%F in ("!C2_ORIG!\!C2_A!") do if not "%%~zF"=="%%c" set "C2_OK=0"
+  if "!C2_OK!"=="1" (
+    certutil -hashfile "!C2_COPIA!\!C2_A!" SHA256 > "!C2_TMP!" 2>NUL || set "C2_OK=0"
+    set "C2_H="
+    for /f "usebackq delims=" %%h in (`findstr /v /c:":" "!C2_TMP!"`) do if not defined C2_H set "C2_H=%%h"
+    if defined C2_H set "C2_H=!C2_H: =!"
+    if /I not "!C2_H!"=="%%d" set "C2_OK=0"
+  )
+)
+del /Q "!C2_TMP!" 2>NUL
+if "!C2_N!"=="0" set "C2_OK=0"
+rem B-4: apaga so os nomes ja conferidos (C2_A1..n), sem reler o status (que pode ter mudado no meio)
+if "!C2_OK!"=="1" for /L %%i in (1,1,!C2_N!) do del /Q "!C2_ORIG!\!C2_A%%i!"
+if "!C2_OK!"=="1" (echo C2: copia conferida - apagado no Linux) else (echo C2: copia nao conferida - nada apagado no Linux)
+endlocal
+'''
+
+
+class BackupParamInvalido(ValueError):
+    """Valor fora da lista branca M-1. `campo` = nome do parâmetro (nunca o valor)."""
+
+    codigo = "parametro_invalido"
+
+    def __init__(self, campo, motivo="fora do formato aceito"):
+        ValueError.__init__(self, "%s: %s" % (campo, motivo))
+        self.campo, self.motivo = campo, motivo
+
+
+class BackupEnvioNaoRemovido(BackupParamInvalido):
+    """M-2 (Sentinela): depois de tirar o envio HTTP ainda sobrou 'curl' no texto: o item sai do plano."""
+    codigo = "envio_http_nao_removido"
+
+    def __init__(self):
+        BackupParamInvalido.__init__(self, "envio_http", "curl restante no texto transformado")
+
+
+class BackupBinNaoConfiavel(BackupParamInvalido):
+    """M-11 (Sentinela): programas do PostgreSQL, backup.bat ou aplicativos\\c2_backup sem origem confiável (outro SID
+    grava): o agente (SYSTEM) não executa; script_windows/pgpass saem do plano."""
+    codigo = "bin_nao_confiavel"
+
+    def __init__(self, motivo):
+        BackupParamInvalido.__init__(self, "dir_bin", motivo)
+
+
+def backup_achado_param(campo, codigo="parametro_invalido"):
+    """Achado do plano para o valor recusado (o item sai do plano). Só o nome do campo, nunca o valor."""
+    if codigo == "bin_nao_confiavel":
+        return {"codigo": codigo, "nivel": 1, "texto": "Correção automática indisponível: programas do PostgreSQL, "
+                "backup.bat ou pasta c2_backup podem ser alterados por outros usuários (o agente não executa como "
+                "SYSTEM o que não tem origem confiável)."}
+    if codigo == "envio_http_nao_removido":
+        return {"codigo": codigo, "nivel": 1, "texto": "Correção automática indisponível: o envio por HTTP (curl) "
+                "do tarefa_remota não foi reconhecido por inteiro e não seria removido."}
+    return {"codigo": "parametro_invalido", "nivel": 1,
+            "texto": clip("Correção automática indisponível: parâmetro %s fora do formato aceito." % campo, 300)}
+
+
+def backup_val_path_linux(campo, v):
+    if not isinstance(v, str) or not BACKUP_RE_LINUX.match(v) or ".." in v:
+        raise BackupParamInvalido(campo)
+    return v.rstrip("/") or "/"
+
+
+def backup_val_path_win(campo, v):
+    if not isinstance(v, str) or ".." in v or not BACKUP_RE_WIN.match(BACKUP_RE_X86.sub(r"\\Program Files _x86_", v)):
+        raise BackupParamInvalido(campo)
+    return v.rstrip("\\") if len(v) > 3 else v
+
+
+def backup_val_ident(campo, v):
+    if not isinstance(v, str) or not BACKUP_RE_IDENT.match(v):
+        raise BackupParamInvalido(campo)
+    return v
+
+
+def backup_val_porta(campo, v, opcional=False):
+    if v is None and opcional:
+        return None
+    if isinstance(v, str) and re.match(r"^[0-9]{1,5}\Z", v):
+        v = int(v)
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 65535:
+        raise BackupParamInvalido(campo)
+    return v
+
+
+def backup_val_host(campo, v):
+    if not isinstance(v, str) or not BACKUP_RE_HOST.match(v) or v[0] in ".-" or ".." in v:
+        raise BackupParamInvalido(campo)
+    if re.match(r"^[0-9.]+\Z", v):                   # só dígitos e pontos = tem de ser IPv4 válido
+        try:
+            ipaddress.IPv4Address(v)
+        except ValueError:
+            raise BackupParamInvalido(campo)
+    return v
+
+
+def backup_val_tokens(campo, v):
+    """Lista de opções do pg_dump (schemas/exclusões/tabelas): cada uma no formato M-1 e do tipo do campo."""
+    if isinstance(v, str):
+        v = v.split()
+    if not isinstance(v, (list, tuple)) or len(v) > BACKUP_TOKENS_MAX:
+        raise BackupParamInvalido(campo)
+    kind = BACKUP_LISTAS[campo]
+    out = []
+    for t in v:
+        m = BACKUP_RE_TOKEN.match(t) if isinstance(t, str) else None
+        if not m or m.group(1) != kind:
+            raise BackupParamInvalido(campo)
+        if t not in out:
+            out.append(t)
+    if campo.startswith("schemas") and not out:
+        raise BackupParamInvalido(campo, "vazio")
+    return out
+
+
+def backup_val_dias(v):
+    if v is None:
+        return list(BACKUP_DIAS_PADRAO)
+    if not isinstance(v, (list, tuple)) or len(v) != 7:
+        raise BackupParamInvalido("dias")
+    for d in v:
+        if not isinstance(d, str) or not BACKUP_RE_DIA.match(d):
+            raise BackupParamInvalido("dias")
+    if len(set(x.lower() for x in v)) != 7:
+        raise BackupParamInvalido("dias", "nomes repetidos")
+    return list(v)
+
+
+def backup_script_valores(variante, params):
+    """Parâmetros conferidos (M-1) -> valores de cada {{ }} do modelo. Padrões do legado onde faltar."""
+    p = dict(params or {})
+    vals = {}
+    for k in BACKUP_LISTAS:
+        vals[k] = " ".join(backup_val_tokens(k, p.get(k, BACKUP_LISTAS_PADRAO[k])))
+    vals["banco"] = backup_val_ident("banco", p.get("banco", "afv"))
+    vals["usuario"] = backup_val_ident("usuario", p.get("usuario", "admin"))
+    if variante == "linux":
+        vals["dir_dump"] = backup_val_path_linux("dir_dump", p.get("dir_dump", "/home/c2/dump"))
+        vals["dir_bin"] = backup_val_path_linux("dir_bin", p.get("dir_bin", "/opt/postgresql/pg96/bin"))
+        extra = ""
+        if p.get("host") not in (None, ""):
+            extra += " -h " + backup_val_host("host", p["host"])
+        porta = backup_val_porta("porta", p.get("porta"), opcional=True)
+        if porta is not None:
+            extra += " -p %d" % porta
+        vals["conn_extra"] = extra
+        vals["confere_copia"] = "1" if p.get("confere_copia") is True else "0"
+        # M-2 (complemento): 077 sempre; 027 só com o grupo do usuário do Samba que lê a pasta (nunca leitura p/ outros)
+        grupo = p.get("grupo")
+        if grupo in (None, ""):
+            vals["grupo"], vals["umask"] = "", "077"
+        elif isinstance(grupo, str) and BACKUP_RE_GRUPO.match(grupo):
+            vals["grupo"], vals["umask"] = grupo, "027"
+        else:
+            raise BackupParamInvalido("grupo")
+        for i, d in enumerate(backup_val_dias(p.get("dias")), 1):
+            vals["d%d" % i] = d
+    elif variante == "windows":
+        for k in ("dir_dump", "dir_bin", "dir_afv"):
+            if k not in p:
+                raise BackupParamInvalido(k, "ausente")
+            vals[k] = backup_val_path_win(k, p[k])
+        vals["host"] = backup_val_host("host", p.get("host", "127.0.0.1"))
+        vals["porta"] = str(backup_val_porta("porta", p.get("porta", 5432)))
+    else:
+        raise BackupParamInvalido("variante")
+    return vals
+
+
+def backup_preencher(modelo, vals):
+    def sub(m):
+        if m.group(1) not in vals:
+            raise BackupParamInvalido(m.group(1), "ausente")
+        return vals[m.group(1)]
+    out = re.sub(r"\{\{([a-z0-9_]+)\}\}", sub, modelo)
+    if "{{" in out or "}}" in out:
+        raise BackupParamInvalido("modelo", "marcador sem valor")
+    return out
+
+
+def backup_gerar_script(variante, params):
+    """API da E5: script padrão da C2 com os parâmetros conferidos. variante "linux" (backup.sh, LF, UTF-8) ou "windows"
+    (backup.bat, CRLF, ASCII). Devolve (texto, sha256 dos bytes gravados). Valor fora da lista branca = BackupParamInvalido
+    (o item sai do plano; backup_achado_param). Mesmos parâmetros = mesmo texto e mesmo SHA-256 (sem data nem versão)."""
+    vals = backup_script_valores(variante, params)
+    if variante == "linux":
+        texto = backup_preencher(BACKUP_SH_MODELO, vals)
+        dados = texto.encode("utf-8")
+    else:
+        texto = backup_preencher(BACKUP_BAT_MODELO, vals).replace("\r\n", "\n").replace("\n", "\r\n")
+        dados = texto.encode("ascii")
+    return texto, hashlib.sha256(dados).hexdigest()
+
+
+def backup_script_bytes(variante, texto):
+    """Bytes a gravar (o SHA-256 de backup_gerar_script é destes bytes)."""
+    return texto.encode("utf-8" if variante == "linux" else "ascii")
+
+
+def backup_script_item(variante, params):
+    """Para o plano (E5): {"ok": True, "texto", "sha256"} ou {"ok": False, "campo", "achado"} (parametro_invalido)."""
+    try:
+        texto, h = backup_gerar_script(variante, params)
+    except BackupParamInvalido as e:
+        return {"ok": False, "campo": e.campo, "achado": backup_achado_param(e.campo, e.codigo)}
+    return {"ok": True, "texto": texto, "sha256": h}
+
+
+def backup_pgpass(params):
+    """Uma linha do pgpass.conf / .pgpass: host:porta:banco:usuario:senha + LF. host/porta/banco/usuario pela lista
+    branca; senha com ':' e '\\' escapados, CR/LF/NUL (e vazia) recusados. A senha só existe em memória: não devolve
+    hash (seria publicável e daria ataque offline à senha)."""
+    p = params or {}
+    host = backup_val_host("host", p.get("host", "127.0.0.1"))
+    porta = backup_val_porta("porta", p.get("porta", 5432))
+    banco = backup_val_ident("banco", p.get("banco", "afv"))
+    usuario = backup_val_ident("usuario", p.get("usuario", "admin"))
+    senha = p.get("senha")
+    if not isinstance(senha, str) or not senha or any(c in senha for c in "\r\n\0"):
+        raise BackupParamInvalido("senha")
+    senha = senha.replace("\\", "\\\\").replace(":", "\\:")
+    return "%s:%d:%s:%s:%s\n" % (host, porta, banco, usuario, senha)
+
+
+# ---- parâmetros a partir do que a descoberta leu (script atual, db_config, pasta) ----
+BACKUP_TOK_RE = re.compile(r"""--(schema|exclude-table|table)=("[^"]*"|'[^']*'|[^\s"'>]+)""")
+
+
+def backup_tokens_script(text):
+    """Opções de schema/exclusão/tabela de cada pg_dump do script atual (legado ou C2), pelo nome do arquivo de saída:
+    Cescom (--schema=public e exclusões extras) e Laurencini preservam o que já tinham. Só devolve as listas achadas."""
+    acc = {}
+
+    def put(k, toks):
+        lst = acc.setdefault(k, [])
+        for t in toks:
+            if t not in lst:
+                lst.append(t)
+    for ln in (text or "").splitlines():
+        if not re.search(r"(?i)pg_dump", ln):
+            continue
+        m = re.search(r"(?i)--file=\"?([^\s\"]+)", ln)
+        if not m:
+            continue
+        f = m.group(1).lower()
+        toks = ["--%s=%s" % (k, v.strip("\"'")) for k, v in BACKUP_TOK_RE.findall(ln)]
+        sch = [t for t in toks if t.startswith("--schema=")]
+        exc = [t for t in toks if t.startswith("--exclude-table=")]
+        tab = [t for t in toks if t.startswith("--table=")]
+        if "dump_backup_c2_schema" in f:
+            put("schemas_c2", sch)
+        elif "dump_backup_c2_dados_admin" in f:
+            put("exclui_c2", exc)
+        elif "dump_backup_c2_dados_e1" in f:
+            put("tabs_e1", tab)
+        elif "dump_backup_c2" in f:
+            continue
+        elif f.endswith(".schema.backup"):
+            put("schemas", sch)
+        elif f.endswith(".dados.backup"):
+            put("schemas", sch)
+            put("exclui", exc)
+    return {k: v for k, v in acc.items() if v}
+
+
+def backup_dias_pasta(entradas):
+    """Montesion (date +%A): os 7 nomes que já estão na pasta, na ordem segunda..domingo, pelo dia da semana do mtime
+    de cada <nome>.dados.backup (o backup começa à meia-noite). entradas = [(nome_do_dia, mtime_epoch)]. Nome ambíguo
+    ou dia faltando = None (o chamador gera parametro_invalido em "dias")."""
+    por = {}
+    for nome, mt in entradas or ():
+        if not nome:
+            continue
+        wd = time.localtime(mt).tm_wday
+        if por.get(wd, nome) != nome:
+            return None
+        por[wd] = nome
+    if len(por) != 7 or len(set(por.values())) != 7:
+        return None
+    return [por[i] for i in range(7)]
+
+
+def backup_params(variante, script_text="", script_info=None, db=None, dir_afv="", dias=None, confere_copia=False,
+                  smb=None, pg_bin=None):
+    """Parâmetros do modelo a partir da descoberta: pasta e bin do script atual (backup_script_info), schemas/exclusões
+    do texto dele (backup_tokens_script), usuário/banco/porta do script ou do db_config (db = DbAgent.cfg), dias da
+    pasta (nomes por extenso), grupo do Samba (smb = backup_smb_acesso: umask 027 só com grupo) e, no Windows,
+    DIR_AFV_LOCAL. Não confere nada: backup_gerar_script aplica a lista branca.
+    Windows (M-11): dir_bin = pg_bin (pasta do serviço do PostgreSQL, backup_win_pg_bins / backup_fix_win_bin), nunca
+    o do script legado, que fica só para mostrar em dir_bin_legado."""
+    info = script_info or {}
+    db = db or {}
+    p = backup_tokens_script(script_text)
+    text = script_text or ""
+    m = re.search(r"(?im)(?:^|\s)(?:set\s+\"?)?PGUSER=\"?([^\s\"&]+)", text) or re.search(r"\s-U\s*([^\s\"]+)", text)
+    p["usuario"] = m.group(1) if m else (db.get("user") or "admin")
+    p["banco"] = db.get("database") or "afv"
+    if variante == "linux":
+        p["dir_dump"] = info.get("dir_dump") or "/home/c2/dump"
+        p["dir_bin"] = info.get("dir_bin") or "/opt/postgresql/pg96/bin"
+        if db.get("port") not in (None, "", 5432, "5432"):
+            p["porta"] = db.get("port")
+        if info.get("nomes") == "extenso":
+            p["dias"] = dias
+        p["confere_copia"] = bool(confere_copia)
+        if isinstance(smb, dict) and smb.get("umask") == "027" and smb.get("grupo"):
+            p["grupo"] = smb["grupo"]
+    else:
+        p["dir_dump"] = info.get("dir_dump") or ""
+        p["dir_bin"] = pg_bin or ""
+        p["dir_bin_legado"] = info.get("dir_bin") or ""
+        p["dir_afv"] = dir_afv or ""
+        m = re.search(r"(?im)^\s*set\s+\"?dbIP=\"?([^\s\"&]+)", text) or re.search(r"\s-h\s*([0-9A-Za-z.-]+)", text)
+        p["host"] = m.group(1) if m else (db.get("host") or "127.0.0.1")
+        p["porta"] = db.get("port") or 5432
+    for k in ("dir_dump", "dir_bin", "dir_afv", "dir_bin_legado"):
+        if isinstance(p.get(k), str):
+            p[k] = p[k].strip().strip('"')
+    return p
+
+
+# ---- tarefa_remota.bat (§6.3) ----
+# curl como comando: início, depois de espaço/barra/aspas/@/(/&/|/;/=, com ou sem .exe, seguido de fim, espaço, aspas,
+# ^ (continuação), &, | ou ) — sem diferenciar maiúsculas (M-2 do Sentinela: @curl, (curl, x&curl, CURL, curl ^)
+BACKUP_CURL_RE = re.compile(r"""(?i)(^|[\s\\/"@(&|;=])curl(\.exe)?"?(?=[\s"^&|)]|$)""")
+BACKUP_UNC_DIR_RE = re.compile(r"^\\\\([A-Za-z0-9.-]{1,253})((?:\\[A-Za-z0-9._$-]{1,80})+)\Z")
+BACKUP_COPIA_DIR_RE = re.compile(r"^(?:<DIR_AFV>|[A-Za-z]:)(?:\\[A-Za-z0-9 ._-]{1,80})+\Z")
+# destino de > / >> / 2> numa linha do cmd (o '>' de um marcador <DIR_AFV> não é redirecionamento)
+BACKUP_REDIR_RE = re.compile(r"""(?<![A-Za-z_])\d?>>?\s*("[^"]+"|(?:<[A-Z_]+>|[^\s"&|<>])+)""")
+BACKUP_MOVER_RE = re.compile(r"^(?:<DIR_AFV>|[A-Za-z]:)(?:\\[A-Za-z0-9._-]{1,80})+\.(?:log|txt)\Z")
+
+
+def backup_xcopy_dir(src):
+    """Origem do xcopy sem o curinga final: (pasta, curinga_total). \\\\h\\c2\\dump\\* e \\\\h\\c2\\dump = (pasta, True)."""
+    s = (src or "").strip().strip('"').rstrip("\\")
+    for suf in ("\\*.*", "\\*"):
+        if s.endswith(suf):
+            return s[:-len(suf)], True
+    if "*" in s or "?" in s:
+        return s.rsplit("\\", 1)[0], False
+    return s, True
+
+
+def backup_tarefa_transformar(bat, envio_http=None, so_envio=False):
+    """Transformações do §6.3 sobre o texto CRU do tarefa_remota.bat (marcadores <DIR_AFV> etc. preservados):
+    1-2. formas A/A2/B: grava o arquivo de 1 linha que chama /home/c2/c2_backup/backup.sh e troca só o -m do putty;
+    3. forma B: tira o apagar antigo (if errorlevel 0 + del/rm) e põe o bloco que apaga só depois de conferir a cópia
+       (P4), no compartilhamento do host do putty; origem do xcopy em outro host = não apaga nada (nota);
+    4. curl (todas as formas, inclusive C): ENVIO_HTTP "remover" (A-1) = linhas do curl saem e o arquivo para onde
+       elas redirecionavam (curl.log, texto cru com <DIR_AFV>) vai para "mover": a E5 leva para backup_fix/<aid>/
+       (o Desfazer devolve); "manter" = mesma linha com o erro no log (2>&1). xcopy com curinga parcial ganha a cópia
+       do c2_backup_status.txt e dos .log.
+    Devolve {"texto", "forma", "antes_sha256", "depois_sha256", "mudou", "notas", "confere_copia", "mover"} ou None
+    (forma "outro": sem item, só alerta). Valor fora da lista branca = BackupParamInvalido. Idempotente.
+    so_envio (E5): só o item 4 (tira o curl), para quem não instala o backup.sh no Linux (agente só no Windows com o
+    banco no Linux, forma C) ou quando a chamada do script C2 já está feita (vale também para a forma "outro")."""
+    envio = ENVIO_HTTP if envio_http is None else envio_http
+    if envio not in ENVIO_HTTP_OPCOES:
+        raise BackupParamInvalido("envio_http")
+    bat = bat if isinstance(bat, str) else ""
+    if "\0" in bat:
+        raise BackupParamInvalido("tarefa_bat", "caractere de controle")
+    info = backup_bat_info(bat)
+    forma = info["forma"]
+    if forma == "outro" and not so_envio:
+        return None
+    nl = "\r\n" if "\r\n" in bat else "\n"
+    lines = bat.splitlines()
+    notas = []
+    feito = "c2_backup_chamar.txt" in bat or so_envio
+    if forma in ("A", "A2", "B") and not feito:
+        idx = next((i for i, ln in enumerate(lines) if BACKUP_SSH_RE.search(ln) and BACKUP_M_RE.search(ln)), None)
+        if idx is None:
+            return None
+        m = BACKUP_M_RE.search(lines[idx])
+        a, b = m.span(1)
+        lines[idx] = lines[idx][:a] + '"' + BACKUP_CHAMAR + '"' + lines[idx][b:]
+        # " #": o CR do fim da linha (echo do cmd) vira comentário no sh remoto e não entra no nome do script
+        lines[idx:idx] = ['if not exist "<DIR_AFV>\\aplicativos\\temp\\" mkdir "<DIR_AFV>\\aplicativos\\temp"',
+                          'echo exec /bin/sh %s #> "%s"' % (BACKUP_SH_PATH, BACKUP_CHAMAR)]
+    confere = "C2 (forma B, P4)" in bat               # já transformada (a forma relida passa a ser A)
+    if forma == "B" and not confere and not so_envio:
+        lines, confere = backup_tarefa_forma_b(lines, info, notas)
+    if forma in ("A", "A2", "B") and info["xcopy_src"] and not so_envio:
+        src, total = backup_xcopy_dir(info["xcopy_src"])
+        if not total and "c2_backup_status.txt" not in bat:
+            dst = info["xcopy_dst"].strip().strip('"').rstrip("\\")
+            if not (BACKUP_UNC_DIR_RE.match(src) and (BACKUP_COPIA_DIR_RE.match(dst) or re.match(
+                    r"^[A-Za-z0-9._-]{1,80}(\\[A-Za-z0-9 ._-]{1,80})*\Z", dst))):
+                raise BackupParamInvalido("xcopy")
+            xi = next(i for i, ln in enumerate(lines) if BACKUP_XCOPY_RE.search(ln))
+            lines[xi + 1:xi + 1] = ['xcopy "%s\\c2_backup_status.txt" "%s\\" /Y' % (src, dst),
+                                    'xcopy "%s\\*.log" "%s\\" /Y' % (src, dst)]
+    out, mover, cont = [], [], False
+
+    def alvos(ln):                                        # curl.log (destino do > / 2>) -> lista "mover" da E5
+        for alvo in BACKUP_REDIR_RE.findall(ln):
+            alvo = alvo.strip('"')
+            if not BACKUP_MOVER_RE.match(alvo):
+                notas.append("saída do curl fora de uma pasta conhecida: não é movida")
+            elif alvo not in mover:
+                mover.append(alvo)
+    for ln in lines:
+        if cont:                                          # linha continuada (^ no fim) de um curl removido
+            cont = ln.rstrip().endswith("^")
+            alvos(ln)
+            continue
+        if envio == "remover" and re.match(r"(?i)^\s*(@?\s*rem\b|::)", ln) and re.search(r"(?i)curl", ln):
+            continue                                      # comentário que cita o curl também sai (nada pode sobrar)
+        if BACKUP_CURL_RE.search(ln) and not re.match(r"(?i)^\s*(rem\b|::)", ln):
+            if envio == "remover":
+                cont = ln.rstrip().endswith("^")
+                alvos(ln)
+                continue
+            if ">" in ln and not re.search(r"2>", ln):
+                ln = ln.rstrip() + " 2>&1"
+        out.append(ln)
+    texto = nl.join(out) + (nl if bat.endswith(("\n", "\r")) or not bat else "")
+    if envio == "remover" and re.search(r"(?i)curl", texto):
+        raise BackupEnvioNaoRemovido()
+    enc = lambda s: s.encode("utf-8", "replace")  # noqa: E731
+    return {"texto": texto, "forma": forma, "antes_sha256": hashlib.sha256(enc(bat)).hexdigest(),
+            "depois_sha256": hashlib.sha256(enc(texto)).hexdigest(), "mudou": texto != bat, "notas": notas,
+            "confere_copia": confere, "mover": mover}
+
+
+def backup_tarefa_forma_b(lines, info, notas):
+    """Forma B: remove o apagar antigo (bloco if errorlevel 0 de uma linha ou entre parênteses, del no compartilhamento
+    e plink/putty de rm depois do xcopy) e põe BACKUP_FORMA_B_BLOCO no lugar. Conteúdo inesperado no bloco = recusa
+    (o item sai do plano). Devolve (linhas, confere_copia)."""
+    xi = next((i for i, ln in enumerate(lines) if BACKUP_XCOPY_RE.search(ln)), None)
+    if xi is None:
+        raise BackupParamInvalido("tarefa_bat", "forma B sem xcopy")
+
+    def apaga(ln):
+        return bool(BACKUP_DEL_UNC_RE.search(ln) or (BACKUP_SSH_RE.search(ln) and re.search(r"(?i)\brm\s", ln)))
+    tirar, pos, i = set(), None, xi + 1
+    while i < len(lines):
+        ln = lines[i]
+        if BACKUP_ERRLV0_RE.search(ln):
+            pos = i if pos is None else pos
+            resto = BACKUP_ERRLV0_RE.split(ln, 1)[1].strip()
+            if resto.startswith("("):
+                j = i + 1
+                while j < len(lines) and lines[j].strip() != ")":
+                    corpo = lines[j].strip()
+                    if corpo and not re.match(r"(?i)^(echo\b|rem\b|::)", corpo) and not apaga(corpo):
+                        raise BackupParamInvalido("tarefa_bat", "bloco if errorlevel inesperado")
+                    j += 1
+                if j >= len(lines):
+                    raise BackupParamInvalido("tarefa_bat", "bloco if errorlevel sem fim")
+                tirar.update(range(i, j + 1))
+                i = j + 1
+                continue
+            if resto and not apaga(resto):
+                raise BackupParamInvalido("tarefa_bat", "if errorlevel inesperado")
+            tirar.add(i)
+        elif apaga(ln):
+            pos = i if pos is None else pos
+            tirar.add(i)
+        i += 1
+    src, total = backup_xcopy_dir(info["xcopy_src"])
+    dst = info["xcopy_dst"].strip().strip('"').rstrip("\\")
+    ssh = next((ln for ln in lines if BACKUP_SSH_RE.search(ln) and BACKUP_M_RE.search(ln)), "")
+    h = BACKUP_HOST_RE.search(ssh)
+    host = (h.group(1) or h.group(2)).lower() if h else ""
+    mu = BACKUP_UNC_DIR_RE.match(src)
+    ref = pos if pos is not None else xi + 1
+    novo = [ln for k, ln in enumerate(lines) if k not in tirar]
+    pos = ref - len([k for k in tirar if k < ref])
+    if not mu or not host or mu.group(1).lower() != host:
+        notas.append("origem do xcopy fora do host do putty: nada é apagado no Linux")
+        return novo, False
+    backup_val_host("xcopy", mu.group(1))
+    if not BACKUP_COPIA_DIR_RE.match(dst):
+        raise BackupParamInvalido("xcopy")
+    bloco = backup_preencher(BACKUP_FORMA_B_BLOCO, {"orig": src, "copia": dst}).rstrip("\n").split("\n")
+    novo[pos:pos] = bloco
+    return novo, True
+
+
+# ---- 2.37 E5: correção com Autorizo (docs/MONITOR_BACKUP.md §5 e §13: M-2, M-4..M-8, M-10, B-2, P8) ----
+# Plano: a cada ciclo o BackupKeeper monta a lista FECHADA de itens (tipos de BACKUP_FIX_TIPOS) e publica em
+# backup_status.correcao.plano com plano_sha256 = backup_digest das linhas (HMAC da chave local). Ordem
+# c2-backup-fix-v1 (tipo backup_fix em action_requests/{sid}/{aid}; esig da chave de ordens + nonce de uso único,
+# validade <= 15 min; o texto assinado amarra sid + aid + plano_sha256: uma assinatura nunca vale para outro servidor,
+# M-8). Execução: plano recalculado (diferente = plano_mudou), arquivos com o anterior guardado em
+# SYNC_DIR/backup_fix/<aid>/ (M-2: Linux root:c2 0750, lstat + openat O_NOFOLLOW|O_EXCL na pasta aberta; Windows: sem
+# link/junção, .novo/.c2ant e ACL do pgpass, M-6), --conferir/CONFERIR automático e só então o banco numa transação
+# (conexão c2_backup_fix, conjunto fechado de comandos com parâmetros ligados e condição do valor antigo, M-7).
+# Falhou qualquer passo = volta tudo (arquivos na ordem inversa; o banco nem chega a ser tocado ou é ROLLBACK).
+# Desfazer: nova ordem (acao desfazer, ref = aid) restaura cada item se o atual ainda é o gravado (senão mudou_depois);
+# backup_fix/<aid>/ é apagado aos 8 dias (M-5: o resultado passa a dizer que o Desfazer expirou).
+# Quem aplica (empresa com agente no Linux e no Windows, sem os dois no mesmo item; docs/MONITOR_BACKUP.md §5.4):
+#   - script_linux, smb_grupo: o agente do Linux (papel banco);
+#   - script_windows, pgpass: o agente do Windows com papel banco (forma C);
+#   - sobra_senha e o curl.log do envio_http: o agente do Windows (qualquer papel; os arquivos estão nele);
+#   - banco (tarefa_bat, envio_http na tarefa_remota, agenda_*, exec_travada, timeout_tarefa): quem lê a agenda
+#     (papel banco ou copia_agenda; papel único por empresa, §1). tarefa_bat (chamada do script C2 no Linux) só no
+#     agente do Linux, que instala e confere o backup.sh na mesma ordem.
+BACKUP_FIX_TAG = "c2-backup-fix-v1"
+BACKUP_FIX_APP = "c2_backup_fix"          # application_name da conexão de escrita (só durante a ordem)
+BACKUP_FIX_FILE = "backup_fix.json"       # SYNC_DIR: nonces (fsync antes de agir), resultados (8 dias), último
+BACKUP_FIX_DIR = "backup_fix"             # SYNC_DIR/backup_fix/<aid>/: anterior de cada item (Desfazer, 8 dias)
+BACKUP_FIX_MAN = "fix.json"               # manifesto da ordem dentro de backup_fix/<aid>/
+BACKUP_FIX_LOG = "server_monitor_backup.log"   # auditoria local (600), sem segredos
+BACKUP_FIX_TTL = 15 * 60 * 1000           # ms: expires_at <= ts + isto
+BACKUP_FIX_SKEW = 5 * 60 * 1000           # ms: ts aceito até isto à frente do relógio do Firebase
+BACKUP_FIX_KEEP = 8 * 86400               # s: backup_fix/<aid>/ e o resultado de cada aid (M-5)
+BACKUP_FIX_NONCE_KEEP = 2 * 86400 * 1000  # ms depois do expires_at em que o nonce ainda é guardado
+BACKUP_FIX_CHECK = 3600                   # s entre leituras de garantia de action_requests (o aviso backup_at antecipa)
+BACKUP_FIX_STMT_MS, BACKUP_FIX_LOCK_MS = 30000, 2000   # §2.2: statement_timeout / lock_timeout da escrita
+BACKUP_FIX_CONF_S = 120                   # s de prazo do backup.sh --conferir / backup.bat CONFERIR
+BACKUP_FIX_OUT = 2000                     # caracteres de saida em action_status (regras)
+BACKUP_FIX_RESUMO = 2000                  # caracteres do resumo do resultado em backup_actions/{aid}/agente
+BACKUP_FIX_TIMEOUT = 14400                # s: tarefa_remota.timeout novo (BL R22) e params do passo recriado
+BACKUP_FIX_EXEC_AGE = 20 * 3600           # s: linha de exec_tarefa_remota mais velha que isso = travada
+BACKUP_FIX_READ = 1 << 20                 # bytes: maior arquivo lido/guardado por item
+BACKUP_FIX_ROOT_UID = 0                   # Linux: dono exigido da pasta e do script (M-2; os testes trocam)
+BACKUP_FIX_TIPOS = ("script_linux", "script_windows", "pgpass", "sobra_senha", "smb_grupo", "tarefa_bat",
+                    "envio_http", "agenda_pausa", "agenda_tarefa", "agenda_horario", "exec_travada", "timeout_tarefa")
+BACKUP_FIX_ORDEM_ARQ = ("pgpass", "script_windows", "sobra_senha", "envio_http", "script_linux", "smb_grupo")
+BACKUP_FIX_ORDEM_DB = ("tarefa_bat", "envio_http", "timeout_tarefa", "agenda_tarefa", "agenda_pausa",
+                       "agenda_horario", "exec_travada")
+BACKUP_FIX_CONFERE = ("script_linux", "smb_grupo", "script_windows", "pgpass", "tarefa_bat")
+BACKUP_FIX_ACOES = ("corrigir", "desfazer")
+BACKUP_FIX_ITENS_RE = re.compile(r"^[a-z0-9_]{1,32}(,[a-z0-9_]{1,32}){0,15}\Z")
+BACKUP_FIX_KEYS = ("tipo", "acao", "itens", "plano_sha256", "ref", "ts", "expires_at", "nonce", "by", "by_name",
+                   "motivo", "esig")
+BACKUP_FIX_SOBRA_EXT = (".bat", ".cmd", ".sh", ".txt")
+BACKUP_FIX_SOBRA_RE = re.compile(r"(?i)PGPASSWORD=|-pw ")          # M-10
+BACKUP_FIX_SOBRA_MAX = 300                # entradas lidas de <DIR_AFV>\aplicativos
+BACKUP_FIX_SID_RE = re.compile(r"^S-1-5-(18|19|20|21(-[0-9]{1,10}){4})\Z")   # M-6: sistema, serviço ou usuário
+BACKUP_FIX_WELL = {"localsystem": "S-1-5-18", "nt authority\\system": "S-1-5-18",
+                   "nt authority\\localservice": "S-1-5-19", "nt authority\\local service": "S-1-5-19",
+                   "nt authority\\networkservice": "S-1-5-20", "nt authority\\network service": "S-1-5-20"}
+BACKUP_FIX_SVC_KEY = "SYSTEM\\CurrentControlSet\\Services"
+BACKUP_FIX_SVC_RE = re.compile(r"(?i)socket.?server")
+# M-7: o único SQL que a conexão c2_backup_fix executa (parâmetros sempre ligados; cada um com a condição do valor
+# antigo e contagem de linhas = 1, senão ROLLBACK). O DELETE da exec travada amarra cod + carimbo lido no plano +
+# idade > 20 h + nenhuma sessão pg_dump.
+BACKUP_FIX_SQL = {
+    "bat": "UPDATE admin.tarefa_remota SET bat = $1 WHERE cod = $2::numeric AND coalesce(bat, '') = $3",
+    "timeout": "UPDATE admin.tarefa_remota SET timeout = $1::numeric WHERE cod = $2::numeric AND timeout = $3::numeric",
+    "pausa": "UPDATE admin.agenda SET pausa = $1 WHERE cod = $2::numeric AND pausa = $3",
+    "hora": ("UPDATE admin.agenda SET hora = hora - (hora::time - $1::time) WHERE cod = $2::numeric AND "
+             "to_char(hora, 'HH24:MI') = $3"),
+    "passo": ("INSERT INTO admin.agenda_tarefa (cod, cod_agenda, seq, nome, objeto, params) SELECT (SELECT "
+              "coalesce(max(cod), 0) + 1 FROM admin.agenda_tarefa), $1::numeric, 1, 'TAREFAREMOTA', (SELECT objeto "
+              "FROM admin.agenda_tarefa WHERE cod_agenda = $1::numeric AND objeto IS NOT NULL ORDER BY seq LIMIT 1), $2 "
+              "WHERE EXISTS (SELECT 1 FROM admin.agenda WHERE cod = $1::numeric) AND NOT EXISTS (SELECT 1 FROM "
+              "admin.agenda_tarefa WHERE cod_agenda = $1::numeric AND (seq = 1 OR upper(nome) = 'TAREFAREMOTA')) "
+              "RETURNING cod::text"),
+    "passo_desfaz": ("DELETE FROM admin.agenda_tarefa WHERE cod = $1::numeric AND cod_agenda = $2::numeric AND "
+                     "upper(nome) = 'TAREFAREMOTA' AND params = $3"),
+    "exec": ("DELETE FROM admin.exec_tarefa_remota WHERE cod = $1::numeric AND cod_tarefa_remota = $2::numeric AND "
+             "timeout::text = $3 AND timeout - $4::int * interval '1 second' < now() - interval '20 hours' AND NOT "
+             "EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'pg_dump')"),
+}
+
+
+class BackupFixError(Exception):
+    """Ordem recusada ou passo que falhou: code = error.code de action_status (MONITOR_BACKUP.md §5.2/§5.3)."""
+
+    def __init__(self, code, msg, item=None, saida=None):
+        Exception.__init__(self, msg)
+        self.code, self.item, self.saida = code, item, saida
+
+
+def backup_fix_txt(s, n, linhas=False):
+    """B-2: texto puro publicável: sem caracteres de controle nem de formatação (Cc/Cf; com linhas, só o LF fica),
+    segredos mascarados (backup_mask) e no limite das regras."""
+    s = backup_mask(str(s if s is not None else ""))
+    out = []
+    for ch in s:
+        if linhas and ch == "\n":
+            out.append(ch)
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            out.append(" ")
+        else:
+            out.append(ch)
+    s = "".join(out)
+    s = "\n".join(" ".join(x.split()) for x in s.split("\n")) if linhas else " ".join(s.split())
+    return clip(s.strip(), n)
+
+
+def backup_fix_canon(sid, aid, d):
+    """Texto assinado (esig, c2-esig-v1) da ordem c2-backup-fix-v1: uma linha por campo (MONITOR_BACKUP.md §5.2)."""
+    return "\n".join([BACKUP_FIX_TAG, sid, aid, d["acao"], d["itens"], d["plano_sha256"], d.get("ref") or "",
+                      str(d["ts"]), str(d["expires_at"]), d["nonce"], d["by"], svc_sha(d.get("motivo") or "")])
+
+
+def backup_fix_valid(d):
+    """Ordem no formato do contrato (antes de conferir a assinatura)."""
+    if not (isinstance(d, dict) and d.get("tipo") == "backup_fix" and d.get("acao") in BACKUP_FIX_ACOES
+            and not set(d) - set(BACKUP_FIX_KEYS)):
+        return False
+    itens = d.get("itens")
+    if not (isinstance(itens, str) and BACKUP_FIX_ITENS_RE.match(itens)):
+        return False
+    ids = itens.split(",")
+    if ids != sorted(set(ids)):
+        return False
+    ref = d.get("ref") if d.get("ref") is not None else ""
+    if not isinstance(ref, str) or (d["acao"] == "corrigir" and ref) or (
+            d["acao"] == "desfazer" and not SVC_AID_RE.match(ref)):
+        return False
+    return (isinstance(d.get("plano_sha256"), str) and re.match(r"^[0-9a-f]{64}\Z", d["plano_sha256"]) is not None
+            and mesh_int(d.get("ts")) and d["ts"] >= 1 and mesh_int(d.get("expires_at"))
+            and d["ts"] < d["expires_at"] <= d["ts"] + BACKUP_FIX_TTL
+            and isinstance(d.get("nonce"), str) and MESH_NONCE_RE.fullmatch(d["nonce"]) is not None
+            and isinstance(d.get("esig"), str) and ESIG_RE.fullmatch(d["esig"]) is not None
+            and svc_text_ok(d.get("by"), 128, False)
+            and (d.get("by_name") is None or svc_text_ok(d["by_name"], 128))
+            and (d.get("motivo") is None or (isinstance(d["motivo"], str) and len(d["motivo"]) <= 500)))
+
+
+def backup_fix_item(tipo, alvo, resumo, antes, depois, **x):
+    """Item do plano. antes/depois = estado cru (interno; pode ser o SHA-256 de um texto com senha); publicado só o
+    HMAC (backup_digest) de cada um."""
+    return {"id": tipo, "tipo": tipo, "alvo": backup_fix_txt(alvo, 260), "resumo": backup_fix_txt(resumo, 500),
+            "antes": antes, "depois": depois, "antes_sha256": backup_digest("%s\0%s" % (tipo, antes)),
+            "depois_sha256": backup_digest("%s\0%s" % (tipo, depois)), "x": x}
+
+
+def backup_fix_plan_sha(items):
+    """plano_sha256 (§5.1): HMAC (backup_digest) das linhas item TAB id TAB tipo TAB alvo TAB antes_sha256 TAB
+    depois_sha256, em ordem de id, separadas por LF."""
+    lines = ["\t".join(["item", i["id"], i["tipo"], i["alvo"], i["antes_sha256"], i["depois_sha256"]])
+             for i in sorted(items, key=lambda i: i["id"])]
+    return backup_digest("\n".join(lines))
+
+
+def backup_tokens_c2(text):
+    """Parâmetros de um script C2 já instalado (o modelo não tem as opções nas linhas do pg_dump): listas, dias
+    (backup.sh) e host/porta (backup.bat). Senão a variante (Cescom, Montesion) se perderia na próxima conferência."""
+    out = {}
+    text = text or ""
+    for k, var in (("schemas", "SCHEMAS"), ("schemas_c2", "SCHEMAS_C2"), ("exclui", "EXCLUI"),
+                   ("exclui_c2", "EXCLUI_C2"), ("tabs_e1", "TABS_E1")):
+        m = re.search(r'(?m)^\s*(?:set\s+"%s=([^"\r\n]*)"|%s="([^"\r\n]*)")' % (var, var), text)
+        if m:
+            out[k] = (m.group(1) if m.group(1) is not None else m.group(2)).split()
+    if BACKUP_SH_ID in text:
+        dias = dict(re.findall(r'(?m)^\s*(?:[0-9]\) DIA="[^"]*";; )*?([1-7])\) DIA="([^"]*)";;', text))
+        for n, nome in re.findall(r'([1-7])\) DIA="([^"]*)";;', text):
+            dias[n] = nome
+        if len(dias) == 7:
+            lst = [dias[str(i)] for i in range(1, 8)]
+            if lst != list(BACKUP_DIAS_PADRAO):
+                out["dias"] = lst
+    if BACKUP_BAT_ID in text:
+        for k, var in (("host", "PGHOST"), ("porta", "PGPORT"), ("usuario", "PGUSER")):
+            m = re.search(r'(?m)^\s*set\s+"%s=([^"\r\n]*)"' % var, text)
+            if m:
+                out[k] = m.group(1)
+    return out
+
+
+def backup_fix_senha_bat(text):
+    """PGPASSWORD do backup.bat legado (só em memória, para o pgpass.conf). None = sem senha no texto."""
+    m = re.search(r'(?im)^\s*set\s+"?PGPASSWORD=([^"\r\n]*)"?\s*$', text or "")
+    return m.group(1) if m and m.group(1) else None
+
+
+def backup_fix_segredos(*texts):
+    """Valores de -pw / PGPASSWORD dos textos (para tirar da saída do --conferir e de qualquer erro)."""
+    out = []
+    for t in texts:
+        for r in BACKUP_MASK_RES:
+            for m in r.finditer(t or ""):
+                v = m.group(2).strip().strip('"')
+                if len(v) >= 3 and v not in out:
+                    out.append(v)
+    return out
+
+
+def backup_fix_scrub(text, secrets=(), n=BACKUP_FIX_OUT):
+    """Saída/erro publicável (P8): segredos conhecidos, KEY=valor de segredo e -pw/PGPASSWORD trocados por ***."""
+    return backup_fix_txt(mw_scrub(str(text or ""), secrets), n, linhas=True)
+
+
+def backup_fix_sha(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else "ausente"
+
+
+def backup_fix_win_acct_ok(sid, tipo):
+    """M-6: conta aceita na ACL do pgpass: LocalSystem/LocalService/NetworkService ou o SID de um USUÁRIO (tipo 1 do
+    LookupAccountName). Grupo, alias, bem conhecido amplo (Everyone, Users, Authenticated Users, BUILTIN) = não."""
+    if not isinstance(sid, str) or not BACKUP_FIX_SID_RE.match(sid):
+        return False
+    return sid in ("S-1-5-18", "S-1-5-19", "S-1-5-20") or tipo == 1
+
+
+def backup_fix_win_lookup(name):
+    """(sid, tipo) de uma conta pelo LookupAccountNameW (advapi32); None = não achou. tipo 1 = usuário."""
+    advapi, k32 = win_dll("advapi32"), win_dll("kernel32")
+    if advapi is None:
+        return None
+    try:
+        sid = ctypes.create_string_buffer(68)
+        n_sid, n_dom = ctypes.c_uint32(68), ctypes.c_uint32(256)
+        dom = ctypes.create_unicode_buffer(256)
+        use = ctypes.c_uint32()
+        if not advapi.LookupAccountNameW(None, ctypes.c_wchar_p(name), sid, ctypes.byref(n_sid), dom,
+                                         ctypes.byref(n_dom), ctypes.byref(use)):
+            return None
+        txt = ctypes.c_wchar_p()
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(txt)):
+            return None
+        v = txt.value
+        if k32 is not None:
+            k32.LocalFree(txt)
+        return v, use.value
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def backup_fix_win_svc_account():
+    """Conta do serviço do SocketServer (quem roda o tarefa_remota.bat e precisa ler o pgpass.conf): no registro, o
+    serviço cujo nome ou ImagePath tem "SocketServer"; ObjectName (vazio = LocalSystem). (sid, nome) ou None."""
+    if winreg is None:
+        return None
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, BACKUP_FIX_SVC_KEY, 0, winreg.KEY_READ)
+    except OSError:
+        return None
+    found = None
+    with root:
+        for i in range(5000):
+            try:
+                name = winreg.EnumKey(root, i)
+            except OSError:
+                break
+            try:
+                with winreg.OpenKey(root, name, 0, winreg.KEY_READ) as k:
+                    img = str(winreg.QueryValueEx(k, "ImagePath")[0] or "")
+                    if not (BACKUP_FIX_SVC_RE.search(name) or BACKUP_FIX_SVC_RE.search(img)):
+                        continue
+                    try:
+                        acct = str(winreg.QueryValueEx(k, "ObjectName")[0] or "")
+                    except OSError:
+                        acct = ""
+            except OSError:
+                continue
+            found = acct or "LocalSystem"
+            break
+    if found is None:
+        return None
+    sid = BACKUP_FIX_WELL.get(found.lower())
+    if sid:
+        return sid, found
+    r = backup_fix_win_lookup(found)
+    if r and backup_fix_win_acct_ok(r[0], r[1]):
+        return r[0], found
+    return None
+
+
+def backup_fix_win_sddl(sid, directory=False):
+    """M-6: DACL protegida (herança desligada): SYSTEM + Administradores (controle total) + a conta do serviço
+    (leitura); pasta com OICI (o que for criado dentro herda a mesma)."""
+    if not BACKUP_FIX_SID_RE.match(sid or ""):
+        raise BackupFixError("sem_permissao", "conta do serviço fora do formato aceito (M-6)")
+    f = "OICI" if directory else ""
+    extra = "" if sid == "S-1-5-18" else "(A;%s;FR;;;%s)" % (f, sid)
+    return "D:P(A;%s;FA;;;SY)(A;%s;FA;;;BA)%s" % (f, f, extra)
+
+
+def pg_vnum_text(num):
+    """server_version_num legível: 90624 = 9.6.24, 160016 = 16.16."""
+    if not isinstance(num, int) or num <= 0:
+        return "?"
+    return "%d.%d.%d" % (num // 10000, num // 100 % 100, num % 100) if num < 100000 else "%d.%d" % (num // 10000, num % 10000)
+
+
+def backup_fix_write(path, data):
+    """Bytes num arquivo privado (600; Windows: ACL do SYNC_DIR), com fsync, sem seguir link (mkstemp + replace)."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix="-" + os.path.basename(path))
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if IS_WINDOWS:
+            win_private_acl(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def backup_fix_read(path, limit=BACKUP_FIX_READ):
+    """Conteúdo de um arquivo COMUM (sem seguir link; backup_open). None = ausente; outro tipo = sem_permissao."""
+    if not os.path.lexists(path):
+        return None
+    fd = backup_open(path)
+    if fd is None:
+        raise BackupFixError("sem_permissao", "não é um arquivo comum (link?): %s" % path)
+    try:
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise BackupFixError("sem_permissao", "arquivo grande demais para guardar: %s" % path)
+    return data
+
+
+def backup_fix_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & WIN_REPARSE)
+
+
+def backup_fix_c2_gid():
+    """gid do grupo c2 (grupo primário do usuário c2). None = sem o usuário (o script não pode ser do grupo dele)."""
+    u = backup_user_c2()
+    return u.pw_gid if u is not None else None
+
+
+def backup_fix_group_gid(name):
+    try:
+        import grp
+        return grp.getgrnam(name).gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+def backup_fix_group_name(gid):
+    try:
+        import grp
+        return grp.getgrgid(gid).gr_name
+    except (ImportError, KeyError, OverflowError):
+        return str(gid)
+
+
+_O_DIR = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def backup_fix_linux_dir(create, sobra=None):
+    """M-2: fd da pasta BACKUP_HOME/c2_backup aberta sem seguir link, dono root (BACKUP_FIX_ROOT_UID) e grupo c2,
+    0750 (criada assim se faltar e create). Link, não pasta ou outro dono = sem_permissao. (fd, criada) ou (None,
+    False) se não existe e não é para criar."""
+    gid = backup_fix_c2_gid()
+    if gid is None:
+        raise BackupFixError("sem_permissao", "sem o usuário c2 neste servidor")
+    try:
+        hst = os.lstat(BACKUP_HOME)
+    except OSError:
+        raise BackupFixError("sem_permissao", "pasta %s não existe" % BACKUP_HOME)
+    if not stat.S_ISDIR(hst.st_mode):
+        raise BackupFixError("sem_permissao", "%s não é uma pasta (link?)" % BACKUP_HOME)
+    hfd = os.open(BACKUP_HOME, os.O_RDONLY | _O_DIR)
+    try:
+        created = False
+        try:
+            st = os.stat("c2_backup", dir_fd=hfd, follow_symlinks=False)
+        except FileNotFoundError:
+            if not create:
+                return None, False
+            os.mkdir("c2_backup", 0o700, dir_fd=hfd)
+            created = True
+            st = os.stat("c2_backup", dir_fd=hfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            raise BackupFixError("sem_permissao", "c2_backup não é uma pasta (link?)")
+        dfd = os.open("c2_backup", os.O_RDONLY | _O_DIR, dir_fd=hfd)
+    finally:
+        os.close(hfd)
+    try:
+        fst = os.fstat(dfd)
+        if (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
+            raise BackupFixError("sem_permissao", "c2_backup trocada durante a conferência")
+        if created:
+            os.fchown(dfd, BACKUP_FIX_ROOT_UID, gid)
+        fst = os.fstat(dfd)
+        if fst.st_uid != BACKUP_FIX_ROOT_UID:
+            raise BackupFixError("sem_permissao", "c2_backup não é do root (dono uid %d)" % fst.st_uid)
+        if fst.st_gid != gid:
+            os.fchown(dfd, -1, gid)
+        if stat.S_IMODE(fst.st_mode) != 0o750:
+            os.fchmod(dfd, 0o750)
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd, created
+
+
+def backup_fix_put_linux(path, data, save, sobra):
+    """Grava (data) ou apaga (None) BACKUP_HOME/c2_backup/<nome> como root:c2 0750 (M-2): pasta aberta sem seguir
+    link, arquivo existente conferido (comum, do root), <nome>.novo por openat O_CREAT|O_EXCL|O_NOFOLLOW + fsync +
+    rename na mesma pasta. save(anterior) roda antes de qualquer troca. Devolve (anterior, pasta_criada)."""
+    name = os.path.basename(path)
+    if os.path.normpath(os.path.dirname(path)) != os.path.normpath(os.path.join(BACKUP_HOME, "c2_backup")):
+        raise BackupFixError("sem_permissao", "caminho fora de %s/c2_backup" % BACKUP_HOME)
+    dfd, created = backup_fix_linux_dir(data is not None)
+    if dfd is None:
+        save(None)
+        return None, False
+    try:
+        cur = None
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != BACKUP_FIX_ROOT_UID:
+                raise BackupFixError("sem_permissao", "%s não é um arquivo comum do root" % name)
+            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
+            try:
+                cur = b"".join(iter(lambda: os.read(fd, 1 << 16), b""))
+            finally:
+                os.close(fd)
+        save(cur)
+        tmp = name + ".novo"
+        try:
+            tst = os.stat(tmp, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            tst = None
+        if tst is not None:                               # M-4: sobra de uma ordem interrompida
+            sob = b""
+            if stat.S_ISREG(tst.st_mode):
+                fd = os.open(tmp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+                try:
+                    sob = os.read(fd, BACKUP_FIX_READ)
+                finally:
+                    os.close(fd)
+            sobra(tmp, sob)
+            os.unlink(tmp, dir_fd=dfd)
+        if data is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) |
+                         getattr(os, "O_CLOEXEC", 0), 0o700, dir_fd=dfd)
+            try:
+                os.write(fd, data)
+                os.fchown(fd, BACKUP_FIX_ROOT_UID, backup_fix_c2_gid())
+                os.fchmod(fd, 0o750)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        elif st is not None:
+            os.unlink(name, dir_fd=dfd)
+        with contextlib.suppress(OSError):
+            os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return cur, created
+
+
+def backup_fix_put_win(path, data, save, sobra, sddl=None, sddl_dir=None):
+    """Windows: grava (data) ou tira (None) um arquivo de <DIR_AFV> sem seguir link/junção (pasta e arquivo), por
+    <arq>.novo (O_EXCL) e, havendo anterior, <arq>.c2ant antes do replace (apagado em seguida: o conteúdo já está em
+    backup_fix, M-4). sddl/sddl_dir = ACL protegida do arquivo e da pasta (pgpass, M-6; a pasta é criada com ela).
+    Devolve (anterior, pasta_criada)."""
+    if backup_unc(path) or not os.path.isabs(path):
+        raise BackupFixError("sem_permissao", "caminho recusado: %s" % path)
+    parent = os.path.dirname(path)
+    created = False
+    if not os.path.lexists(parent):
+        if sddl_dir is None or data is None:
+            raise BackupFixError("sem_permissao", "pasta não existe: %s" % parent)
+        os.mkdir(parent)
+        created = True
+    pst = os.lstat(parent)
+    if not stat.S_ISDIR(pst.st_mode) or backup_fix_reparse(pst):
+        raise BackupFixError("sem_permissao", "não é uma pasta (link/junção?): %s" % parent)
+    if sddl_dir is not None and data is not None and not win_private_acl(parent, directory=True, sddl=sddl_dir):
+        raise BackupFixError("sem_permissao", "não aplicou a ACL da pasta %s" % parent)
+    cur = None
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or backup_fix_reparse(st):
+            raise BackupFixError("sem_permissao", "não é um arquivo comum (link/junção?): %s" % path)
+        cur = backup_fix_read(path)
+    save(cur)
+    novo, ant = path + ".novo", path + ".c2ant"
+    for sob in (novo, ant):                               # M-4: sobras de uma ordem interrompida
+        if os.path.lexists(sob):
+            st = os.lstat(sob)
+            sobra(sob, backup_fix_read(sob) if stat.S_ISREG(st.st_mode) and not backup_fix_reparse(st) else b"")
+            os.unlink(sob)
+    if data is not None:
+        fd = os.open(novo, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) |
+                     getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if sddl is not None and not win_private_acl(novo, sddl=sddl):
+            os.unlink(novo)
+            raise BackupFixError("sem_permissao", "não aplicou a ACL de %s" % path)
+        if cur is not None:
+            os.replace(path, ant)
+        os.replace(novo, path)
+        if cur is not None:
+            os.unlink(ant)
+    elif cur is not None:
+        os.unlink(path)
+    return cur, created
+
+
+BACKUP_FIX_WIN_EXES = ("pg_dump.exe", "psql.exe", "pg_restore.exe")   # o que o backup.bat roda (M-11)
+BACKUP_FIX_DIRBIN_RE = re.compile(r'(?im)^[ \t]*set[ \t]+"DIRBIN=([^"\r\n]*)"[ \t]*\r?$')
+
+
+def backup_fix_win_bin(bins=None):
+    """M-11: (pasta, None) da 1ª pasta do PostgreSQL EM EXECUÇÃO (backup_win_pg_bins: ImagePath do serviço) com
+    pg_dump.exe, psql.exe e pg_restore.exe de origem confiável (backup_trusted_exe); senão ("", motivo)."""
+    why = "nenhum serviço do PostgreSQL encontrado"
+    for d in (backup_win_pg_bins() if bins is None else bins):
+        bad = [x for x in BACKUP_FIX_WIN_EXES if backup_trusted_exe(os.path.join(d, x)) is None]
+        if not bad:
+            return d, None
+        why = "%s sem origem confiável em %s" % (", ".join(bad), d)
+    return "", why
+
+
+def backup_fix_win_trust(bat, dir_afv, dir_bin):
+    """M-11: None = pode rodar como SYSTEM: os três executáveis de dir_bin com backup_trusted_exe e, quando existem, o
+    backup.bat e <DIR_AFV>\\aplicativos\\c2_backup com win_obj_trusted (dono SYSTEM/Administradores, ninguém mais
+    grava, sem junção). Senão o motivo."""
+    if not dir_bin:
+        return "sem a pasta dos programas do PostgreSQL"
+    bad = [x for x in BACKUP_FIX_WIN_EXES if backup_trusted_exe(os.path.join(dir_bin, x)) is None]
+    if bad:
+        return "%s sem origem confiável em %s" % (", ".join(bad), dir_bin)
+    c2dir = backup_win_path("<DIR_AFV>\\aplicativos\\c2_backup", dir_afv) if dir_afv else ""
+    for p in (bat, c2dir):
+        if p and os.path.lexists(p):
+            why = win_obj_trusted(p, owners=BACKUP_TRUST_SIDS)
+            if why:
+                return why
+    return None
+
+
+def backup_fix_run(argv, timeout=BACKUP_FIX_CONF_S):
+    """§5.3 item 5: backup.sh --conferir (Linux como c2: setpriv quando root, ambiente mínimo com o HOME do c2 para o
+    ~/.pgpass) ou backup.bat CONFERIR (Windows, como o agente). (rc, saída) — saída ainda NÃO filtrada."""
+    env, pre, preexec = None, [], None
+    if IS_WINDOWS:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PG")}
+    else:
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+               "HOME": os.environ.get("HOME") or "/"}
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            user = backup_user_c2()
+            if user is None:
+                return 127, "ERRO: sem o usuário c2 para conferir o script"
+            env.update(HOME=user.pw_dir, USER="c2", LOGNAME="c2")
+            pre = backup_setpriv(user) or []
+            if not pre:
+                def drop():
+                    os.setgid(user.pw_gid)
+                    os.initgroups("c2", user.pw_gid)
+                    os.setuid(user.pw_uid)
+                preexec = drop
+    try:
+        p = subprocess.run(pre + list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, env=env, timeout=timeout, close_fds=True,
+                           preexec_fn=preexec, cwd=os.path.dirname(argv[-2]) or None if len(argv) > 1 else None,
+                           creationflags=0x08000000 if IS_WINDOWS else 0)
+    except subprocess.TimeoutExpired:
+        return 124, "ERRO: a conferência passou do prazo de %d s" % timeout
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return 126, "ERRO: a conferência não executou (%s)" % type(e).__name__
+    return p.returncode, (p.stdout or b"").decode("utf-8", "replace")[-8000:]
+
+
+# 2.37 (Sentinela, 2026-12-07): no Windows a correção fica travada no código, nem backup.fix true liga. O backup.bat
+# novo herdaria a ACL da pasta (ACE OI/IO de terceiros: win_obj_trusted não as vê) e roda como SYSTEM. Sai na 2.37.1
+# com a DACL protegida (D:P) no .novo, conferência do próprio arquivo e do pai (docs/MONITOR_BACKUP.md §5.4).
+BACKUP_FIX_WIN_LOCK = True
+
+
+class BackupFixer:
+    """E5 dentro da thread 'backup' (BackupKeeper): plano publicado em backup_status.correcao e ordens c2-backup-fix-v1
+    (corrigir/desfazer) de action_requests/{sid} (só tipo backup_fix; ServiceKeeper/MeshKeeper/MwKeeper pulam).
+    Uma ordem por vez; nonce e aid gravados com fsync antes de agir (nunca reexecuta); resultado em
+    action_status/{sid}/{aid} + backup_actions/{aid}/agente (só acréscimo) e em backup_status.correcao.ultimo."""
+
+    def __init__(self, keeper):
+        self.k = keeper
+        self.path = os.path.join(keeper.cloud.dir, BACKUP_FIX_FILE)
+        self.base = os.path.join(keeper.cloud.dir, BACKUP_FIX_DIR)
+        self.force, self.next_at = True, 0.0
+        self.secrets = []
+        self.st = self.load()
+        self.plan_last = None
+
+    # ---- estado ----
+    def load(self):
+        d = read_json(self.path)
+        d = d if isinstance(d, dict) else {}
+        st = {"nonces": {}, "res": {}, "ultimo": None}
+        if isinstance(d.get("nonces"), dict):
+            st["nonces"] = {n: e for n, e in d["nonces"].items() if MESH_NONCE_RE.fullmatch(n) and mesh_int(e)}
+        if isinstance(d.get("res"), dict):
+            st["res"] = {a: r for a, r in d["res"].items()
+                         if SVC_AID_RE.match(a) and isinstance(r, dict) and mesh_int(r.get("t"))}
+        if isinstance(d.get("ultimo"), dict) and SVC_AID_RE.match(str(d["ultimo"].get("aid"))):
+            st["ultimo"] = d["ultimo"]
+        return st
+
+    def save(self):
+        os.makedirs(self.k.cloud.dir, mode=0o700, exist_ok=True)
+        write_private(self.path, json.dumps(self.st, separators=(",", ":")), durable=True)
+
+    def say(self, s):
+        self.k.say(backup_fix_scrub(s, self.secrets, 1000))
+
+    def log(self, s):
+        """Auditoria local (server_monitor_backup.log, 600): uma linha por evento, sem segredos."""
+        line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), backup_fix_scrub(s, self.secrets, 1000).replace(
+            "\n", " | "))
+        with contextlib.suppress(OSError):
+            fd = os.open(os.path.join(self.k.ident.base, BACKUP_FIX_LOG), os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                         getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+
+    def enabled(self):
+        """Correção ligada = sync.backup_fix (local) E agent_config backup.fix (central, assinado; padrão false). No
+        Windows, desligada sempre até a 2.37.1 (BACKUP_FIX_WIN_LOCK, decisão do Sentinela)."""
+        if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
+            return False
+        return bool(self.k.ident.sync_cfg()["backup_fix"]) and self.k.fix_on()
+
+    def wake(self):
+        self.force = True
+
+    # ---- plano (§5.1) ----
+    def plan(self, papel, db, d, cfg):
+        """Itens de correção deste agente (lista fechada; quem aplica cada um no cabeçalho da seção). Lê só arquivos
+        pequenos (script, pgpass, *.bat de aplicativos) e o que o ciclo já leu do banco. {"items": {id: item}, "sha",
+        "ach": [achados parametro_invalido]}."""
+        items, ach = [], []
+
+        def recusa(e):
+            a = backup_achado_param(e.campo, e.codigo)
+            if a not in ach:
+                ach.append(a)
+        win = IS_WINDOWS
+        if papel not in ("banco", "copia", "copia_agenda") or (papel != "banco" and not win):
+            return self.pack(items, ach)
+        ag = db.get("agenda")
+        agenda_role = papel in ("banco", "copia_agenda")
+        bat = ag["bat"] if ag else ""
+        binfo = backup_bat_info(bat) if ag else {"defeitos": [], "forma": "outro"}
+        sc = d.get("script") or {}
+        lv = self.k.st["verif"].get("lv")
+        bat_def = [x for x in binfo["defeitos"] if x not in ("xcopy_sem_h", "envio_http")]
+        want = lv in (1, 2) or bool(sc.get("defeitos")) or bool(bat_def)
+        tr_full = tr_env = None
+        if ag and agenda_role:
+            try:
+                tr_full = backup_tarefa_transformar(bat)
+            except BackupParamInvalido as e:
+                recusa(e)
+            try:
+                tr_env = backup_tarefa_transformar(bat, so_envio=True)
+            except BackupParamInvalido as e:
+                recusa(e)
+        script_item = script_ok = None
+        if not win and papel == "banco":
+            confere = bool(tr_full and tr_full["confere_copia"]) or "C2 (forma B, P4)" in bat
+            script_item, script_ok = self.plan_script_linux(d, db, cfg, confere, want, recusa)
+            if script_item:
+                items.append(script_item)
+            it = self.plan_smb(d, script_item, script_ok)
+            if it:
+                items.append(it)
+            if tr_full and tr_full["mudou"] and (not tr_env or tr_full["texto"] != tr_env["texto"]) and (
+                    script_item or script_ok):
+                items.append(self.bat_item("tarefa_bat", ag, bat, tr_full, []))
+            elif tr_env and tr_env["mudou"]:
+                items.append(self.bat_item("envio_http", ag, bat, tr_env, []))
+        if win:
+            dir_afv = d.get("dir_afv") or ""
+            if papel == "banco":
+                for it in self.plan_script_windows(d, db, cfg, want, recusa):
+                    items.append(it)
+            files = self.curl_logs(d, tr_env, dir_afv)
+            if papel == "copia" and BACKUP_CURL_RE.search(bat or ""):
+                files = []                                # o curl ainda roda (o agente do Linux tira primeiro)
+            if (tr_env and tr_env["mudou"]) or files:
+                items.append(self.bat_item("envio_http", ag, bat, tr_env if tr_env and tr_env["mudou"] else None,
+                                           files))
+            it = self.plan_sobra(d, bat, dir_afv, [i for i in items if i["tipo"] == "script_windows"])
+            if it:
+                items.append(it)
+        if agenda_role:
+            items += self.plan_agenda(ag, db)
+        return self.pack(items, ach)
+
+    def pack(self, items, ach):
+        return {"items": {i["id"]: i for i in items}, "sha": backup_fix_plan_sha(items) if items else "", "ach": ach}
+
+    @staticmethod
+    def doc_of(plan):
+        if not plan or not plan["items"]:
+            return None
+        return {"sha256": plan["sha"], "itens": {i: {k: it[k] for k in ("tipo", "alvo", "resumo", "antes_sha256",
+                                                                         "depois_sha256")}
+                                                 for i, it in sorted(plan["items"].items())}}
+
+    def params_linux(self, d, db, cfg, confere):
+        path = d.get("script_path") or ""
+        text = (backup_read(path) or "") if path else ""
+        info = dict(d.get("script") or {})
+        if not info.get("dir_dump"):
+            info["dir_dump"] = d.get("dir") or ""
+        if not (info.get("dir_bin") and os.path.isfile(os.path.join(info["dir_bin"], "pg_dump"))):
+            bins = backup_postmaster_bins()
+            if bins:
+                info["dir_bin"] = bins[0]
+        dias = None
+        if info.get("nomes") == "extenso" and d.get("dir"):
+            s = backup_scan(d["dir"]) or {"dumps": []}
+            dias = backup_dias_pasta([(x["nome"][:-len(".dados.backup")], x["mtime"] / 1000.0) for x in s["dumps"]
+                                      if x["tipo"] == "dados" and x["dia"]])
+        dbp = {"database": cfg.get("dbname") or "afv"}
+        if backup_db_local(cfg) and cfg.get("port"):
+            dbp["port"] = cfg.get("port")
+        p = backup_params("linux", text if BACKUP_SH_ID not in text else "", info, dbp, dias=dias,
+                          confere_copia=confere, smb=d.get("smb"))
+        if BACKUP_SH_ID in text:                          # script C2 já instalado: a variante dele vale
+            p.update(backup_tokens_c2(text))
+            m = re.search(r'(?m)^CONN="-U ([a-z_][a-z0-9_]*)', text)
+            if m:
+                p["usuario"] = m.group(1)
+        return p
+
+    def plan_script_linux(self, d, db, cfg, confere, want, recusa):
+        params = self.params_linux(d, db, cfg, confere)
+        gen = backup_script_item("linux", params)
+        path = os.path.join(BACKUP_HOME, "c2_backup", "backup.sh")
+        try:
+            cur = backup_fix_read(path)
+        except BackupFixError:
+            cur = b"\0link"                               # link/não comum: o item aparece e a execução recusa (M-2)
+        if not gen["ok"]:
+            recusa(BackupParamInvalido(gen["campo"]))
+            return None, False
+        h = backup_fix_sha(cur)
+        if h == gen["sha256"]:
+            return None, True
+        c2 = cur is not None and BACKUP_SH_ID.encode() in cur
+        if not (want or c2 or confere):
+            return None, False
+        try:
+            mt = backup_when(int(os.lstat(path).st_mtime * 1000)) if cur is not None else ""
+        except OSError:
+            mt = ""
+        de = ("substitui o script C2 alterado à mão desde %s" % mt if c2 else
+              "substitui o arquivo atual (guardado para o Desfazer)" if cur is not None else "arquivo novo")
+        res = ("Grava o script de backup padrão da C2 (%s) em %s, dono root, grupo c2, 0750: pasta do dump %s, "
+               "programas %s, usuário %s, dias %s%s%s; %s. O script legado deixa de ser chamado (item tarefa_bat)."
+               % (BACKUP_SH_ID, path, params.get("dir_dump"), params.get("dir_bin"), params.get("usuario"),
+                  ",".join(params.get("dias") or BACKUP_DIAS_PADRAO),
+                  "; confere a cópia do Windows antes de apagar (forma B)" if confere else "",
+                  "; arquivos legíveis pelo grupo %s (Samba)" % params["grupo"] if params.get("grupo") else "", de))
+        data = backup_script_bytes("linux", gen["texto"])
+        return backup_fix_item("script_linux", path, res, h, gen["sha256"], path=path, data=data.decode("utf-8"),
+                               kind="linux"), False
+
+    def plan_smb(self, d, script_item, script_ok):
+        """M-2 (complemento): Samba com outro usuário = pasta do dump do grupo dele, setgid, 2750 (como root)."""
+        smb = d.get("smb") or {}
+        grupo = smb.get("grupo") if smb.get("umask") == "027" else ""
+        path = d.get("dir") or ""
+        if not grupo or not BACKUP_RE_GRUPO.match(grupo) or not path or not (script_item or script_ok):
+            return None
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        antes = "%s:%o" % (backup_fix_group_name(st.st_gid), stat.S_IMODE(st.st_mode))
+        depois = "%s:%o" % (grupo, 0o2750)
+        if antes == depois:
+            return None
+        res = ("Pasta do dump %s passa para o grupo %s com setgid (2750): o usuário do Samba (%s) lê os dumps; "
+               "nunca leitura para outros. Antes: %s." % (path, grupo, smb.get("usuario") or "-", antes))
+        return backup_fix_item("smb_grupo", path, res, antes, depois, path=path, grupo=grupo)
+
+    def plan_script_windows(self, d, db, cfg, want, recusa):
+        out = []
+        path = d.get("script_path") or ""
+        dir_afv = d.get("dir_afv") or ""
+        if not path or not dir_afv:
+            return out
+        try:
+            cur = backup_fix_read(path)
+        except BackupFixError:
+            return out
+        text = cur.decode("utf-8", "replace") if cur is not None else ""
+        if cur is not None:
+            for enc in ("utf-8", "cp1252"):
+                with contextlib.suppress(UnicodeDecodeError):
+                    text = cur.decode(enc)
+                    break
+        c2 = BACKUP_BAT_ID in text
+        info = dict(d.get("script") or {})
+        # M-11: o backup.bat roda como SYSTEM (CONFERIR) e pelo SocketServer: programas só da pasta do serviço do
+        # PostgreSQL e com origem confiável, e o próprio bat e a pasta c2_backup sem gravação para outros
+        pg_bin, why = backup_fix_win_bin()
+        why = why or backup_fix_win_trust(path, dir_afv, pg_bin)
+        if why:
+            self.log("script_windows fora do plano (bin_nao_confiavel): %s" % why)
+            recusa(BackupBinNaoConfiavel(why))
+            return out
+        p = backup_params("windows", text if not c2 else "", info, {"port": cfg.get("port"), "host": cfg.get("host")},
+                          dir_afv=dir_afv, pg_bin=pg_bin)
+        if c2:
+            p.update(backup_tokens_c2(text))
+        gen = backup_script_item("windows", p)
+        if not gen["ok"]:
+            recusa(BackupParamInvalido(gen["campo"]))
+            return out
+        h = backup_fix_sha(cur)
+        script = None
+        if h != gen["sha256"] and (want or c2):
+            res = ("Troca %s pelo script padrão da C2 (%s): pasta do dump %s, programas %s, banco %s@%s:%s, sem senha "
+                   "no texto (usa o pgpass.conf); %s." % (path, BACKUP_BAT_ID, p.get("dir_dump"),
+                                                         p.get("dir_bin") + (
+                                                             " (o script antigo usava %s)" % p["dir_bin_legado"]
+                                                             if p.get("dir_bin_legado") and p["dir_bin_legado"].lower()
+                                                             != p["dir_bin"].lower() else ""),
+                                                         p.get("usuario"), p.get("host"), p.get("porta"),
+                                                         "substitui o script C2 alterado à mão" if c2 else
+                                                         "o anterior (com a senha) vai para a pasta protegida do agente"))
+            script = backup_fix_item("script_windows", path, res, h, gen["sha256"], path=path,
+                                     data=backup_script_bytes("windows", gen["texto"]).decode("ascii"), kind="win",
+                                     dir_bin=pg_bin)
+        # pgpass.conf (M-6): com a troca do script ou se o script C2 está lá e o pgpass falta/difere
+        senha = backup_fix_senha_bat(text) or (cfg.get("password") if p.get("usuario") == cfg.get("user") else None)
+        pg_path = backup_win_path("<DIR_AFV>\\aplicativos\\c2_backup\\pgpass.conf", dir_afv)
+        if senha and pg_path and (script or c2):
+            try:
+                linha = backup_pgpass(dict(p, senha=senha))
+            except BackupParamInvalido as e:
+                recusa(e)
+                linha = None
+            acct = backup_fix_win_svc_account() if linha else None
+            if linha and acct is None:
+                recusa(BackupParamInvalido("conta_servico", "conta do SocketServer não aceita (M-6)"))
+            elif linha:
+                try:
+                    pcur = backup_fix_read(pg_path)
+                except BackupFixError:
+                    pcur = b"\0link"
+                dados = linha.encode("utf-8")
+                ph, nh = backup_fix_sha(pcur), backup_fix_sha(dados) + "|" + acct[0]
+                if ph + "|" + acct[0] != nh or script is not None:
+                    res = ("Grava %s (host:porta:banco:usuário:senha, a senha lida do backup.bat atual) com ACL só "
+                           "SYSTEM, Administradores e a conta do serviço do SocketServer (%s), herança desligada, "
+                           "também na pasta c2_backup." % (pg_path, acct[1]))
+                    out.append(backup_fix_item("pgpass", pg_path, res, ph, nh, path=pg_path, data=linha, sid=acct[0],
+                                               kind="win", senha=senha))
+        elif script is not None and not senha:
+            recusa(BackupParamInvalido("senha", "sem senha no backup.bat para o pgpass.conf"))
+            script = None
+        if script is not None:
+            out.append(script)
+        return out
+
+    def curl_logs(self, d, tr_env, dir_afv):
+        """Windows: arquivos de saída do curl (curl.log) para backup_fix/<aid>/ (A-1): os destinos de redirecionamento
+        do curl no tarefa_remota (lista mover) e o curl.log da pasta do dump; só arquivo comum dentro de <DIR_AFV> ou
+        da pasta do dump, .log/.txt."""
+        cands = []
+        for alvo in (tr_env or {}).get("mover") or []:
+            cands.append(backup_win_path(alvo, dir_afv))
+        if d.get("dir"):
+            cands.append(backup_ci_path(os.path.join(d["dir"], "curl.log")))
+        roots = [os.path.normcase(os.path.realpath(x)) for x in (dir_afv, d.get("dir")) if x and not backup_unc(x)]
+        out = []
+        for p in cands:
+            if not p or backup_unc(p) or not p.lower().endswith((".log", ".txt")):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            real = os.path.normcase(os.path.realpath(p))
+            if (stat.S_ISREG(st.st_mode) and not backup_fix_reparse(st) and real not in out
+                    and any(real.startswith(r.rstrip("\\/") + os.sep) for r in roots)):
+                out.append(p)
+        return out
+
+    def bat_item(self, tipo, ag, bat, tr, files):
+        """tarefa_bat (chamada do script C2 + forma B + curl) ou envio_http (só o curl; com files = curl.log)."""
+        files = [p for i, p in enumerate(files or []) if os.path.normcase(p) not in {os.path.normcase(q) for q in files[:i]}]
+        partes, antes, depois = [], [], []
+        x = {"files": files, "cod": ag["tarefa"] if ag else ""}
+        if tr is not None:
+            x.update(bat_old=bat, bat_new=tr["texto"])
+            antes.append(hashlib.sha256(bat.encode("utf-8", "replace")).hexdigest())
+            depois.append(hashlib.sha256(tr["texto"].encode("utf-8", "replace")).hexdigest())
+            if tipo == "tarefa_bat":
+                partes.append("tarefa_remota %s passa a chamar /home/c2/c2_backup/backup.sh pelo putty (host, usuário "
+                              "e senha do putty intactos)" % ag["tarefa"])
+                if tr["confere_copia"]:
+                    partes.append("só apaga no Linux o que foi conferido na cópia do Windows (tamanho e SHA-256)")
+            if backup_envio_http(bat) or BACKUP_CURL_RE.search(bat):
+                partes.append("tira o envio HTTP (curl) da tarefa_remota %s" % ag["tarefa"])
+            partes += [n for n in tr["notas"]][:2]
+        for p in files:
+            data = backup_fix_read(p) or b""
+            antes.append("%s=%s" % (os.path.basename(p).lower(), backup_fix_sha(data)))
+            depois.append("%s=ausente" % os.path.basename(p).lower())
+        if files:
+            partes.append("leva %s para a pasta protegida do agente (o Desfazer devolve)"
+                          % ", ".join(os.path.basename(p) for p in files))
+        alvo = "admin.tarefa_remota:%s" % ag["tarefa"] if tr is not None else (files[0] if files else "")
+        res = "; ".join(partes) + "."
+        return backup_fix_item(tipo, alvo, res[0].upper() + res[1:], "|".join(antes), "|".join(depois), **x)
+
+    def plan_sobra(self, d, bat, dir_afv, scripts):
+        """M-10: *.bat/*.cmd/*.sh/*.txt de <DIR_AFV>\\aplicativos (sem subpastas) com PGPASSWORD= ou '-pw ' vão para
+        backup_fix/<aid>/ (o Desfazer devolve). Fora: o que o tarefa_remota ainda chama e o script trocado na mesma
+        ordem (vai junto com o item dele). O resumo leva só os nomes."""
+        apl = backup_win_path("<DIR_AFV>\\aplicativos", dir_afv) if dir_afv else ""
+        if not apl:
+            return None
+        try:
+            names = sorted(os.listdir(apl))[:BACKUP_FIX_SOBRA_MAX]
+        except OSError:
+            return None
+        skip = {os.path.normcase(os.path.basename(s["x"]["path"])) for s in scripts}
+        low = (bat or "").lower()
+        found = []
+        for n in names:
+            if not n.lower().endswith(BACKUP_FIX_SOBRA_EXT) or os.path.normcase(n) in skip or n.lower() in low:
+                continue
+            p = os.path.join(apl, n)
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode) or backup_fix_reparse(st) or st.st_size > BACKUP_FIX_READ:
+                    continue
+                data = backup_fix_read(p)
+            except (OSError, BackupFixError):
+                continue
+            if data and BACKUP_FIX_SOBRA_RE.search(data.decode("latin-1")):
+                found.append((n, p, backup_fix_sha(data)))
+        if not found:
+            return None
+        res = ("Leva para a pasta protegida do agente %d arquivo(s) de %s com senha no texto (PGPASSWORD ou -pw): %s. "
+               "O Desfazer devolve." % (len(found), apl, ", ".join(n for n, _, _ in found)))
+        return backup_fix_item("sobra_senha", apl, res, "|".join("%s=%s" % (n.lower(), h) for n, _, h in found),
+                               "|".join("%s=ausente" % n.lower() for n, _, _ in found), files=[p for _, p, _ in found])
+
+    def plan_agenda(self, ag, db):
+        out = []
+        if ag is None:
+            it = self.plan_passo(db)
+            return [it] if it else []
+        cod, nome = ag["cod"], ag["nome"]
+        if ag["pausa"]:
+            out.append(backup_fix_item("agenda_pausa", "admin.agenda:%s" % cod, "Tira a pausa da agenda de backup %s "
+                                       "(%s): pausa S -> N." % (cod, nome), "S", "N", cod=cod))
+        m = backup_hm(ag["hora"])
+        if m is not None and m >= 23 * 60:                # P11: execuções às 23:00 voltam para 00:00
+            out.append(backup_fix_item("agenda_horario", "admin.agenda:%s" % cod, "Volta o horário da agenda de backup "
+                                       "%s (%s) de %s para 00:00." % (cod, nome, ag["hora"]), ag["hora"], "00:00",
+                                       cod=cod))
+        if ag["timeout"] is not None and ag["timeout"] < 3600:
+            out.append(backup_fix_item("timeout_tarefa", "admin.tarefa_remota:%s" % ag["tarefa"], "Timeout da "
+                                       "tarefa_remota %s de %d s para %d s (o RemoteTasker mataria o backup)."
+                                       % (ag["tarefa"], ag["timeout"], BACKUP_FIX_TIMEOUT), str(ag["timeout"]),
+                                       str(BACKUP_FIX_TIMEOUT), cod=ag["tarefa"], old=ag["timeout"]))
+        tout = ag["timeout"] or 0
+        for rc, carimbo, ts in db.get("exec_rows") or []:
+            age = (db["now"] - (ts - tout * 1000)) // 1000
+            if age > BACKUP_FIX_EXEC_AGE and re.match(r"^[0-9]{1,18}\Z", rc):
+                out.append(backup_fix_item("exec_travada", "admin.exec_tarefa_remota:%s" % rc,
+                                           "Apaga a linha travada %s da fila exec_tarefa_remota (tarefa %s, iniciada "
+                                           "há %d h, sem pg_dump em execução): a agenda volta a rodar o backup."
+                                           % (rc, ag["tarefa"], age // 3600), "%s|%s" % (rc, carimbo), "ausente",
+                                           cod=rc, carimbo=carimbo, tarefa=ag["tarefa"], tout=tout))
+                break
+        return out
+
+    def plan_passo(self, db):
+        """agenda_tarefa: a tarefa_remota de backup ficou sem agenda. Agenda = a do ajuste (agent_config agenda_cod)
+        ou a única sem TAREFAREMOTA com "backup"/"rotinas periódicas" no nome; o passo 1 precisa estar livre.
+        Agenda inexistente/ambígua = só o alerta."""
+        orf = [k for k, (b, _) in sorted((db.get("tarefas") or {}).items()) if BACKUP_BAT_HINT.search(b)]
+        rows = db.get("sem_passo") or []
+        if not orf or not rows:
+            return None
+        want = self.k.acfg_get("agenda_cod")
+        if want is not None:
+            cands = [r for r in rows if r[0] == str(want)]
+        else:
+            cands = [r for r in rows if re.search(r"(?i)backup|rotinas\s+peri", r[1] or "")]
+        if len(cands) != 1 or "1" in (cands[0][2] or "").split(",") or not cands[0][0].isdigit():
+            return None
+        cod, nome = cands[0][0], cands[0][1]
+        params = "%s %d" % (orf[0], BACKUP_FIX_TIMEOUT)
+        return backup_fix_item("agenda_tarefa", "admin.agenda_tarefa:%s" % cod, "Recria o passo 1 TAREFAREMOTA %s na "
+                               "agenda %s (%s), que perdeu a tarefa de backup." % (params, cod, nome), "ausente",
+                               "TAREFAREMOTA %s" % params, agenda=cod, params=params)
+
+    # ---- ordens ----
+    def due(self, now):
+        return self.force or now >= self.next_at
+
+    def poll(self, now=None):
+        """Lê action_requests/{sid} (só tipo backup_fix) e atende uma ordem por vez. True = atendeu alguma."""
+        now = time.time() if now is None else now
+        self.force, self.next_at = False, now + BACKUP_FIX_CHECK
+        key = order_keys() or None
+        try:
+            reqs = self.k.live.get("action_requests/" + self.k.sid, timeout=15)
+        except CloudError as e:
+            self.say("Backup: não leu os pedidos de correção da central (%s)" % e)
+            self.next_at = now + 300
+            return False
+        done = False
+        if isinstance(reqs, dict):
+            now_ms = self.k.live.server_now() * 1000
+            self.st["nonces"] = {n: e for n, e in self.st["nonces"].items() if e + BACKUP_FIX_NONCE_KEEP > now_ms}
+            for aid in sorted(reqs):
+                if self.k.stop_ev.is_set():
+                    break
+                d = reqs[aid]
+                if isinstance(d, dict) and d.get("tipo") == "backup_fix" and SVC_AID_RE.match(aid):
+                    self.handle(aid, d, key)
+                    done = True
+        self.prune()
+        return done
+
+    def check(self, aid, d, key, now_ms):
+        if isinstance(d, dict) and "esig" not in d:
+            raise BackupFixError("assinatura", "ordem sem esig" + (" (%s)" % ESIG_OLD if "sig" in d else ""))
+        if not backup_fix_valid(d):
+            raise BackupFixError("formato", "ordem fora do formato (acao %s)" % clip(str(d.get("acao")), 20))
+        if key is None:
+            raise BackupFixError("chave_ausente", "agente sem chave de ordens embutida (ORDER_KEYS)")
+        if not esig_verify(backup_fix_canon(self.k.sid, aid, d), d["esig"]):
+            raise BackupFixError("assinatura", "assinatura (esig) da ordem não confere")
+        if d["expires_at"] <= now_ms:
+            raise BackupFixError("vencido", "ordem vencida (expires_at)")
+        if d["ts"] > now_ms + BACKUP_FIX_SKEW:
+            raise BackupFixError("vencido", "ordem com ts à frente do relógio do Firebase")
+        if d["nonce"] in self.st["nonces"]:
+            raise BackupFixError("repetido", "nonce já usado")
+        if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
+            raise BackupFixError("windows_2371", "correção do backup no Windows só a partir da 2.37.1 (permissões "
+                                 "protegidas do script); nada foi alterado")
+        if not self.k.ident.sync_cfg()["backup_fix"]:
+            raise BackupFixError("desligado", "correção do backup desligada neste servidor (sync.backup_fix)")
+        if not self.k.fix_on():
+            raise BackupFixError("desligado", "correção do backup desligada pela central (agent_config backup.fix)")
+
+    def handle(self, aid, d, key):
+        prev = self.st["res"].get(aid)
+        if prev is not None:                              # já atendida (o PATCH anterior falhou): reenvia
+            res = prev.get("r") if isinstance(prev.get("r"), dict) else {
+                "state": "erro", "error": {"code": "repetido", "message": "ordem já recebida; a execução anterior foi "
+                                                                         "interrompida"}}
+            self.finish(aid, res, d, store=False)
+            return
+        try:
+            self.check(aid, d, key, self.k.live.server_now() * 1000)
+        except BackupFixError as e:
+            self.say("Backup: ordem de correção %s recusada (%s: %s)" % (aid, e.code, e))
+            self.log("ordem %s recusada: %s (%s)" % (aid, e.code, e))
+            self.finish(aid, {"state": "recusado", "error": {"code": e.code, "message": backup_fix_txt(e, 300)}}, d,
+                        store=False)
+            return
+        # nonce e aid guardados (fsync) antes de agir: daqui em diante a ordem nunca roda de novo
+        self.st["nonces"][d["nonce"]] = d["expires_at"]
+        self.st["res"][aid] = {"t": int(time.time()), "r": None}
+        self.save()
+        self.say("Backup: ordem %s aceita (%s %s, %s)" % (aid, d["acao"], d["itens"],
+                                                          backup_fix_txt(d.get("by_name") or "-", 64)))
+        self.log("ordem %s aceita: %s itens=%s por %s (%s)" % (aid, d["acao"], d["itens"], d.get("by") or "-",
+                                                               backup_fix_txt(d.get("by_name") or "-", 64)))
+        t0 = time.time()
+        self.put_state(aid, {"state": "aceito"})
+        try:
+            res = self.execute(aid, d)
+        except BackupFixError as e:
+            res = {"state": "erro", "error": {"code": e.code, "message": backup_fix_scrub(e, self.secrets, 300)}}
+            if e.item:
+                res["item"] = e.item
+            if e.saida:
+                res["saida"] = backup_fix_scrub(e.saida, self.secrets)
+        except Exception as e:                            # nunca deixa a ordem sem resposta
+            res = {"state": "erro", "error": {"code": "falhou", "message": backup_fix_scrub(
+                "%s: %s" % (type(e).__name__, e), self.secrets, 300)}}
+        res["ms"] = int((time.time() - t0) * 1000)
+        self.log("ordem %s: %s%s" % (aid, res["state"], " (%s: %s)" % (res["error"]["code"], res["error"]["message"])
+                                     if res.get("error") else ""))
+        self.secrets = []
+        self.st["ultimo"] = {"aid": aid, "acao": d["acao"], "resultado": res["state"], "at": int(time.time() * 1000)}
+        if res.get("error"):
+            self.st["ultimo"]["code"] = res["error"]["code"]
+        self.finish(aid, res, d)
+        self.k.disc_at = 0.0                              # backup_status com o resultado e o plano novo já
+        self.k.wake_ev.set()
+
+    def put_state(self, aid, doc):
+        try:
+            self.k.live.patch("", {"action_status/%s/%s" % (self.k.sid, aid): dict(doc, at={".sv": "timestamp"})},
+                              timeout=15)
+        except CloudError as e:
+            self.say("Backup: não gravou o estado da ordem %s (%s)" % (aid, e))
+
+    def finish(self, aid, res, d, store=True):
+        """action_status + remoção do pedido num PATCH só; depois o registro do agente em backup_actions/{aid}/agente
+        (só acréscimo, PATCH à parte: sem o registro da central a regra recusa e o resultado não pode cair junto)."""
+        if store and aid in self.st["res"]:
+            self.st["res"][aid]["r"] = res
+            self.save()
+        pub = {k: v for k, v in res.items() if k in ("state", "error", "item", "saida", "ms")}
+        try:
+            self.k.live.patch("", {"action_status/%s/%s" % (self.k.sid, aid): dict(pub, at={".sv": "timestamp"}),
+                                   "action_requests/%s/%s" % (self.k.sid, aid): None}, timeout=15)
+        except CloudError as e:
+            self.say("Backup: não gravou o resultado da ordem %s (%s)" % (aid, e))
+        prev = self.st["res"].get(aid) or {}
+        if prev.get("aud") or res.get("state") == "recusado" and not isinstance(d, dict):
+            return
+        doc = {"state": res["state"], "at": {".sv": "timestamp"},
+               "acao": d.get("acao") if d.get("acao") in BACKUP_FIX_ACOES else "corrigir",
+               "resumo": backup_fix_txt(res.get("resumo") or (res.get("error") or {}).get("message") or res["state"],
+                                        BACKUP_FIX_RESUMO, linhas=True)}
+        if res.get("itens"):
+            doc["itens"] = res["itens"]
+        if res.get("error"):
+            doc["error"] = {"code": res["error"]["code"], "message": res["error"]["message"]}
+        if res.get("desfazer_ate"):
+            doc["desfazer_ate"] = res["desfazer_ate"]
+        try:
+            self.k.live.patch("", {"backup_actions/%s/agente" % aid: doc}, timeout=15)
+            if aid in self.st["res"]:
+                self.st["res"][aid]["aud"] = True
+                self.save()
+        except CloudError as e:
+            self.say("Backup: backup_actions/%s sem o registro do agente (%s)" % (aid, e))
+
+    def prune(self):
+        now = time.time()
+        old = [a for a, v in self.st["res"].items() if now - v["t"] > BACKUP_FIX_KEEP]
+        for a in old:
+            del self.st["res"][a]
+        try:
+            names = os.listdir(self.base)
+        except OSError:
+            names = []
+        for n in names:                                    # M-5: o anterior de cada aid vive 8 dias
+            p = os.path.join(self.base, n)
+            man = read_json(os.path.join(p, BACKUP_FIX_MAN))
+            at = man.get("at") if isinstance(man, dict) and mesh_int(man.get("at")) else None
+            if at is None:
+                with contextlib.suppress(OSError):
+                    at = int(os.lstat(p).st_mtime * 1000)
+            if at is not None and now * 1000 - at > BACKUP_FIX_KEEP * 1000:
+                shutil.rmtree(p, ignore_errors=True)
+                self.log("backup_fix/%s apagado (8 dias): o Desfazer desta correção expirou" % n)
+        if old:
+            self.save()
+
+    def ultimo_doc(self):
+        u = self.st["ultimo"]
+        if not isinstance(u, dict):
+            return None
+        doc = {k: u[k] for k in ("aid", "acao", "resultado", "at", "code") if u.get(k) not in (None, "")}
+        man = self.manifest(u["aid"]) if u.get("acao") == "corrigir" and u.get("resultado") == "concluido" else None
+        if man is not None:
+            doc["desfazer"], doc["desfazer_ate"] = "disponivel", man["at"] + BACKUP_FIX_KEEP * 1000
+        elif u.get("acao") == "corrigir" and u.get("resultado") == "concluido":
+            doc["desfazer"] = "expirado"
+        else:
+            doc["desfazer"] = "indisponivel"
+        return doc
+
+    # ---- execução (§5.3) ----
+    def fix_dir(self, aid):
+        os.makedirs(self.k.cloud.dir, mode=0o700, exist_ok=True)
+        os.makedirs(self.base, mode=0o700, exist_ok=True)
+        p = os.path.join(self.base, aid)
+        if os.path.lexists(p):
+            shutil.rmtree(p, ignore_errors=True)
+        os.mkdir(p, 0o700)
+        if IS_WINDOWS:
+            win_private_acl(self.base, directory=True)
+            win_private_acl(p, directory=True)
+        return p
+
+    def manifest(self, aid):
+        if not SVC_AID_RE.match(aid or ""):
+            return None
+        m = read_json(os.path.join(self.base, aid, BACKUP_FIX_MAN))
+        return m if isinstance(m, dict) and mesh_int(m.get("at")) and isinstance(m.get("itens"), dict) else None
+
+    def save_man(self, bdir, man):
+        backup_fix_write(os.path.join(bdir, BACKUP_FIX_MAN), json.dumps(man, separators=(",", ":")).encode("utf-8"))
+
+    def fresh_plan(self, c):
+        """Plano recalculado na hora da ordem (leituras novas do banco e do disco)."""
+        k = self.k
+        local = backup_db_local(c)
+        try:
+            cand, motivo, db = k.read_db(c, local)
+        finally:
+            k.close_pg()
+        papel = k.st["papel"] or cand
+        k.disc_at = 0.0
+        d = k.discover(papel, db, time.time()) if papel != "sem_banco" else {}
+        plan = self.plan(papel, db, d, c)
+        plan.update(db=db, d=d, papel=papel)
+        return plan
+
+    def busy(self, plan):
+        """ocupado = o backup está rodando agora (linha recente na fila exec_tarefa_remota ou status executando)."""
+        db, ag = plan["db"], plan["db"].get("agenda")
+        tout = (ag or {}).get("timeout") or 0
+        for _, _, ts in db.get("exec_rows") or []:
+            if (db["now"] - (ts - tout * 1000)) // 1000 <= BACKUP_FIX_EXEC_AGE:
+                return True
+        if db.get("exec") and not db.get("exec_rows"):
+            return True
+        p = (plan["d"] or {}).get("dir")
+        if p:
+            f = os.path.join(os.path.realpath(p), "c2_backup_status.txt")
+            with contextlib.suppress(OSError):
+                if time.time() - os.lstat(f).st_mtime < BACKUP_FIX_EXEC_AGE and \
+                        backup_status_txt(f).get("estado") == "executando":
+                    return True
+        return False
+
+    def execute(self, aid, d):
+        c = self.k.db.cfg
+        if c is None:
+            raise BackupFixError("sem_config", "agente ainda sem a configuração do banco (db_config)")
+        self.secrets = [s for s in (c.get("password"),) if s]
+        if d["acao"] == "desfazer":
+            return self.undo(aid, d, c)
+        plan = self.fresh_plan(c)
+        for it in plan["items"].values():
+            x = it["x"]
+            self.secrets += backup_fix_segredos(x.get("bat_old"), x.get("bat_new"))
+            if it["tipo"] == "pgpass":
+                self.secrets.append(x["senha"])     # crua: a linha do pgpass tem ':' e '\\' escapados (Info 1)
+        if plan["sha"] != d["plano_sha256"]:
+            raise BackupFixError("plano_mudou", "o plano mudou desde a aprovação (recalculado agora); confira de novo")
+        ids = d["itens"].split(",")
+        miss = [i for i in ids if i not in plan["items"]]
+        if miss:
+            raise BackupFixError("plano_mudou", "item fora do plano: %s" % ",".join(miss)[:200])
+        if self.busy(plan):
+            raise BackupFixError("ocupado", "backup em execução agora; tente depois que ele terminar")
+        its = [plan["items"][i] for i in ids]
+        tipos = {i["tipo"] for i in its}
+        if "tarefa_bat" in tipos and "script_linux" not in tipos and "script_linux" in plan["items"]:
+            raise BackupFixError("dependencia", "tarefa_bat exige o script C2 (script_linux) na mesma ordem",
+                                 item="tarefa_bat")
+        if "script_windows" in tipos and "pgpass" in plan["items"] and "pgpass" not in tipos:
+            raise BackupFixError("dependencia", "script_windows exige o pgpass.conf (pgpass) na mesma ordem",
+                                 item="script_windows")
+        if not IS_WINDOWS and tipos & {"script_linux", "smb_grupo"} and hasattr(os, "geteuid") and \
+                os.geteuid() != BACKUP_FIX_ROOT_UID:
+            raise BackupFixError("sem_permissao", "o agente precisa rodar como root para gravar o script do backup")
+        bdir = self.fix_dir(aid)
+        man = {"aid": aid, "acao": "corrigir", "at": int(time.time() * 1000), "plano_sha256": d["plano_sha256"],
+               "by": d.get("by") or "", "itens": {}}
+        self.save_man(bdir, man)
+        self.put_state(aid, {"state": "aplicando"})
+        recs, touched = [], []
+        saida = ""
+        try:
+            for tipo in BACKUP_FIX_ORDEM_ARQ:
+                it = next((i for i in its if i["tipo"] == tipo), None)
+                if it is None:
+                    continue
+                for rec in self.apply_files(it, bdir, touched):
+                    recs.append(rec)
+                    man["itens"].setdefault(it["id"], {"tipo": it["tipo"], "recs": []})["recs"].append(rec)
+                    self.save_man(bdir, man)
+            if tipos & set(BACKUP_FIX_CONFERE):
+                self.put_state(aid, {"state": "conferindo"})
+                saida = self.conferir(plan, its)
+            stmts = self.db_stmts(its)
+            if stmts:
+                rows = self.db_tx(c, [(i, s, p) for i, s, p, _ in stmts], "plano_mudou")
+                for (iid, name, params, undo), r in zip(stmts, rows):
+                    if name == "passo" and r and undo:
+                        undo = ("passo_desfaz", [r[0][0]] + undo[1][1:])
+                    rec = {"op": "db", "stmt": name, "undo": list(undo) if undo else None}
+                    man["itens"].setdefault(iid, {"tipo": iid, "recs": []})["recs"].append(rec)
+                self.save_man(bdir, man)
+        except BaseException:
+            for rec in reversed(recs):
+                try:
+                    self.rollback(rec, bdir)
+                except Exception as e2:                   # nunca para no meio: o que não voltou vai no erro
+                    self.say("Backup: não voltou %s (%s)" % (rec.get("path"), e2))
+                    self.log("FALHA ao voltar %s: %s" % (rec.get("path"), e2))
+            self.sweep(touched, bdir)
+            man["itens"], man["voltou"] = {}, True
+            with contextlib.suppress(OSError):
+                self.save_man(bdir, man)
+            shutil.rmtree(bdir, ignore_errors=True)
+            raise
+        self.sweep(touched, bdir)
+        resumo = ["Correção aplicada (%d item(ns)); o próximo backup roda na agenda de hoje à noite." % len(its)]
+        resumo += ["%s: %s" % (i["id"], i["resumo"]) for i in its]
+        saida = backup_fix_scrub(saida, self.secrets) if saida else ""
+        if saida.strip():
+            resumo.append("Conferência: " + saida.strip().splitlines()[0])
+        man["fim"] = int(time.time() * 1000)
+        self.save_man(bdir, man)
+        res = {"state": "concluido", "itens": d["itens"], "resumo": backup_fix_scrub("\n".join(resumo), self.secrets,
+                                                                                    BACKUP_FIX_RESUMO),
+               "desfazer_ate": man["at"] + BACKUP_FIX_KEEP * 1000}
+        if saida:
+            res["saida"] = saida
+        return res
+
+    def apply_files(self, it, bdir, touched):
+        """Recs (desfazíveis) dos arquivos de um item; cada um já gravado em backup_fix/<aid>/ antes da troca."""
+        x, tipo, out = it["x"], it["tipo"], []
+        if tipo in ("script_linux", "script_windows"):
+            data = x["data"].encode("utf-8" if tipo == "script_linux" else "ascii")
+            out.append(self.put_file(x["kind"], x["path"], data, bdir, it["id"]))
+            touched.append(x["path"])
+        elif tipo == "pgpass":
+            out.append(self.put_file("win", x["path"], x["data"].encode("utf-8"), bdir, it["id"],
+                                     sddl=backup_fix_win_sddl(x["sid"]),
+                                     sddl_dir=backup_fix_win_sddl(x["sid"], directory=True)))
+            touched.append(x["path"])
+        elif tipo in ("sobra_senha", "envio_http"):
+            for i, p in enumerate(x.get("files") or []):
+                out.append(self.put_file("win", p, None, bdir, "%s_%d" % (it["id"], i)))
+                touched.append(p)
+        elif tipo == "smb_grupo":
+            out.append(self.set_perm(x["path"], x["grupo"]))
+        return out
+
+    def put_file(self, kind, path, data, bdir, tag, sddl=None, sddl_dir=None):
+        rec = {"op": "write", "kind": kind, "path": path, "saved": None, "after": backup_fix_sha(data),
+               "sddl": sddl, "created_dir": False}
+
+        def save(cur):
+            if cur is not None:
+                name = tag + ".ant"
+                backup_fix_write(os.path.join(bdir, name), cur)
+                rec["saved"], rec["before"] = name, backup_fix_sha(cur)
+            else:
+                rec["before"] = "ausente"
+
+        def sobra(p, data_):
+            sd = os.path.join(bdir, "sobras")
+            os.makedirs(sd, mode=0o700, exist_ok=True)
+            backup_fix_write(os.path.join(sd, "%d_%s" % (len(os.listdir(sd)), os.path.basename(p))), data_ or b"")
+        if kind == "linux":
+            _, created = backup_fix_put_linux(path, data, save, sobra)
+        else:
+            _, created = backup_fix_put_win(path, data, save, sobra, sddl=sddl, sddl_dir=sddl_dir)
+        rec["created_dir"] = created
+        return rec
+
+    def set_perm(self, path, grupo):
+        """smb_grupo: chgrp + chmod 2750 da pasta do dump (dono c2 ou root), aberta sem seguir link."""
+        gid = backup_fix_group_gid(grupo)
+        if gid is None:
+            raise BackupFixError("sem_permissao", "grupo %s não existe neste servidor" % grupo, item="smb_grupo")
+        st = os.lstat(path)
+        u = backup_user_c2()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (BACKUP_FIX_ROOT_UID, u.pw_uid if u else -1):
+            raise BackupFixError("sem_permissao", "pasta do dump não é uma pasta do c2/root (link?)", item="smb_grupo")
+        fd = os.open(path, os.O_RDONLY | _O_DIR)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_ino, fst.st_dev) != (st.st_ino, st.st_dev):
+                raise BackupFixError("sem_permissao", "pasta do dump trocada durante a conferência", item="smb_grupo")
+            rec = {"op": "perm", "path": path, "gid": fst.st_gid, "mode": stat.S_IMODE(fst.st_mode),
+                   "after": "%s:%o" % (grupo, 0o2750)}
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o2750)
+        finally:
+            os.close(fd)
+        return rec
+
+    def rollback(self, rec, bdir, save_to=None):
+        """Volta um rec (corrigir que falhou, ou o Desfazer): o arquivo guardado de volta (ou apagado se não havia)."""
+        if rec["op"] == "perm":
+            fd = os.open(rec["path"], os.O_RDONLY | _O_DIR)
+            try:
+                os.fchown(fd, -1, rec["gid"])
+                os.fchmod(fd, rec["mode"])
+            finally:
+                os.close(fd)
+            return None
+        if rec["op"] != "write":
+            return None
+        data = None
+        if rec.get("saved"):
+            with open(os.path.join(bdir, rec["saved"]), "rb") as f:
+                data = f.read()
+        sddl = rec.get("sddl") if data is not None else None
+        if save_to is not None:
+            nrec = self.put_file(rec["kind"], rec["path"], data, save_to[0], save_to[1], sddl=sddl)
+        else:
+            if rec["kind"] == "linux":
+                backup_fix_put_linux(rec["path"], data, lambda c: None, lambda p, b: None)
+            else:
+                backup_fix_put_win(rec["path"], data, lambda c: None, lambda p, b: None, sddl=sddl)
+            nrec = None
+        if rec.get("created_dir") and data is None:
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(rec["path"]))
+        return nrec
+
+    def sweep(self, touched, bdir):
+        """M-4: .novo/.c2ant que sobrarem ao lado dos arquivos tocados vão para backup_fix/<aid>/sobras."""
+        for p in touched:
+            for suf in (".novo", ".c2ant"):
+                q = p + suf
+                if not os.path.lexists(q):
+                    continue
+                with contextlib.suppress(OSError, BackupFixError):
+                    st = os.lstat(q)
+                    data = backup_fix_read(q) if stat.S_ISREG(st.st_mode) and not backup_fix_reparse(st) else b""
+                    sd = os.path.join(bdir, "sobras")
+                    os.makedirs(sd, mode=0o700, exist_ok=True)
+                    backup_fix_write(os.path.join(sd, "%d_%s" % (len(os.listdir(sd)), os.path.basename(q))),
+                                     data or b"")
+                    if os.path.isdir(q) and not os.path.islink(q):
+                        continue
+                    if IS_WINDOWS or not p.startswith(os.path.join(BACKUP_HOME, "c2_backup")):
+                        os.unlink(q)
+                    else:
+                        dfd, _ = backup_fix_linux_dir(False)
+                        if dfd is not None:
+                            try:
+                                os.unlink(os.path.basename(q), dir_fd=dfd)
+                            finally:
+                                os.close(dfd)
+
+    def conferir(self, plan, its):
+        """§5.3 item 5: --conferir do script C2 (binários, pg_dump --version, select 1 sem senha, pasta, espaço)."""
+        if IS_WINDOWS:
+            it = plan["items"].get("script_windows")
+            path = it["x"]["path"] if it else (plan["d"] or {}).get("script_path") or ""
+            argv = [path, "CONFERIR"]
+        else:
+            path = os.path.join(BACKUP_HOME, "c2_backup", "backup.sh")
+            argv = ["/bin/sh", path, "--conferir"]
+        if not path or not os.path.isfile(path):
+            raise BackupFixError("conferir", "script C2 ausente para a conferência: %s" % path)
+        if IS_WINDOWS:
+            self.win_trust_check(plan, path)
+        rc, out = backup_fix_run(argv)
+        if rc != 0 or "OK: conferido" not in out:
+            raise BackupFixError("conferir", "a conferência do script falhou (rc %d); tudo voltou ao que era" % rc,
+                                 saida=out)
+        return out
+
+    @staticmethod
+    def win_trust_check(plan, path):
+        """M-11, de novo logo antes de rodar como SYSTEM: o DIRBIN do backup.bat que vai rodar (relido do disco) tem
+        os três executáveis confiáveis, é a pasta de um serviço do PostgreSQL e o bat e a pasta c2_backup seguem sem
+        gravação para outros. Falhou = BackupFixError bin_nao_confiavel (nada executa; os arquivos voltam)."""
+        try:
+            data = backup_fix_read(path)
+        except BackupFixError:
+            data = None
+        m = BACKUP_FIX_DIRBIN_RE.search(data.decode("ascii", "replace") if data else "")
+        dir_bin = m.group(1).strip() if m else ""
+        bins = [os.path.normcase(x) for x in backup_win_pg_bins()]
+        why = None if dir_bin and os.path.normcase(dir_bin) in bins else \
+            "a pasta dos programas do backup.bat não é a de um serviço do PostgreSQL"
+        why = why or backup_fix_win_trust(path, (plan.get("d") or {}).get("dir_afv") or "", dir_bin)
+        if why:
+            raise BackupFixError("bin_nao_confiavel", backup_fix_txt("não executei o backup.bat como SYSTEM: %s" % why,
+                                                                     300))
+
+    @staticmethod
+    def db_stmts(its):
+        """(id, comando, parâmetros, desfazer) na ordem BACKUP_FIX_ORDEM_DB; desfazer = (comando, parâmetros) com a
+        condição do valor novo (None = não se desfaz)."""
+        out = []
+        for tipo in BACKUP_FIX_ORDEM_DB:
+            it = next((i for i in its if i["tipo"] == tipo), None)
+            if it is None:
+                continue
+            x = it["x"]
+            if tipo in ("tarefa_bat", "envio_http"):
+                if x.get("bat_new") is None:
+                    continue
+                out.append((it["id"], "bat", [x["bat_new"], x["cod"], x["bat_old"]],
+                            ("bat", [x["bat_old"], x["cod"], x["bat_new"]])))
+            elif tipo == "timeout_tarefa":
+                out.append((it["id"], "timeout", [str(BACKUP_FIX_TIMEOUT), x["cod"], str(x["old"])],
+                            ("timeout", [str(x["old"]), x["cod"], str(BACKUP_FIX_TIMEOUT)])))
+            elif tipo == "agenda_pausa":
+                out.append((it["id"], "pausa", ["N", x["cod"], "S"], ("pausa", ["S", x["cod"], "N"])))
+            elif tipo == "agenda_horario":
+                out.append((it["id"], "hora", ["00:00", x["cod"], it["antes"]], ("hora", [it["antes"], x["cod"], "00:00"])))
+            elif tipo == "agenda_tarefa":
+                out.append((it["id"], "passo", [x["agenda"], x["params"]], ("passo_desfaz", ["", x["agenda"],
+                                                                                            x["params"]])))
+            elif tipo == "exec_travada":
+                out.append((it["id"], "exec", [x["cod"], x["tarefa"], x["carimbo"], str(int(x["tout"]))], None))
+        return out
+
+    def db_tx(self, c, stmts, code0):
+        """Uma transação na conexão c2_backup_fix (M-7): só os comandos de BACKUP_FIX_SQL, parâmetros ligados, cada
+        um com exatamente 1 linha (senão ROLLBACK e code0 no item). Devolve as linhas de cada comando."""
+        pg = None
+        try:
+            pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
+                        c.get("password") or "", c.get("sslmode"), timeout=10, app=BACKUP_FIX_APP)
+            pg.sock.settimeout(BACKUP_FIX_STMT_MS / 1000.0 + 5)
+            pg.simple("BEGIN; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d"
+                      % (BACKUP_FIX_STMT_MS, BACKUP_FIX_LOCK_MS))
+            out = []
+            for iid, name, params in stmts:
+                rows, tag = pg.query(BACKUP_FIX_SQL[name], [str(p) for p in params], 10)[2:4]
+                n = tag.split()[-1] if tag else ""
+                if not n.isdigit() or int(n) != 1:
+                    with contextlib.suppress(DbError, OSError):
+                        pg.simple("ROLLBACK")
+                    raise BackupFixError(code0, "%s: o banco não tem mais o valor do plano (%s linha(s)); nada foi "
+                                                "gravado no banco" % (iid, n or "0"), item=iid)
+                out.append(rows)
+            pg.simple("COMMIT")
+            return out
+        except DbError as e:
+            if pg is not None and not e.broken:
+                with contextlib.suppress(DbError, OSError):
+                    pg.simple("ROLLBACK")
+            code = SysEvents.db_code(e)
+            raise BackupFixError(code if code in ("sem_permissao", "conexao", "autenticacao", "tempo_esgotado")
+                                 else "banco", "banco: %s" % e)
+        except OSError as e:
+            raise BackupFixError("conexao", "conexão com o PostgreSQL caiu (%s)" % (e.strerror or e))
+        finally:
+            if pg is not None:
+                pg.close()
+
+    def undo(self, aid, d, c):
+        """Desfazer (§5.3 item 7): restaura cada item de backup_fix/<ref>/ se o atual ainda é o gravado; o próprio
+        Desfazer guarda o que trocou (falhou no meio = volta tudo)."""
+        ref = d["ref"]
+        man = self.manifest(ref)
+        if man is None or man.get("acao") != "corrigir":
+            raise BackupFixError("expirado", "o Desfazer da correção %s expirou (8 dias) ou ela não foi aplicada aqui"
+                                 % ref)
+        if man.get("plano_sha256") != d["plano_sha256"]:
+            raise BackupFixError("plano_mudou", "plano_sha256 diferente do da correção %s" % ref)
+        ids = d["itens"].split(",")
+        miss = [i for i in ids if i not in man["itens"]]
+        if miss:
+            raise BackupFixError("formato", "item que a correção %s não aplicou: %s" % (ref, ",".join(miss)[:200]))
+        rdir = os.path.join(self.base, ref)
+        for iid in ids:                                    # tudo conferido antes de mexer em qualquer coisa
+            for rec in man["itens"][iid]["recs"]:
+                if rec["op"] == "write":
+                    try:
+                        cur = backup_fix_read(rec["path"])
+                    except BackupFixError:
+                        cur = b"\0link"
+                    if backup_fix_sha(cur) != rec["after"]:
+                        raise BackupFixError("mudou_depois", "%s foi alterado depois da correção" % rec["path"],
+                                             item=iid)
+                elif rec["op"] == "perm":
+                    try:
+                        st = os.lstat(rec["path"])
+                    except OSError:
+                        raise BackupFixError("mudou_depois", "pasta %s sumiu" % rec["path"], item=iid)
+                    if "%s:%o" % (backup_fix_group_name(st.st_gid), stat.S_IMODE(st.st_mode)) != rec["after"]:
+                        raise BackupFixError("mudou_depois", "%s mudou depois da correção" % rec["path"], item=iid)
+        bdir = self.fix_dir(aid)
+        nman = {"aid": aid, "acao": "desfazer", "ref": ref, "at": int(time.time() * 1000), "itens": {}}
+        self.save_man(bdir, nman)
+        self.put_state(aid, {"state": "aplicando"})
+        recs, stmts, notas = [], [], []
+        try:
+            for iid in ids:
+                for k, rec in enumerate(man["itens"][iid]["recs"]):
+                    if rec["op"] == "write":
+                        nrec = self.rollback(rec, rdir, save_to=(bdir, "%s_%d" % (iid, k)))
+                        if nrec is not None:
+                            nrec["created_dir"] = False
+                            recs.append(nrec)
+                    elif rec["op"] == "perm":
+                        st = os.lstat(rec["path"])
+                        recs.append({"op": "perm", "path": rec["path"], "gid": st.st_gid,
+                                     "mode": stat.S_IMODE(st.st_mode)})
+                        self.rollback(rec, rdir)
+                    elif rec["op"] == "db":
+                        if rec.get("undo"):
+                            stmts.append((iid, rec["undo"][0], rec["undo"][1]))
+                        else:
+                            notas.append("%s não se desfaz (a linha travada da fila não volta)" % iid)
+            if stmts:
+                self.db_tx(c, stmts, "mudou_depois")
+        except BaseException:
+            for rec in reversed(recs):
+                with contextlib.suppress(Exception):
+                    self.rollback(rec, bdir)
+            shutil.rmtree(bdir, ignore_errors=True)
+            raise
+        shutil.rmtree(rdir, ignore_errors=True)            # desfeito: o anterior já voltou para o lugar
+        shutil.rmtree(bdir, ignore_errors=True)
+        resumo = ["Correção %s desfeita: %s." % (ref, ", ".join(ids))] + notas
+        return {"state": "concluido", "itens": d["itens"], "resumo": "\n".join(resumo)}
+
+
+# ---- fim 2.37 monitor do backup ----
 
 
 # --------------------------------------------------------------------------
@@ -24263,6 +29459,39 @@ MESH_CC_TAG = "child-container"
 MESH_KVM_WAIT = 30                      # s esperando um filho do serviço depois do aviso (e de novo depois do restart)
 MESH_KVM_POLL = 2                       # s entre as conferências da lista de processos
 MESH_KVM_FRESH = 120                    # s: aviso mais velho que isto (relógio do Firebase) é ignorado
+# 2.37: códigos do resultado de cada conferência (log + mesh_status/{sid}.kvm.resultado, regra ^[a-z_]{1,24}$)
+MESH_KVM_TEXT = {
+    "ignorado": "aviso repetido/anterior ao último conferido, inválido ou acesso remoto desligado no agente",
+    "velho": "aviso mais velho que %d s (ou no futuro) pelo relógio do Firebase" % MESH_KVM_FRESH,
+    "desligado": "acesso remoto desligado pela central, vencido ou parado pela central",
+    "sem_suporte": "sistema sem suporte ao MeshAgent",
+    "parado": "MeshAgent não instalado ou parado (a escada normal cuida)",
+    "sem_pid": "PID do serviço não identificado (nada feito)",
+    "sem_sessao": "sem sessão interativa (nada feito)",
+    "sem_foto": "lista de processos indisponível ou serviço fora dela (nada feito)",
+    "ok": "o serviço criou o processo filho",
+    "reiniciado": "sem filho: serviço reiniciado (sem_kvm)",
+    "falhou": "sem filho: restart recusado (limite) ou falhou",
+    "erro": "erro interno na conferência",
+}
+
+
+def mesh_kvm_val(v):
+    """mesh_kvm_at para o log: número inteiro ou o tipo (nunca o texto recebido inteiro)."""
+    return str(v) if mesh_int(v) else "<%s>" % type(v).__name__
+
+
+def mesh_kvm_doc(d):
+    """mesh_status.kvm válido (formato das regras) ou None."""
+    if not isinstance(d, dict) or not mesh_int(d.get("at")) or not isinstance(d.get("resultado"), str) \
+            or not re.fullmatch(r"[a-z_]{1,24}", d["resultado"]):
+        return None
+    out = {"at": d["at"], "resultado": d["resultado"]}
+    if mesh_int(d.get("sinal_at")):
+        out["sinal_at"] = d["sinal_at"]
+    if mesh_int(d.get("filho")) and 1 <= d["filho"] <= 4294967295:
+        out["filho"] = d["filho"]
+    return out
 MESH_START_RETRY = 5                    # s: start repetido se o serviço voltou a STOPPED (o 1º caiu em STOP_PENDING)
 MESH_X_NAMES = ("Xorg", "Xwayland", "X")   # Linux: sessão gráfica (a Área de Trabalho só existe com uma delas)
 mesh_now, mesh_sleep = time.time, time.sleep   # testes trocam (serviço que demora a parar, sem esperar de verdade)
@@ -25052,6 +30281,7 @@ class MeshKeeper:
         self.started_at = 0.0                 # 2.30: último start que deu certo (SNT-MSD-06: sobe e cai)
         self.extras_off = 0.0                 # 2.30: até quando o mesh_status sai sem ctl/recovery (regras antigas)
         self.kvm_req = None                   # 2.34: último signals/{sid}/mesh_kvm_at ainda não conferido
+        self.kvm_pid = None                   # 2.37: pid do filho achado na última conferência (mesh_status.kvm)
         self.st = self.load()
 
     def say(self, s):
@@ -25065,7 +30295,7 @@ class MeshKeeper:
         st = {"switch": None, "server": None, "revs": {"switch": {}, "server": {}}, "server_seen": False,
               "switch_seen_on": False, "ours": False, "applied_reinstall": None, "installed_mid": "", "state": "", "changed_at": 0,
               "stale_nodeid": "", "central_stop": False, "keep_until": 0, "nonces": {}, "rec": [], "od_last": False,
-              "rec_fail": 0, "rec_last": None, "kvm_last": 0}
+              "rec_fail": 0, "rec_last": None, "kvm_last": 0, "kvm_res": None}
         for k in ("switch", "server"):
             if isinstance(d.get(k), dict) and isinstance(d[k].get("enabled"), bool) and mesh_int(d[k].get("rev")):
                 st[k] = d[k]
@@ -25092,6 +30322,7 @@ class MeshKeeper:
             st["rec"] = [t for t in d["rec"] if isinstance(t, (int, float)) and not isinstance(t, bool)][-MESH_REC_DAY:]
         if isinstance(d.get("rec_last"), dict):
             st["rec_last"] = d["rec_last"]
+        st["kvm_res"] = mesh_kvm_doc(d.get("kvm_res"))
         return st
 
     def save(self, durable=False):
@@ -25617,11 +30848,19 @@ class MeshKeeper:
             raise MeshError("parar", "serviço %s não parou%s" % (loc.service, (": " + out[-200:]) if out else ""))
 
     # ---- 2.34: Área de Trabalho/Terminal sem o processo filho (sem_kvm) ----
-    def kvm_signal(self, v):
-        """signals/{sid}/mesh_kvm_at mudou (thread do heartbeat/avisos): só guarda e acorda a thread do Mesh."""
+    def kvm_signal(self, v, first=False):
+        """signals/{sid}/mesh_kvm_at mudou (thread do heartbeat/avisos): só guarda e acorda a thread do Mesh.
+        first = 1ª leitura depois de iniciar (2.37: só registra no log, não confere)."""
+        if first:
+            self.say("Acesso remoto: aviso da Área de Trabalho lido na partida (mesh_kvm_at=%s): 1ª leitura ignorada" %
+                     mesh_kvm_val(v))
+            return
         if mesh_int(v):
+            self.say("Acesso remoto: aviso da Área de Trabalho recebido (mesh_kvm_at=%d): conferindo" % v)
             self.kvm_req = v
             self.wake_ev.set()
+        else:
+            self.say("Acesso remoto: aviso da Área de Trabalho inválido ignorado (mesh_kvm_at=%s)" % mesh_kvm_val(v))
 
     def kvm_wait(self, svc):
         """Filhos do serviço em até MESH_KVM_WAIT s: lista (achou), [] (nenhum) ou None (sem foto)."""
@@ -25633,6 +30872,31 @@ class MeshKeeper:
             self.stop_ev.wait(MESH_KVM_POLL)
 
     def kvm_check(self, v):
+        """2.37: kvm_eval + rastro: cada resultado vira uma linha de log e o último vai em mesh_status/{sid}.kvm
+        {at, resultado, sinal_at?, filho?} (o ciclo seguinte publica). -> o código do resultado (MESH_KVM_TEXT)."""
+        self.kvm_pid = None
+        try:
+            res = self.kvm_eval(v)
+        except Exception:
+            res = "erro"
+            self.kvm_note(v, res)
+            raise
+        self.kvm_note(v, res)
+        return res
+
+    def kvm_note(self, v, res):
+        doc = {"at": int(self.clock() * 1000), "resultado": res}
+        if mesh_int(v):
+            doc["sinal_at"] = v
+        if self.kvm_pid is not None:
+            doc["filho"] = self.kvm_pid
+        self.st["kvm_res"] = mesh_kvm_doc(doc)
+        self.save()
+        self.say("Acesso remoto: conferência da Área de Trabalho (mesh_kvm_at=%s): %s — %s%s" % (
+            mesh_kvm_val(v), res, MESH_KVM_TEXT.get(res, "?"),
+            (" (filho pid %d)" % self.kvm_pid) if self.kvm_pid is not None else ""))
+
+    def kvm_eval(self, v):
         """Aviso da central ao abrir a Área de Trabalho/Terminal: o serviço (PID pelo SCM/MainPID) precisa criar um
         filho (MeshAgent -kvm1 ou o do terminal) em MESH_KVM_WAIT s. Sem nenhum filho = só o restart do serviço
         (reiniciar → matar_orfao), motivo sem_kvm, no limite de 3/h e 10/dia; havendo filho (de outro operador
@@ -25665,6 +30929,7 @@ class MeshKeeper:
         if kids is None:
             return "sem_foto"
         if kids:
+            self.kvm_pid = kids[0][0] if isinstance(kids[0], (tuple, list)) and mesh_int(kids[0][0]) else None
             return "ok"
         self.say("Acesso remoto: Área de Trabalho/Terminal aberto e o serviço %s (pid %d) não criou nenhum processo "
                  "filho em %d s: reiniciando o serviço (sem_kvm)" % (loc.service, svc, MESH_KVM_WAIT))
@@ -25679,6 +30944,8 @@ class MeshKeeper:
         nsvc = mesh_main_pid(loc.service)
         kids = self.kvm_wait(nsvc) if nsvc is not None else None
         filho = bool(kids)
+        if filho and isinstance(kids[0], (tuple, list)) and mesh_int(kids[0][0]):
+            self.kvm_pid = kids[0][0]
         if isinstance(self.st["rec_last"], dict):
             self.st["rec_last"]["filho"] = filho
         self.save()
@@ -26110,6 +31377,8 @@ class MeshKeeper:
             doc["recovery"] = {k: rl[k] for k in ("passo", "resultado", "at", "origem", "esgotada", "hora", "dia",
                                                   "motivo", "quantos", "total", "pids", "alerta", "pid", "filho")
                                if k in rl}
+        if self.st.get("kvm_res"):                        # 2.37: última conferência da Área de Trabalho (sem_kvm)
+            doc["kvm"] = dict(self.st["kvm_res"])
         now_ms = int(time.time() * 1000)
         if doc["state"] != self.st["state"] or not self.st["changed_at"]:
             self.st.update(state=doc["state"], changed_at=now_ms)
@@ -26118,7 +31387,7 @@ class MeshKeeper:
         if not light and doc == self.sent and time.time() - self.sent_at < MESH_STATUS_EVERY:
             return
         body = dict(doc, checked_at={".sv": "timestamp"}, changed_at=self.st["changed_at"])
-        extra = [k for k in ("ctl", "recovery") if k in body]
+        extra = [k for k in ("ctl", "recovery", "kvm") if k in body]
         if time.time() < self.extras_off:
             for k in extra:
                 body.pop(k)
@@ -27509,6 +32778,11 @@ CRITÉRIOS
            crítico: quantidade alta E espera longa juntas, ou o dobro do limite
            (barra = % do limite mais próximo; processados no dia não contam)
            empresa que já teve filas e passa a falhar na leitura/perde a tabela: atenção
+  BACKUP   (fora do nível geral; só na central) verificação diária do dump, 10 min depois do fim
+           crítico: sem execução/dump novo, dump vazio ou ilegível, dados < 50% da mediana,
+                    leitura completa do dump falhou (feita à noite, prioridade baixa)
+           atenção: < 80% ou > 200% da mediana, demorado, erro no log, poucas cópias,
+                    nenhuma leitura completa OK há mais de 8 dias
   "% ocupado" do disco é o tempo com I/O em andamento, não a capacidade: um storage com
   vários discos/SSD pode estar 100% ocupado e ainda ter folga. Por isso CRÍTICO exige
   espera, fila ou latência. Cache do Linux não conta como memória usada.
@@ -29782,6 +35056,9 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
         "central" if ac.source == "central" else "padrão local", ", carimbo %s" % ac.at if ac.at else "", e["band"],
         e["heartbeat_interval"], e["interval_normal"], e["offline_after"], e["update_interval"],
         "; ignorado: " + ", ".join(ac.ignored) if ac.ignored else ""))
+    if ac.refused:                                  # 2.37: documento da central recusado (2.29 D9) = valem os padrões
+        out("  agent_config da central RECUSADO (valem os padrões locais; stats.enabled desligado): %s"
+            % "; ".join(ac.refused))
     out("Rede:")
     out("  GitHub (autoatualização): %s" % probe(UPDATE_URL))
     out("  Assinatura das releases: %s; origem %s" % (
@@ -29810,6 +35087,7 @@ def run_diagnostics(log, ident, host, script_dir, out=print):
     run_sql_diagnostics(ident, cfg, ac, out)
     web_report(ident, ac, out)
     order_stats_report(ident, out)
+    backup_report(ident, out)
     mesh_report(ident, out)
     svc_report(ident, out)
     mw_report(ident, out)
@@ -29967,6 +35245,8 @@ def utf8_locale():
 
 
 def main():
+    if sys.argv[1:2] == ["--conferir-dump"]:               # E3: filho da leitura completa (sem efeitos)
+        sys.exit(backup_conferir_main(sys.argv[2:]))
     if IS_WINDOWS:
         windows_console()
     else:
@@ -30163,6 +35443,9 @@ def main():
             mon.queues.locks_path = os.path.join(cloud.dir, DB_LOCKS_FILE)   # 2.28 e: cadeias de lock (local)
             diag_hist_setup(log, cloud.dir)                                 # ops relatorio/bloqueios do canal diag
             mon.ostats = OrderStats(cloud, mon.db, cloud.acfg, out=mon.say)   # estatísticas de pedidos (v2.26)
+            mon.backup = cloud.backup = BackupKeeper(cloud, mon.db, cloud.acfg, out=mon.say)  # backup (2.37)
+            mon.backup.queues = mon.queues                                  # pg_dump visto na amostra de conexões
+            mon.backup.biz = lambda: (a.biz_start, a.biz_end)               # E3: leitura completa fora dele
     # autoatualização: só o coletor; ao gravar a versão nova para a coleta e o laço abaixo sai para reiniciar
     mon.updater = Updater(os.path.abspath(__file__), ident.sync_cfg(), out=mon.say, on_restart=mon.stop_ev.set,
                           state_path=os.path.join(cloud.dir, UPDATE_STATE_FILE))
@@ -30172,6 +35455,7 @@ def main():
         sync.mesh = mon.mesh
         sync.svc = mon.svc
         sync.mw = mon.mw
+        sync.backup = mon.backup
         sync.on_restart = lambda: mon.updater.request_restart("Coleta alterada pela central")
         sync.on_rename = lambda: mon.say("Renomeado pela central: empresa %s, servidor %s" % (
             ident.company or "-", ident.name or "-"))
@@ -30236,6 +35520,12 @@ def main():
             print("Estatísticas de pedidos (esquema c2stat): %s." % (
                 "liberadas (ligam pela central: agent_config stats.enabled)" if c["order_stats"] and c["db_access"]
                 else "DESLIGADAS (sync.%s)" % ("order_stats" if not c["order_stats"] else "db_access")))
+        if mon.backup is not None:
+            mon.backup.start()
+            c = ident.sync_cfg()
+            print("Verificação do backup do banco (descoberta): %s." % (
+                "ligada junto com o acesso ao banco" if c["backup_check"] and c["db_access"]
+                else "DESLIGADA (sync.%s)" % ("backup_check" if not c["backup_check"] else "db_access")))
         if mon.sysev is not None:
             mon.sysev.start()
             c = ident.sync_cfg()
@@ -30319,9 +35609,9 @@ SVC_STATES = ("rodando", "parado", "ausente", "erro", "sem_permissao", "desconhe
 SVC_FIELDS = ("unit", "servico", "pg_ctl", "data", "usuario", "log")
 SVC_NEED = {"systemd": ("unit",), "windows_service": ("servico",), "pg_ctl": ("pg_ctl", "data", "usuario")}
 SVC_LIMITS = {"rotulo": 80, "unit": 200, "servico": 256, "pg_ctl": 1000, "data": 1000, "usuario": 64, "log": 1000}
-SVC_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-SVC_AID_RE = re.compile(r"^[0-9]{13}_[0-9a-z]{8}$")
-SVC_DEPOIS_RE = re.compile(r"^[a-z0-9_-]{1,32}:(iniciar|reiniciar)(,[a-z0-9_-]{1,32}:(iniciar|reiniciar)){0,7}$")
+SVC_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}\Z")
+SVC_AID_RE = re.compile(r"^[0-9]{13}_[0-9a-z]{8}\Z")   # \Z: "$" aceitaria um "\n" no fim (Sentinela, Info 2)
+SVC_DEPOIS_RE = re.compile(r"^[a-z0-9_-]{1,32}:(iniciar|reiniciar)(,[a-z0-9_-]{1,32}:(iniciar|reiniciar)){0,7}\Z")
 SVC_PG_GLOBS = ("/opt/postgresql/*/bin/pg_ctl", "/usr/lib/postgresql/*/bin/pg_ctl", "/usr/pgsql-*/bin/pg_ctl")
 SVC_PG_DATA = ("{root}/data", "/var/lib/postgresql/{ver}/main", "/var/lib/pgsql/{ver}/data")
 SVC_PG_AUX = ("checkpointer", "writer", "wal", "autovacuum", "stats", "logger", "archiver", "startup",
@@ -31183,8 +36473,8 @@ class ServiceKeeper:
             for aid in sorted(reqs):
                 if self.stop_ev.is_set():
                     break
-                if isinstance(reqs[aid], dict) and reqs[aid].get("tipo") in ("mesh_ctl", "mw_install"):
-                    continue                              # 2.30/2.32: ordens do Mesh e do Manager Web têm dono próprio
+                if isinstance(reqs[aid], dict) and reqs[aid].get("tipo") in ("mesh_ctl", "mw_install", "backup_fix"):
+                    continue                              # 2.30/2.32/2.37: Mesh, Manager Web e backup têm dono próprio
                 if SVC_AID_RE.match(aid):
                     self.handle(aid, reqs[aid], key)
         self.prune()
@@ -33029,4 +38319,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-2026a:2.36.0:20261202T024440Z:aUvuGGVPjFdf7h2wp4sZ8/pP5e70F3J7EmTXsMSEomuSEwpcovI5q88G2+3PSfk2qBgHd3kpeldts84f6lYE/Q==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.0:20261207T134739Z:j22tnotlFgD0W7M5F23ZMP2atqVxNhFVkzdjuundy48J2JkGOCw42YgsENmo+hRusHAxaC89U/HstV+mJdNCkA==
