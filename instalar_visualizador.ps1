@@ -338,4 +338,4 @@ function Install-ServerMonitorViewer {
     }
 }
 Install-ServerMonitorViewer
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.0:20261207T134739Z:aVzCZng8zMXvKdNOOXGmjLpVkZ+deqypvdJ0S6LbJ5F1n3NRcZkrjE+82g/3eor/7xZ1080JKa7AHtC5DOSigg==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.1:20261207T194528Z:33TmexErP1LTRcuYWhuN22GthDee215mc2uN9oqoWAYKRKHpMgvI7APw6rrAwBzOp1RmBg8eaAjHcgmMh4KSsA==

@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.37.0"
+VERSION = "2.37.1"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -6680,34 +6680,41 @@ class SyncManager:
         return changed
 
     def check_signals(self):
-        """Lê signals/<sid> depois do heartbeat (garantia da escuta em tempo real, v2.25) e aplica os avisos.
-        Qualquer falha (rede, regras ainda sem o nó: 401/403) é ignorada."""
+        """Lê signals/<sid> depois do heartbeat (garantia da escuta em tempo real, v2.25; no ritmo do heartbeat, com ou
+        sem heartbeat enviado: sem leitura a mais, custo do Firebase) e aplica os avisos. Qualquer falha (rede, regras ainda sem o nó: 401/403) é ignorada. 2.37.1: a leitura
+        também confere a escuta: aviso que só esta leitura viu (escuta surda) ou escuta sem nenhum byte há mais de
+        SSE_SILENCE s (nem o keep-alive) = a escuta reconecta já."""
         self.signals_at = time.time()
         try:
             doc = self.cloud.signals()
         except Exception:                             # nunca atrapalha o heartbeat
             return None
-        return self.apply_signals(doc)
+        woke = self.apply_signals(doc)
+        sl = self.signals_listener
+        if sl is not None:
+            sl.audit(bool(woke))
+        return woke
 
     def apply_signals(self, doc):
         """Avisos da central (signals/<sid>, lidos pelo heartbeat ou pela escuta SignalsListener): acorda quem precisa
         quando o valor muda em relação ao último visto. Updater (release maior que VERSION), DbAgent (config_at/
-        catalog_at), agent_config, renome, arquivos e MeshAgent. A 1ª leitura depois de iniciar só registra.
-        Devolve a lista do que foi acordado (None na 1ª leitura)."""
+        catalog_at), agent_config, renome, arquivos e MeshAgent. A 1ª leitura depois de iniciar só registra, salvo a
+        release maior que VERSION (2.37.1: acorda o Updater já). Devolve a lista do que foi acordado (na 1ª leitura,
+        None se nada)."""
         doc = doc if isinstance(doc, dict) else {}
         cur = {k: doc.get(k) for k in SIGNAL_KEYS}
         with self.signals_lock:
             prev, self.signals_seen = self.signals_seen, cur
+        woke = []
+        rel = cur["release"]
+        if ((prev is None or rel != prev["release"]) and isinstance(rel, str)
+                and version_tuple(rel) > version_tuple(VERSION) and self.updater is not None):
+            self.updater.wake(rel)                    # 2.37.1: também na 1ª leitura (partida/reinício com aviso pendente)
+            woke.append("updater")
         if prev is None:
             if cur["mesh_kvm_at"] is not None and self.mesh is not None:
                 self.mesh.kvm_signal(cur["mesh_kvm_at"], first=True)   # 2.37: só o rastro (não confere)
-            return None                               # 1ª leitura depois de iniciar: só registra
-        woke = []
-        rel = cur["release"]
-        if (rel != prev["release"] and isinstance(rel, str) and version_tuple(rel) > version_tuple(VERSION)
-                and self.updater is not None):
-            self.updater.wake(rel)
-            woke.append("updater")
+            return woke or None                       # 1ª leitura depois de iniciar: o resto só registra
         if self.db is not None and (cur["config_at"], cur["catalog_at"]) != (prev["config_at"], prev["catalog_at"]):
             self.db.wake()
             woke.append("db")
@@ -7093,6 +7100,8 @@ DB_CAT_FILE = "db_catalog.json"  # SYNC_DIR/db_catalog.json (v2.11): último cat
 SSE_TIMEOUT = 90                # s sem nenhum byte (o Firebase manda keep-alive a cada ~30 s) = conexão morta
 SSE_RENEW = 300                 # s antes do token vencer: reconecta a escuta com um token novo
 SSE_BACKOFF, SSE_BACKOFF_MAX = 5, 300
+SSE_SILENCE = SSE_TIMEOUT + 30  # 2.37.1: s sem nenhum byte que a leitura de garantia aceita antes de derrubar a escuta
+                                # (o timeout do socket deveria ter agido em SSE_TIMEOUT; isto cobre o que ele não pega)
 SSE_MAX_BUF = 8 << 20
 DB_VERS_RESEND = 21600          # s: db_versions/{sid} regravado (checked_at) mesmo sem mudança (v2.17)
 DB_VERS_TIMEOUT_MS = 5000       # statement_timeout das consultas de versão
@@ -7914,6 +7923,19 @@ class SseListen:
     trata auth_revoked/cancel e considera a conexão morta depois de SSE_TIMEOUT s sem nenhum byte (o Firebase manda
     keep-alive a cada ~30 s). Proxy: o do urllib (variáveis https_proxy)."""
 
+    def kick(self, reason):
+        """2.37.1: derruba a conexão aberta para o laço reconectar já, sem espera (escuta surda ou em silêncio)."""
+        if self.resp is None:
+            return False
+        self.kicked = True
+        self.kicks = getattr(self, "kicks", 0) + 1
+        self.sse["msg"] = reason[:120]
+        try:                                              # só o shutdown: o recv acorda com EOF/erro e o laço fecha
+            self.resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)   # (close daqui faria o read1 dar AttributeError)
+        except Exception:
+            self.close_stream()
+        return True
+
     def close_stream(self):
         """Fecha a escuta de outra thread: shutdown no socket acorda o recv bloqueado (close sozinho não)."""
         r = self.resp
@@ -7964,7 +7986,9 @@ class SseListen:
             return self.sse_fail("sem conexão com o Firebase (%s)" % getattr(e, "reason", e))
         exp = self.live.exp
         self.live.note_date(resp.headers)
+        self.kicked = False
         self.resp = resp
+        self.sse_rx = time.time()                         # 2.37.1: último byte recebido (silêncio = reconecta)
         self.sse.update(state="ok", msg="")
         buf, event, data = b"", None, []
         try:
@@ -7972,6 +7996,7 @@ class SseListen:
                 chunk = resp.read1(65536)
                 if not chunk:
                     return True                           # o servidor fechou: reconecta
+                self.sse_rx = time.time()
                 buf += chunk
                 if len(buf) > SSE_MAX_BUF:
                     return self.sse_fail("evento grande demais")
@@ -7992,8 +8017,11 @@ class SseListen:
                     return True                           # token perto de vencer: reconecta com um novo
             return True
         except (OSError, http.client.HTTPException, ValueError) as e:
+            if getattr(self, "kicked", False):
+                return True                               # 2.37.1: fechada de propósito (kick): reconecta já
             return self.sse_fail("escuta interrompida (%s)" % (str(e)[:80] or type(e).__name__))
         finally:
+            self.kicked = False
             self.resp = None
             with contextlib.suppress(Exception):
                 resp.close()
@@ -8060,6 +8088,17 @@ class SignalsListener(SseListen):
 
     def sse_path(self):
         return "signals/" + self.sid
+
+    def audit(self, missed):
+        """2.37.1, chamada pela leitura de garantia (SyncManager.check_signals): a escuta conectada que deixou passar um
+        aviso (missed: a leitura acordou alguém) ou que está em silêncio há mais de SSE_SILENCE s reconecta já."""
+        if self.resp is None:
+            return False                                  # desconectada: o laço já está reconectando
+        if missed:
+            return self.kick("aviso visto só na leitura de garantia: reconectando")
+        if time.time() - getattr(self, "sse_rx", time.time()) > SSE_SILENCE:
+            return self.kick("escuta em silêncio: reconectando")
+        return False
 
     def sse_data(self, event, path, data):
         self.doc = sse_merge(self.doc, event, path, data)
@@ -21784,7 +21823,7 @@ class BackupFixer:
 
     def enabled(self):
         """Correção ligada = sync.backup_fix (local) E agent_config backup.fix (central, assinado; padrão false). No
-        Windows, desligada sempre até a 2.37.1 (BACKUP_FIX_WIN_LOCK, decisão do Sentinela)."""
+        Windows, desligada sempre até a 2.37.2 (BACKUP_FIX_WIN_LOCK, decisão do Sentinela)."""
         if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
             return False
         return bool(self.k.ident.sync_cfg()["backup_fix"]) and self.k.fix_on()
@@ -22210,7 +22249,7 @@ class BackupFixer:
         if d["nonce"] in self.st["nonces"]:
             raise BackupFixError("repetido", "nonce já usado")
         if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
-            raise BackupFixError("windows_2371", "correção do backup no Windows só a partir da 2.37.1 (permissões "
+            raise BackupFixError("windows_2371", "correção do backup no Windows só a partir da 2.37.2 (permissões "
                                  "protegidas do script); nada foi alterado")
         if not self.k.ident.sync_cfg()["backup_fix"]:
             raise BackupFixError("desligado", "correção do backup desligada neste servidor (sync.backup_fix)")
@@ -31480,6 +31519,12 @@ UPDATE_URL_ENV = os.environ.get("USAGE_MONITOR_URL", "")
 UPDATE_URL = UPDATE_URL_ENV if UPDATE_URL_ENV and update_url_https(UPDATE_URL_ENV) else UPDATE_URL_DEFAULT
 UPDATE_FIRST = (60, 120)         # s até a 1ª verificação (sorteado: muitos servidores não batem juntos no GitHub)
 UPDATE_JITTER = 60               # s sorteados somados a cada update_interval
+# 2.37.1: aviso de versão (signals/<sid>/release) = verificação em segundos. Sorteio curto antes dela (52 agentes não batem
+# juntos no GitHub) e, se a verificação acordada não instalar a versão avisada (GitHub ainda com a anterior, rede, recusa),
+# uma nova tentativa curta em vez de esperar o update_interval (o aviso já foi "consumido": a próxima leitura não acorda).
+UPDATE_WAKE_JITTER = 15          # s sorteados (0..N) entre o aviso e a verificação
+UPDATE_WAKE_RETRY = (60,)        # s até a (única) nova tentativa da versão avisada ainda não instalada (download do
+                                 # GitHub: no máximo 1 a mais por release, e só quando a acordada falhou)
 UPDATE_MAX_BYTES = 4 << 20       # o programa tem ~250 KB; acima disso a resposta não é ele
 UPDATE_TIMEOUT = 20              # s de rede por tentativa (só a thread da atualização espera)
 
@@ -31758,6 +31803,8 @@ class Updater:
         self.acfg = None                              # AgentConfig (frequências da central), ligado pelo main
         self.reason = ""                              # motivo do reinício sem versão nova (request_restart)
         self.waiting = 0                              # s até a janela de atualização abrir (versão nova esperando)
+        self.wanted = ""                              # 2.37.1: versão avisada pela central ainda não instalada
+        self.wake_tries = 0                           # novas tentativas curtas já feitas para self.wanted
 
     def cur_interval(self):
         return self.acfg.get("update", "interval_s", self.interval) if self.acfg is not None else self.interval
@@ -31798,7 +31845,22 @@ class Updater:
         """Aviso da central: versão publicada (maior que a em execução). Verifica já, sem esperar o intervalo."""
         if self.enabled and not self.restart.is_set():
             self.note = "aviso: versão %s publicada; verificando" % version
+            if version and version != self.wanted:
+                self.say("Aviso da central: versão %s publicada; verificando." % version)   # no log: prova do tempo
+                self.wanted, self.wake_tries = version, 0
             self.wake_ev.set()
+
+    def retry_wait(self):
+        """2.37.1: s até a próxima tentativa curta da versão avisada (self.wanted) que a verificação não instalou, ou
+        None (nada avisado, já em dia, segurada pela central, esperando a janela, tentativas esgotadas: vale o
+        update_interval)."""
+        w = self.wanted
+        if (not w or version_tuple(w) <= version_tuple(VERSION) or self.waiting or update_hold_doc(self.acfg)
+                or self.wake_tries >= len(UPDATE_WAKE_RETRY)):
+            self.wanted, self.wake_tries = "", 0
+            return None
+        self.wake_tries += 1
+        return UPDATE_WAKE_RETRY[self.wake_tries - 1]
 
     def first_wait(self):
         delay = os.environ.get("USAGE_MONITOR_UPDATE_DELAY", "")   # só para testes: 1ª verificação em N s
@@ -31807,10 +31869,12 @@ class Updater:
     def loop(self):
         wait = self.first_wait()
         while True:
-            self.wake_ev.wait(wait)
+            woke = self.wake_ev.wait(wait)
             self.wake_ev.clear()
             if self.stop_ev.is_set():
                 return
+            if woke and self.stop_ev.wait(random.uniform(0, UPDATE_WAKE_JITTER)):
+                return                                # aviso: sorteio curto (não bate no GitHub junto com todos)
             try:
                 if self.check():
                     return
@@ -31819,6 +31883,11 @@ class Updater:
             wait = self.cur_interval() + random.uniform(0, UPDATE_JITTER)
             if self.waiting:                          # versão nova esperando a janela: confere quando ela abrir
                 wait = min(wait, self.waiting + random.uniform(0, UPDATE_JITTER))
+            retry = self.retry_wait()
+            if retry is not None:                     # versão avisada não instalada: tenta de novo logo
+                self.note = "aviso: versão %s ainda não instalada (%s); nova tentativa em %d s" % (
+                    self.wanted, self.note, retry)
+                wait = min(wait, retry)
 
     def fetch(self):
         if not (UPDATE_INSECURE_OK or update_url_https(self.url)):
@@ -38319,4 +38388,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.0:20261207T134739Z:j22tnotlFgD0W7M5F23ZMP2atqVxNhFVkzdjuundy48J2JkGOCw42YgsENmo+hRusHAxaC89U/HstV+mJdNCkA==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.1:20261207T194528Z:S7vkL0fLl8nkdnXFjRKrmNVWNjAGbC2C3oZbs60JPc5wDgsD6VS2qYHPYsHN0iIQHNUlEGb4g+Claqdn6eT1Hg==
