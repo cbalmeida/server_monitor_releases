@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.37.1"
+VERSION = "2.38.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -13790,6 +13790,82 @@ SYS_TIME_RE = re.compile(r"\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?
                          r"|\d\d/\d\d/\d{2,4}(?:\s+\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?)?|\d\d:\d\d:\d\d(?:[.,]\d+)?")
 EID_RE = re.compile(r"^[0-9]{12}$")
 SYS_EV_GEN = 10 ** 10               # eid = geração × 10^10 + cod (geração 0 = cod puro; sobe se a tabela for recriada)
+# ---- 2.38 remessa travada (admin.log_imp_txt -> sys_events kind remessa_travada; docs/EVENTOS_SISTEMA.md) ----
+# O PgsEngine que falha sem tratar o erro (ex.: "out of shared memory", Cobata 12/2026) deixa a importação com
+# sit 'Iniciada' e concluido nulo e não grava admin.system_email: nenhuma "Remessa rejeitada". Regras por
+# (cod_emprs, cod_rems): 1) tentativa 'Iniciada' sem conclusão há mais de RT_STUCK_H h (nos últimos RT_STUCK_DAYS
+# dias) e sem conclusão (concluido = 'S') posterior da mesma remessa; 2) remessa diária (RT_DAILY) que concluiu
+# OK/Advertências nos últimos RT_OK_DAYS dias e não conclui há mais de RT_DAILY_H h. Lida a cada RT_EVERY s na mesma
+# conexão do SysEvents (transação READ ONLY própria); publica só quando o documento muda (abre, nova tentativa, fecha).
+RT_EVERY = 600                      # s entre duas leituras de admin.log_imp_txt
+RT_STUCK_H, RT_STUCK_DAYS = 3, 7    # regra 1: presa há mais de 3 h; olha só os últimos 7 dias
+RT_DAILY, RT_DAILY_H, RT_OK_DAYS = ("1", "2", "5"), 26, 30   # regra 2
+RT_LIMIT = 200                      # linhas por consulta
+RT_LIST = 40                        # tentativas listadas no detalhe
+RT_EID_BASE = 9 * 10 ** 11          # eid = 9 + cod (11 dígitos) da 1ª tentativa presa (ou da última conclusão OK)
+RT_SQL_EXISTS = "SELECT 1 FROM pg_tables WHERE schemaname = 'admin' AND tablename = 'log_imp_txt'"
+RT_SQL_STUCK = ("SELECT i.cod::text, i.cod_emprs::text, i.cod_rems::text, "
+                "(extract(epoch FROM i.data_ini::timestamptz) * 1000)::bigint, to_char(i.data_ini, 'DD/MM HH24:MI') "
+                "FROM admin.log_imp_txt i WHERE i.data_ini > now() - interval '%d days' "
+                "AND i.data_ini < now() - interval '%d hours' AND i.sit = 'Iniciada' "
+                "AND i.concluido IS DISTINCT FROM 'S' AND i.cod_rems IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM admin.log_imp_txt c WHERE c.cod_emprs = i.cod_emprs "
+                "AND c.cod_rems = i.cod_rems AND c.data_ini > i.data_ini AND c.concluido = 'S') "
+                "ORDER BY i.data_ini LIMIT %d" % (RT_STUCK_DAYS, RT_STUCK_H, RT_LIMIT))
+RT_SQL_OK = ("SELECT DISTINCT ON (cod_emprs, cod_rems) cod::text, cod_emprs::text, cod_rems::text, "
+             "(extract(epoch FROM data_ini::timestamptz) * 1000)::bigint, to_char(data_ini, 'DD/MM HH24:MI'), "
+             "(data_ini < now() - interval '%d hours')::text "
+             "FROM admin.log_imp_txt WHERE data_ini > now() - interval '%d days' AND cod_rems IS NOT NULL "
+             "AND concluido = 'S' AND (sit = 'OK' OR sit LIKE 'Advert%%') "
+             "ORDER BY cod_emprs, cod_rems, data_ini DESC LIMIT %d" % (RT_DAILY_H, RT_OK_DAYS, RT_LIMIT))
+
+
+def rt_build(stuck, oks):
+    """Linhas das duas consultas -> {"emprs:rems": {"anchor", "doc", "detail"}} das remessas travadas agora."""
+    last = {}
+    for cod, e, r, ms, label, old in oks:
+        last[(e, r)] = (int(cod), int(ms), label, old in ("true", "t"))
+    groups = {}
+    for cod, e, r, ms, label in stuck:
+        groups.setdefault((e, r), []).append((int(ms), int(cod), label))
+    for (e, r), ok in last.items():
+        if r in RT_DAILY and ok[3]:
+            groups.setdefault((e, r), [])
+    out = {}
+    for (e, r), att in sorted(groups.items()):
+        att.sort()
+        ok = last.get((e, r))
+        n = len(att)
+        anchor = att[0][1] if att else ok[0]
+        first, latest = (att[0][0], att[-1][0]) if att else (ok[1], ok[1])
+        ok_txt = ("última conclusão OK em %s" % ok[2]) if ok else "nenhuma conclusão OK em %d dias" % RT_OK_DAYS
+        if att:
+            summary = "Remessa %s: %d tentativa%s sem conclusão desde %s; %s" % (
+                r, n, "s" if n > 1 else "", att[0][2], ok_txt)
+        else:
+            summary = "Remessa %s sem conclusão OK há mais de %d h; %s" % (r, RT_DAILY_H, ok_txt)
+        lines = ["Remessa %s (cod_rems) da empresa %s (cod_emprs) sem conclusão e sem \"Remessa rejeitada\"." % (r, e),
+                 "Última conclusão OK/Advertências: " + ("%s (cod %d)" % (ok[2], ok[0]) if ok
+                                                         else "nenhuma em %d dias" % RT_OK_DAYS)]
+        if att:
+            lines.append("Tentativas presas em admin.log_imp_txt (sit 'Iniciada', sem conclusão há mais de %d h): %d"
+                         % (RT_STUCK_H, n))
+            lines += [" - %s (cod %d)" % (lb, c) for _, c, lb in att[-RT_LIST:]]
+            if n > RT_LIST:
+                lines.append(" - … e mais %d anteriores" % (n - RT_LIST))
+        if r in RT_DAILY:
+            lines.append("Remessa diária: também alerta sem conclusão OK há mais de %d h." % RT_DAILY_H)
+        lines.append("Fecha sozinho quando a remessa concluir.")
+        fp = hashlib.sha256(("remessa_travada\0%s\0%s" % (e, r)).encode()).hexdigest()[:16]
+        doc = {"kind": "remessa_travada", "level": "erro", "subject": "Remessa travada",
+               "summary": ev_cut(summary, SYS_EV_LIMITS["summary"]),
+               "origin": ev_cut("Remessa %s (empresa %s)" % (r, e), SYS_EV_LIMITS["origin"]),
+               "first_at": first, "last_at": max(first, latest), "count": max(1, n), "copies": 1,
+               "cods": ev_cods("", [c for _, c, _ in att] or [anchor]), "fingerprint": fp}
+        out["%s:%s" % (e, r)] = {"anchor": anchor, "doc": doc,
+                                 "detail": ev_cut("\n".join(lines), SYS_EV_LIMITS["detail"])}
+    return out
+# ---- fim 2.38 remessa travada (constantes) ----
 
 
 def ev_cut(s, n):
@@ -13952,6 +14028,8 @@ class SysEvents:
         self.error = ("", "")             # (error_code, mensagem) do último ciclo
         self.state_sent = None
         self.next_prune = max(self.st["pruned_at"] + 86400, time.time() + SYS_EV_PRUNE_FIRST)
+        self.rt_next = 0.0                # próxima leitura de admin.log_imp_txt (remessa travada, 2.38)
+        self.rt_err = None
 
     # ---- estado ----
     def load(self):
@@ -13960,7 +14038,7 @@ class SysEvents:
         ck = d.get("checkpoint")
         st = {"db": d.get("db") if isinstance(d.get("db"), str) else "", "gen": d["gen"] if is_int(d.get("gen")) else 0,
               "checkpoint": ck if is_int(ck) else None, "pruned_at": d.get("pruned_at") if is_num(d.get("pruned_at")) else 0}
-        for k in ("seen", "open", "queue"):
+        for k in ("seen", "open", "queue", "rt"):
             st[k] = d[k] if isinstance(d.get(k), dict) else {}
         return st
 
@@ -14021,8 +14099,10 @@ class SysEvents:
             self.flush()                                  # fila pendente primeiro: sem isso, o banco não é lido
             self.collect(dbcfg)
             self.error = ("", "")
+            self.rt_check()
             self.flush()
             self.publish_state()
+            self.rt_flush()
         except DbError as e:
             self.error = (self.db_code(e), str(e))
             self.publish_state(quiet=True)
@@ -14141,6 +14221,79 @@ class SysEvents:
             doc["origin"] = ev["origin"]
         return doc
 
+    # ---- 2.38 remessa travada ----
+    def rt_check(self):
+        """A cada RT_EVERY s: lê admin.log_imp_txt (transação READ ONLY própria na conexão do ciclo) e atualiza
+        st["rt"] (chave emprs:rems -> eid, documento desejado e o último publicado). Falha de banco não derruba o
+        ciclo dos eventos: o estado anterior fica como está até a próxima leitura."""
+        now = time.time()
+        if now < self.rt_next or self.pg is None:
+            return
+        self.rt_next = now + RT_EVERY
+        pg = self.pg
+        try:
+            pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d%s" % (DB_TIMEOUT_MS, SQL_RO_SNAPSHOT))
+            try:
+                if pg.query(RT_SQL_EXISTS, [])[2]:
+                    want = rt_build(pg.query(RT_SQL_STUCK, [])[2], pg.query(RT_SQL_OK, [])[2])
+                else:
+                    want = {}                                 # sem a tabela (banco sem o PgsEngine): nada travado
+            finally:
+                pg.simple("ROLLBACK")
+        except DbError as e:
+            if self.rt_err != str(e):
+                self.say("Remessa travada: leitura de admin.log_imp_txt falhou (%s); nova tentativa em %d min."
+                         % (e, RT_EVERY // 60))
+            self.rt_err = str(e)
+            if e.broken:
+                self.close_pg()
+            return
+        self.rt_err = None
+        self.rt_apply(want, int(now * 1000))
+
+    def rt_apply(self, want, now_ms):
+        """Abre (eid novo), atualiza (documento novo) e fecha (closed_at) as remessas travadas; só no estado local."""
+        rt = self.st["rt"]
+        for key, w in want.items():
+            cur = rt.get(key)
+            if cur is None:
+                rt[key] = cur = {"eid": "%012d" % (RT_EID_BASE + w["anchor"] % 10 ** 11), "sent": None}
+                self.say("Remessa travada: %s." % w["doc"]["summary"])
+            cur.update(doc=w["doc"], detail=w["detail"])  # fechamento ainda não publicado + travou de novo: reabre
+        for key, cur in rt.items():
+            if key not in want and "closed_at" not in cur["doc"]:
+                cur["doc"] = dict(cur["doc"], closed_at=now_ms)
+                self.say("Remessa travada: %s concluiu, alerta fechado." % cur["doc"].get("origin", key))
+        self.save()
+
+    def rt_flush(self):
+        """Publica só o que mudou desde a última publicação (abre, nova tentativa, fecha). Fechamento recusado pelas
+        regras (closed_at ainda não publicado nelas) = apaga o evento. Falha de rede: de novo no próximo ciclo."""
+        rt = self.st["rt"]
+        for key in sorted(rt):
+            cur = rt[key]
+            if cur["doc"] == cur["sent"]:
+                continue
+            closing = "closed_at" in cur["doc"]
+            p, pd = "sys_events/%s/%s" % (self.sid, cur["eid"]), "sys_events_detail/%s/%s" % (self.sid, cur["eid"])
+            patch = {p: dict(cur["doc"], updated_at={".sv": "timestamp"})}
+            if not closing:
+                patch[pd] = {"detail": cur["detail"]}
+            try:
+                try:
+                    self.live.patch("", patch, timeout=30)
+                except CloudError as e:
+                    if not (closing and (e.denied or e.code in (400, 401, 403))):
+                        raise
+                    self.live.patch("", {p: None, pd: None}, timeout=30)
+            except CloudError:
+                return
+            if closing:
+                del rt[key]
+            else:
+                cur["sent"] = cur["doc"]
+            self.save()
+
     # ---- Firebase ----
     def state_doc(self, checkpoint=None, pending=None):
         code, msg = self.error
@@ -14191,7 +14344,8 @@ class SysEvents:
             for _ in range(20):
                 old = self.live.get("sys_events/" + self.sid, {"orderBy": '"last_at"', "endAt": str(cut),
                                                                "limitToFirst": "100"}) or {}
-                eids = [k for k in old if EID_RE.match(k)]
+                keep = {x["eid"] for x in self.st["rt"].values()}       # remessa travada aberta: nunca podada
+                eids = [k for k in old if EID_RE.match(k) and k not in keep]
                 if eids:
                     patch = {}
                     for e in eids:
@@ -21823,7 +21977,7 @@ class BackupFixer:
 
     def enabled(self):
         """Correção ligada = sync.backup_fix (local) E agent_config backup.fix (central, assinado; padrão false). No
-        Windows, desligada sempre até a 2.37.2 (BACKUP_FIX_WIN_LOCK, decisão do Sentinela)."""
+        Windows, desligada sempre até as permissões protegidas (BACKUP_FIX_WIN_LOCK, decisão do Sentinela)."""
         if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
             return False
         return bool(self.k.ident.sync_cfg()["backup_fix"]) and self.k.fix_on()
@@ -22249,7 +22403,7 @@ class BackupFixer:
         if d["nonce"] in self.st["nonces"]:
             raise BackupFixError("repetido", "nonce já usado")
         if IS_WINDOWS and BACKUP_FIX_WIN_LOCK:
-            raise BackupFixError("windows_2371", "correção do backup no Windows só a partir da 2.37.2 (permissões "
+            raise BackupFixError("windows_2371", "correção do backup no Windows só numa versão futura (permissões "
                                  "protegidas do script); nada foi alterado")
         if not self.k.ident.sync_cfg()["backup_fix"]:
             raise BackupFixError("desligado", "correção do backup desligada neste servidor (sync.backup_fix)")
@@ -38388,4 +38542,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.1:20261207T194528Z:S7vkL0fLl8nkdnXFjRKrmNVWNjAGbC2C3oZbs60JPc5wDgsD6VS2qYHPYsHN0iIQHNUlEGb4g+Claqdn6eT1Hg==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.38.0:20261208T172508Z:B8E5pjiYnvT55ldShoDbuLnNvUqiruMkzyXKjj2BZcAGD/Fzr72wWLU2zFEgE9Z/68xZ3QIfG+rMvnyn7THPCg==

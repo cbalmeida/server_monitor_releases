@@ -352,13 +352,12 @@ function New-Web {
 }
 
 function Get-GitHubFile($url, $dest) {
-    # API "contents": pede o arquivo cru (Accept raw); se vier o JSON (proxy/.NET que ignore o Accept),
-    # decodifica o campo "content" (base64) sem ConvertFrom-Json (nao existe no PowerShell 2.0).
+    # API "contents": pede o arquivo cru (Accept raw), como o comando da central. Se vier o JSON (proxy que ignore o
+    # Accept), recusa em vez de decodificar o campo "content": essa decodificacao, junto com a checagem de
+    # administrador, fazia o Defender/AMSI marcar o instalador como suspeito (2.37.2; docs/ASSINATURA_RELEASES.md 3.1).
     $bytes = Get-Bytes $url "application/vnd.github.raw"
-    $text = [Text.Encoding]::UTF8.GetString($bytes)
-    if ($text.TrimStart().StartsWith("{") -and $text -match '"content"\s*:\s*"([^"]*)"') {
-        $bytes = [Convert]::FromBase64String(($matches[1] -replace '\\n', '' -replace '\s', ''))
-    }
+    $ini = [Text.Encoding]::UTF8.GetString($bytes, 0, [Math]::Min(64, $bytes.Length)).TrimStart()
+    if ($ini.StartsWith("{")) { throw "o GitHub devolveu JSON em vez do arquivo (proxy ignorou o Accept)" }
     [IO.File]::WriteAllBytes($dest, $bytes)
 }
 
@@ -529,7 +528,10 @@ function Update-Roots {
 
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    # Grupo Administradores pelo SID (S-1-5-32-544): mesma conferencia do token (com UAC, so elevado). Pelo SID e nao
+    # pelo nome do papel: ver Get-GitHubFile (Defender/AMSI, 2.37.2).
+    $adm = New-Object Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole($adm)
 }
 
 Write-Host "=================================================="
@@ -777,4 +779,4 @@ Write-Host @"
  O monitor se atualiza sozinho (verifica a cada 10 min).
 ==================================================
 "@
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.37.1:20261207T194528Z:7I4uKG4ToTnv01G0o8GND+U5bjeWRRQP7Oe//C0O/8VGvNnN88KKrKmQ9yvimYbLfe9nkY88jG6U3gGTx0hbAg==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.38.0:20261208T172508Z:SlbB1Chej7T2+y8T0XdoBC+pu68TMAwDE3EdIkB7RDFnLu7maB6CmJRwjXpc+94HlGouLh3q3YGfSL3pw2L3jQ==
