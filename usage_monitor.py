@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.39.0"
+VERSION = "2.39.1"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -35814,6 +35814,7 @@ SOCK_EXT_JITTER = 60                     # s: atraso sorteado (0..60) do 1º tes
 SOCK_EXT_KEEP = 3600                     # s: resultado externo válido mantido enquanto a sonda está indisponível
 SOCK_DONO_KEEP = 7 * 86400               # s: máquina que já teve o processo segue "dono" (desligado) por 7 dias
 SOCK_DONO_SAVE = 6 * 3600                # s: regrava o "dono visto" no máximo a cada 6 h
+SOCK_DEVICES_OK = 15 * 60 * 1000         # ms: aparelho chegou há até isso = falha só da sonda externa não conta (2.39.1)
 SOCK_PASSIVE_TOL = 15 * 60 * 1000        # ms: rastro (ultima_conx/ultimo_contato_ws) só regrava se andou mais que isso
 SOCK_DENIED_WAIT = 3600                  # s: regras ainda sem o nó (recusa) = nova tentativa só depois disso
 SOCK_ALVOS_MAX = 4
@@ -36067,7 +36068,7 @@ def sock_win_service():
     return ""
 
 
-def sock_state(papel, porta, proc, escuta, local, externo):
+def sock_state(papel, porta, proc, escuta, local, externo, passivo=None, now_ms=None):
     """(estado, detalhe) pela prioridade de docs/SOCKET_SERVER.md: desligado > porta_fechada > travado/nao_responde >
     sem_acesso_externo > nat_outro_destino > dns_desatualizado > operacional (sem nada testado = sem_dados).
     Papel rede nunca dá desligado/porta_fechada (não há processo nesta máquina para ver); nele a sonda local
@@ -36104,6 +36105,20 @@ def sock_state(papel, porta, proc, escuta, local, externo):
                              "nessa porta." % pt}[lr]
         return ("nao_responde" if rede and lr == "recusada" else "travado"), pre + why
     alvos = [a for _, a in sorted(((externo or {}).get("alvos") or {}).items())]
+    # 2.39.1 (usuário, 2026-12-14): falha vista só pela sonda externa (nos EUA) com aparelhos chegando nos últimos
+    # 15 min = não é falha (em campo, firewalls que recusam IP estrangeiro davam falso "sem acesso externo").
+    last = max([v for v in ((passivo or {}).get("ultima_conx"), (passivo or {}).get("ultimo_contato_ws"))
+                if isinstance(v, int) and v > 0] or [0])
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    chegando = last > 0 and now_ms - last <= SOCK_DEVICES_OK
+    bad = [a for a in alvos if a.get("res") in ("timeout", "recusada", "sem_ok", "dns_outro_ip", "dns_falhou")]
+    if bad and chegando:
+        base = ("SocketServer responde OK na %s%s. " % (pt, " pela LAN (%s)" % local.get("alvo") if rede else "")
+                if lr == "ok" else "")
+        return "operacional", pre + base + (
+            "Sonda de fora sem sucesso (%s em %s:%d), mas aparelhos estão chegando (último contato há %d min): "
+            "provável firewall recusando IPs de fora do Brasil." % (bad[0]["res"], bad[0]["host"], bad[0]["porta"],
+                                                                  max(0, (now_ms - last) // 60000)))
     for res, estado in (("timeout", "sem_acesso_externo"), ("recusada", "nat_outro_destino"),
                         ("sem_ok", "nat_outro_destino"), ("dns_outro_ip", "dns_desatualizado"),
                         ("dns_falhou", "dns_desatualizado")):
@@ -36417,7 +36432,8 @@ class SocketWatch:
             doc["externo"] = self.ext
         if info.get("passivo"):
             doc["passivo"] = info["passivo"]
-        estado, det = sock_state(doc["papel"], porta, proc, escuta, doc.get("local"), self.ext)
+        estado, det = sock_state(doc["papel"], porta, proc, escuta, doc.get("local"), self.ext,
+                                 info.get("passivo"), int(now * 1000))
         if estado != self.st["estado"] or not self.st["desde"]:
             self.st["estado"], self.st["desde"] = estado, now_ms
             self.save()
@@ -39221,4 +39237,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.0:20261214T153409Z:8m7su3Zm6t5MBCjtHk9vRWuq26KUWS47WrlSvzh7yspejKKrEVr1JIwAbC9DEnA56+uwxzEuS+ren+C1J3p7bA==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.1:20261214T161151Z:AVcPaAY1BOCMJ1IWRXMmEF76JN1K18nyMW5QYyIrWzleGYwr6oxJE7Lm6ga5HU8xKjFqEq2RoQjZwNRhOm975w==

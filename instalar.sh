@@ -490,4 +490,4 @@ if [ -t 0 ] && [ -t 1 ] && tmux has-session -t "$SESSAO" 2> /dev/null; then
     exec tmux -u attach -t "$SESSAO"
 fi
 echo "Abra o painel com: sudo tmux -u attach -t $SESSAO"
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.0:20261214T153409Z:igLvDqtfYXM8lbFQAZ7hJzS+aM8cojHG19I0WTZ4VpBfb4vco2O88HgVtMVCfvUHiIbtJ5JXQUdAwoUcI2kP+A==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.1:20261214T161151Z:KNz9VTKrTTGlsxOP4Sl5K3AxEv0lFJ1p4VIFvUKcsVg0Vr7Aaw9SVs4AbnDc5mTvZEXVFx4m5rUIbnejn+HM8Q==
