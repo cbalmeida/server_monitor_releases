@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.38.0"
+VERSION = "2.39.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -2850,6 +2850,7 @@ class Monitor:
         self.mesh = None                # MeshKeeper (acesso remoto pelo MeshCentral, v2.24)
         self.svc = None                 # ServiceKeeper (controle de serviços com Autorizo, v2.28)
         self.mw = None                  # MwKeeper (instalação do C2 Manager Web pela central, 2.32)
+        self.sock = None                # SocketWatch (2.39, monitor do SocketServer -> socket_status)
 
     def say(self, s):
         if self.out:
@@ -3244,6 +3245,8 @@ class Monitor:
             self.svc.stop()
         if getattr(self, "mw", None) is not None:
             self.mw.stop()
+        if getattr(self, "sock", None) is not None:
+            self.sock.stop()
         if self.sql is not None:
             self.sql.stop()
         if self.db is not None:
@@ -4690,6 +4693,7 @@ SYNC_DEFAULTS = {
     "manager_web_install": True,  # 2.32: instalar/atualizar o C2 Manager Web por ordem assinada da central (MwKeeper)
     "backup_check": True,        # 2.37: verificação do backup do banco (BackupKeeper -> backup_status/<sid>; exige db_access)
     "backup_fix": True,          # 2.37 E5: correção do backup por ordem assinada da central (c2-backup-fix-v1, Autorizo)
+    "socket_watch": True,        # 2.39: monitor do SocketServer (processo/porta/sondas -> socket_status/<sid>)
 }
 HIST_MIN_GAP = 600               # mudança de estado só antecipa o histórico se o último envio tiver > 10 min
 HB_POLL = 5                      # s entre verificações da thread do heartbeat
@@ -35669,6 +35673,7 @@ def main():
             mon.backup = cloud.backup = BackupKeeper(cloud, mon.db, cloud.acfg, out=mon.say)  # backup (2.37)
             mon.backup.queues = mon.queues                                  # pg_dump visto na amostra de conexões
             mon.backup.biz = lambda: (a.biz_start, a.biz_end)               # E3: leitura completa fora dele
+            mon.sock = SocketWatch(cloud, mon.db, out=mon.say, ready=lambda: sync.last_hb > 0)   # SocketServer (2.39)
     # autoatualização: só o coletor; ao gravar a versão nova para a coleta e o laço abaixo sai para reiniciar
     mon.updater = Updater(os.path.abspath(__file__), ident.sync_cfg(), out=mon.say, on_restart=mon.stop_ev.set,
                           state_path=os.path.join(cloud.dir, UPDATE_STATE_FILE))
@@ -35749,6 +35754,10 @@ def main():
             print("Verificação do backup do banco (descoberta): %s." % (
                 "ligada junto com o acesso ao banco" if c["backup_check"] and c["db_access"]
                 else "DESLIGADA (sync.%s)" % ("backup_check" if not c["backup_check"] else "db_access")))
+        if mon.sock is not None:
+            mon.sock.start()
+            print("Monitor do SocketServer: %s." % ("liga sozinho ao achar o processo ou o banco do FV"
+                                                    if ident.sync_cfg()["socket_watch"] else "DESLIGADO (sync.socket_watch)"))
         if mon.sysev is not None:
             mon.sysev.start()
             c = ident.sync_cfg()
@@ -35785,6 +35794,676 @@ def main():
     if restart:
         mon.logf.close()                                # libera a trava do relatório antes do novo processo
         reexec(mon.updater.script, mon.updater.version, sys.argv[1:], mon.updater.reason)
+
+
+# ---- 2.39 socket server (monitor do SocketServer -> socket_status/{sid}; docs/SOCKET_SERVER.md) ----
+SOCK_FILE = "socket_status.json"         # SYNC_DIR: estado/desde, dono visto, descoberta UDP (gravado só na mudança)
+SOCK_EVERY = 60                          # s: processo, LISTEN e sonda local
+SOCK_SLOW_EVERY = 300                    # s: banco (porta, URL_CONEXAO, rastros) e sonda externa
+SOCK_UDP_EVERY = 3600                    # s: no máximo uma descoberta UDP 1099 por hora
+SOCK_UDP_PORT, SOCK_UDP_WAIT = 1099, 3.0
+SOCK_UDP_ASK = b"C2SERVER_IP_PORT_0?"
+SOCK_UDP_DEST = "255.255.255.255"         # broadcast da LAN (testes trocam por 127.0.0.1)
+SOCK_PROBE_S = 10.0                      # s: prazo da sonda local (conectar + resposta)
+SOCK_BODY_MAX = 4096                     # bytes lidos da resposta da sonda local
+SOCK_PROBE_URL = "https://relay.cbalmeida.com/c2-sonda"
+SOCK_PROBE_TIMEOUT = 45                  # s: a sonda externa testa até 4 alvos (10 s cada, em paralelo ou não)
+SOCK_PROBE_MAX = 16384                   # bytes da resposta da sonda externa
+SOCK_EXT_JITTER = 60                     # s: atraso sorteado (0..60) do 1º teste externo depois da partida (Sentinela:
+                                         # espalha os pedidos de agentes atrás do mesmo NAT)
+SOCK_EXT_KEEP = 3600                     # s: resultado externo válido mantido enquanto a sonda está indisponível
+SOCK_DONO_KEEP = 7 * 86400               # s: máquina que já teve o processo segue "dono" (desligado) por 7 dias
+SOCK_DONO_SAVE = 6 * 3600                # s: regrava o "dono visto" no máximo a cada 6 h
+SOCK_PASSIVE_TOL = 15 * 60 * 1000        # ms: rastro (ultima_conx/ultimo_contato_ws) só regrava se andou mais que isso
+SOCK_DENIED_WAIT = 3600                  # s: regras ainda sem o nó (recusa) = nova tentativa só depois disso
+SOCK_ALVOS_MAX = 4
+SOCK_DET_MAX = 300
+SOCK_APP = "c2_socket"
+SOCK_LOCAL_RES = ("ok", "timeout", "recusada", "sem_ok", "erro", "nao_testado")
+SOCK_EXT_RES = ("ok", "timeout", "recusada", "sem_ok", "dns_outro_ip", "dns_falhou")
+SOCK_EXT_ERR = ("sem_ipv4", "limite", "indisponivel", "token", "origem")
+SOCK_STATES = ("operacional", "desligado", "porta_fechada", "travado", "nao_responde", "sem_acesso_externo",
+               "nat_outro_destino",
+               "dns_desatualizado", "sem_dados")
+SOCK_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+SOCK_IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$")
+SOCK_UDP_RE = re.compile(r"^C2SERVER_IP_PORT_0=([0-9.]{7,15}):([0-9]{1,5})")
+# só leitura (transação READ ONLY por consulta: tabela/coluna ausente = campo omitido, nunca erro)
+SOCK_Q_PARMS = ("SELECT upper(nome), coalesce(valor, '') FROM admin.parm_sist "
+                "WHERE upper(nome) IN ('SYNCSERVER_PORTA_HTTP', 'IP_SOCKET_SERVER') ORDER BY cod_emprs")
+SOCK_Q_URL = "SELECT coalesce(valor, '') FROM e1.params_com WHERE chave = 'URL_CONEXAO' ORDER BY num_linha LIMIT 1"
+# data_ini/data_ultimo_contato: timestamp SEM fuso (hora local do banco): ::timestamptz usa o TimeZone da sessão
+SOCK_Q_CONX = "SELECT (extract(epoch FROM max(data_ini)::timestamptz) * 1000)::bigint::text FROM admin.conx"
+SOCK_Q_PERM = ("SELECT (extract(epoch FROM max(data_ultimo_contato)::timestamptz) * 1000)::bigint::text, "
+               "count(*)::text FROM admin.conx_permanente")
+
+
+def sock_port(v):
+    try:
+        p = int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return p if 1 <= p <= 65535 else None
+
+
+def sock_ipv4(v):
+    """IPv4 de LAN aceitável como alvo da sonda local (nada de 0.0.0.0, loopback, multicast ou broadcast) ou None."""
+    v = (v or "").strip()
+    if not SOCK_IPV4_RE.match(v):
+        return None
+    ip = ipaddress.ip_address(v)
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or v == "255.255.255.255":
+        return None
+    return v
+
+
+def sock_alvos(text):
+    """URL_CONEXAO ("host:porta,host:porta", às vezes com http://) -> [{host, porta}] (sem repetidos, até 4)."""
+    out = []
+    for part in (text or "").split(","):
+        s = part.strip()
+        s = re.sub(r"^[A-Za-z]+://", "", s).split("/", 1)[0]
+        host, sep, porta = s.rpartition(":")
+        p = sock_port(porta) if sep else None
+        if p is None or not SOCK_HOST_RE.match(host):
+            continue
+        a = {"host": host.lower(), "porta": p}
+        if a not in out:
+            out.append(a)
+        if len(out) >= SOCK_ALVOS_MAX:
+            break
+    return out
+
+
+def sock_is_jar(argv):
+    return any(x.replace("\\", "/").rsplit("/", 1)[-1].lower() == "socketserver.jar" for x in argv)
+
+
+def sock_procs():
+    """[(pid, desde em ms, tipo)] do SocketServer nesta máquina (tipo java = o servidor, exe = o lançador). Windows:
+    foto do NtQuerySystemInformation (nomes SocketServer.exe, java.exe/javaw.exe) e a linha de comando só dos java;
+    Linux: /proc/<pid>/stat (comm java) e /proc/<pid>/cmdline com SocketServer.jar. Só lê; nada de processo externo."""
+    out = []
+    if IS_WINDOWS:
+        for e in win_procs(source()) or ():
+            name = (e.get("name") or "").lower()
+            desde = int((e["create"] - WIN_EPOCH_100NS) // 10000) if e.get("create", 0) > WIN_EPOCH_100NS else 0
+            if name == "socketserver.exe":
+                out.append((e["pid"], desde, "exe"))
+            elif name in ("java.exe", "javaw.exe"):
+                cmd = mesh_proc_cmdline(e["pid"])
+                if cmd and "socketserver.jar" in cmd.lower():
+                    out.append((e["pid"], desde, "java"))
+        return out
+    boot, tck = svc_boot_at(), diag_clk_tck()
+    for pid in svc_pids():
+        st = diag_proc_stat(pid)
+        if st is None or st[0] not in ("java", "javaw"):
+            continue
+        if sock_is_jar(svc_cmdline(pid)):
+            out.append((pid, int(boot + st[4] * 1000 // tck) if boot else 0, "java"))
+    return out
+
+
+def sock_listens(pids):
+    """(portas TCP em LISTEN dos pids ou None se não deu para ligar socket a pid, portas em LISTEN de qualquer
+    processo) ou None (tabela ilegível). Linux: /proc/net/tcp[6] estado 0A + inodes de /proc/<pid>/fd; Windows:
+    GetExtendedTcpTable (TCP_TABLE_OWNER_PID_ALL) estado LISTEN = 2."""
+    pids = set(pids)
+    mine, anyp = set(), set()
+    if IS_WINDOWS:
+        ip = mesh_dll("iphlpapi")
+        if ip is None or ctypes is None:
+            return None
+        for af, size, st_off, lp_off, pid_off in ((2, 24, 0, 8, 20), (23, 56, 48, 20, 52)):
+            raw = win_tcp_table(ip, af)
+            if raw is None:
+                if af == 2:
+                    return None
+                continue
+            cnt = struct.unpack_from("<I", raw, 0)[0] if len(raw) >= 4 else 0
+            for i in range(min(cnt, (len(raw) - 4) // size)):
+                o = 4 + i * size
+                st = struct.unpack_from("<I", raw, o + st_off)[0]
+                if st != 2:
+                    continue
+                lp = struct.unpack_from("<I", raw, o + lp_off)[0]
+                port = ((lp & 0xFF) << 8) | ((lp >> 8) & 0xFF)       # dwLocalPort em ordem de rede
+                anyp.add(port)
+                if struct.unpack_from("<I", raw, o + pid_off)[0] in pids:
+                    mine.add(port)
+        return mine, anyp
+    inodes = set()
+    known = bool(pids)
+    for pid in pids:
+        try:
+            fds = os.listdir(os.path.join(PROC, str(pid), "fd"))
+        except OSError:
+            known = False
+            continue
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                t = os.readlink(os.path.join(PROC, str(pid), "fd", fd))
+                if t.startswith("socket:[") and t.endswith("]"):
+                    inodes.add(t[8:-1])
+    read = False
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(PROC, "net", name)) as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        read = True
+        for line in lines:
+            p = line.split()
+            if len(p) <= 9 or p[3] != "0A":
+                continue
+            try:
+                port = int(p[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            anyp.add(port)
+            if p[9] in inodes:
+                mine.add(port)
+    if not read:
+        return None
+    return (mine if known else None), anyp
+
+
+def sock_probe(host, port, timeout=SOCK_PROBE_S):
+    """GET / HTTP/1.0 em host:port (prazo total timeout, corpo até SOCK_BODY_MAX). (res, ms): ok ("OK!" na resposta),
+    timeout, recusada, sem_ok (respondeu sem "OK!" ou fechou sem resposta) ou erro (rede/endereço)."""
+    t0 = time.monotonic()
+    end = t0 + timeout
+    ms = lambda: int((time.monotonic() - t0) * 1000)
+    s = None
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.sendall(("GET / HTTP/1.0\r\nHost: %s:%d\r\nUser-Agent: usage-monitor/%s\r\nConnection: close\r\n\r\n"
+                   % (host, port, VERSION)).encode("ascii"))
+        buf = b""
+        while len(buf) < SOCK_BODY_MAX + 1024:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise socket.timeout()
+            s.settimeout(left)
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if b"OK!" in buf:
+                break
+        head, sep, body = buf.partition(b"\r\n\r\n")
+        text = (body if sep else buf)[:SOCK_BODY_MAX]
+        return ("ok" if b"OK!" in text else "sem_ok"), ms()
+    except socket.timeout:
+        return "timeout", ms()
+    except ConnectionRefusedError:
+        return "recusada", ms()
+    except (OSError, ValueError, UnicodeError):
+        return "erro", ms()
+    finally:
+        if s is not None:
+            with contextlib.suppress(OSError):
+                s.close()
+
+
+def sock_udp_discover(wait=SOCK_UDP_WAIT, port=None):
+    """Descoberta do SocketServer da LAN (broadcast "C2SERVER_IP_PORT_0?" na UDP 1099; ThreadUDPServer do
+    SocketServer responde "C2SERVER_IP_PORT_0=<ip>:<porta>"). (ip, porta) ou None."""
+    port = port or SOCK_UDP_PORT
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(wait)
+        s.sendto(SOCK_UDP_ASK, (SOCK_UDP_DEST, port))
+        end = time.monotonic() + wait
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            s.settimeout(left)
+            data, _ = s.recvfrom(512)
+            m = SOCK_UDP_RE.match(data.rstrip(b"\0").decode("ascii", "replace"))
+            if m and sock_ipv4(m.group(1)) and sock_port(m.group(2)):
+                return m.group(1), int(m.group(2))
+    except (OSError, socket.timeout):
+        return None
+    finally:
+        if s is not None:
+            with contextlib.suppress(OSError):
+                s.close()
+
+
+def sock_win_service():
+    """Windows: nome do serviço registrado do SocketServer (nome ou ImagePath com "SocketServer", nunca o
+    SocketServerMonitor) ou ''. Só lê o registro. Só conta serviço com início automático (Start=2): serviço antigo
+    desativado (4) ou manual (3) esquecido na máquina não pode deixar o servidor "desligado" para sempre."""
+    if not IS_WINDOWS or winreg is None:
+        return ""
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, BACKUP_FIX_SVC_KEY, 0, winreg.KEY_READ)
+    except OSError:
+        return ""
+    with root:
+        for i in range(5000):
+            try:
+                name = winreg.EnumKey(root, i)
+            except OSError:
+                break
+            try:
+                with winreg.OpenKey(root, name, 0, winreg.KEY_READ) as k:
+                    img = str(winreg.QueryValueEx(k, "ImagePath")[0] or "")
+                    start = winreg.QueryValueEx(k, "Start")[0]
+            except OSError:
+                continue
+            if start != 2:
+                continue
+            for t in (name, img):
+                low = t.lower()
+                if "socketserver" in low and "socketservermonitor" not in low:
+                    return name
+    return ""
+
+
+def sock_state(papel, porta, proc, escuta, local, externo):
+    """(estado, detalhe) pela prioridade de docs/SOCKET_SERVER.md: desligado > porta_fechada > travado/nao_responde >
+    sem_acesso_externo > nat_outro_destino > dns_desatualizado > operacional (sem nada testado = sem_dados).
+    Papel rede nunca dá desligado/porta_fechada (não há processo nesta máquina para ver); nele a sonda local
+    recusada dá nao_responde (fechado ou porta errada, não travado)."""
+    rede = papel == "rede"
+    pre = "SocketServer (Windows sem agente): " if rede else ""
+    pt = ("porta %d" % porta) if porta else "a porta"
+    if not rede:
+        if not proc or proc.get("estado") != "rodando":
+            return "desligado", ("SocketServer parado: processo SocketServer.exe/java (SocketServer.jar) não encontrado "
+                                 "nesta máquina.")
+        if escuta is False:
+            if porta:
+                return "porta_fechada", ("Processo do SocketServer aberto (pid %s), mas a porta %d não está em escuta: "
+                                         "o servidor HTTP não subiu (porta ocupada por outro programa ou falha na "
+                                         "partida)." % (proc.get("pid", "?"), porta))
+            return "porta_fechada", ("Processo do SocketServer aberto (pid %s), mas não escuta nenhuma porta TCP: o "
+                                     "servidor HTTP não subiu." % proc.get("pid", "?"))
+    lr = (local or {}).get("res")
+    if lr in ("timeout", "sem_ok", "recusada"):
+        where = "%s:%d" % (local.get("alvo"), porta) if porta else local.get("alvo")
+        if rede:
+            why = {"timeout": "não responde pela LAN em %s (timeout): parado, travado ou bloqueado pelo firewall do "
+                              "Windows." % where,
+                   "recusada": "%s recusa a conexão pela LAN: SocketServer fechado ou porta errada." % where,
+                   "sem_ok": "responde pela LAN em %s sem \"OK!\": SocketServer sem conexão com o banco ou outro "
+                             "serviço nessa porta." % where}[lr]
+        else:
+            why = {"timeout": "Porta %d em escuta, mas o SocketServer não respondeu em %d s a GET / (travado ou "
+                              "esperando o banco)." % (porta or 0, int(SOCK_PROBE_S)),
+                   "recusada": "Conexão recusada em %s com a porta em escuta: SocketServer reiniciando ou "
+                               "travado." % where,
+                   "sem_ok": "A %s respondeu sem \"OK!\": SocketServer sem conexão com o banco ou outro serviço "
+                             "nessa porta." % pt}[lr]
+        return ("nao_responde" if rede and lr == "recusada" else "travado"), pre + why
+    alvos = [a for _, a in sorted(((externo or {}).get("alvos") or {}).items())]
+    for res, estado in (("timeout", "sem_acesso_externo"), ("recusada", "nat_outro_destino"),
+                        ("sem_ok", "nat_outro_destino"), ("dns_outro_ip", "dns_desatualizado"),
+                        ("dns_falhou", "dns_desatualizado")):
+        a = next((a for a in alvos if a.get("res") == res), None)
+        if a is None:
+            continue
+        hp = "%s:%d" % (a["host"], a["porta"])
+        why = {"timeout": "Porta %d não responde de fora (timeout em %s): firewall ou NAT do roteador não encaminha "
+                          "para o SocketServer." % (a["porta"], hp),
+               "recusada": "De fora, %s recusa a conexão: o NAT do roteador encaminha para outra máquina ou "
+                           "porta." % hp,
+               "sem_ok": "De fora, %s responde sem \"OK!\": o NAT do roteador encaminha para outro serviço." % hp,
+               "dns_outro_ip": "%s não aponta para o IP de saída desta rede (%s): DynDNS desatualizado ou link de "
+                               "internet trocado." % (a["host"], (externo or {}).get("ip_origem") or "?"),
+               "dns_falhou": "%s não resolve no DNS: nome do URL_CONEXAO errado ou DynDNS vencido." % a["host"]}[res]
+        return estado, pre + why
+    ext_ok = [a for a in alvos if a.get("res") == "ok"]
+    if lr == "ok" or ext_ok:
+        parts = []
+        if lr == "ok":
+            parts.append("responde OK na %s%s" % (pt, " pela LAN (%s)" % local.get("alvo") if rede else ""))
+        if ext_ok:
+            parts.append("de fora em %s" % ", ".join("%s:%d" % (a["host"], a["porta"]) for a in ext_ok))
+        txt = "SocketServer " + " e ".join(parts) + "."
+        err = (externo or {}).get("erro")
+        if err:
+            txt += " Teste externo: %s." % {"sem_ipv4": "sem saída IPv4", "limite": "limite de pedidos da sonda",
+                                            "indisponivel": "sonda indisponível",
+                                            "token": "identificação recusada pela sonda",
+                                            "origem": "IP de saída não público"}.get(err, err)
+        return "operacional", pre + txt
+    return "sem_dados", pre + "Nada testado ainda (porta não definida, SocketServer não encontrado na LAN ou sonda " \
+                              "externa indisponível)."
+
+
+class SocketWatch:
+    """Thread 'socket' (2.39, docs/SOCKET_SERVER.md): processo, porta em LISTEN e sonda local do SocketServer a cada
+    SOCK_EVERY s; porta/endereços/rastros no banco (só leitura) e sonda externa a cada SOCK_SLOW_EVERY s. Papel dono
+    (o processo está nesta máquina) ou rede (só sondas e banco: o Linux da empresa com SocketServer num Windows sem
+    agente). Grava socket_status/{sid} só quando o estado ou um campo de diagnóstico muda; 'desde' sobrevive ao
+    reinício (SYNC_DIR/socket_status.json, gravado só na mudança). Sem processo, sem banco e nada a testar = não
+    publica. Liga sozinho (sync.socket_watch, padrão true)."""
+
+    def __init__(self, cloud, db=None, out=None, ready=None):
+        self.cloud, self.live, self.ident, self.db, self.out = cloud, cloud.live, cloud.ident, db, out
+        self.sid = self.ident.install_id
+        self.path = os.path.join(cloud.dir, SOCK_FILE)
+        self.ready = ready
+        self.stop_ev = threading.Event()
+        self.thread = None
+        self.st = self.load()
+        self.slow_at = 0.0                # time.time() da próxima leitura do banco/sonda externa
+        self.dbinfo = None                # {porta?, ip?, alvos, passivo?} da última leitura boa do banco
+        self.db_error = ""
+        self.win_svc = ""
+        self.ext = None                   # último externo {at, ip_origem?, erro?, alvos?}
+        self.ext_ok_at = 0.0              # time.time() do último externo com alvos
+        self.ext_at = None                # time.time() do próximo teste externo (1º = partida + 0..SOCK_EXT_JITTER s)
+        self.udp_at = 0.0
+        self.udp = None                   # (ip, porta) da descoberta UDP
+        self.sent = None                  # documento comparável do último envio
+        self.sent_pas = None              # rastros (passivo) do último envio
+        self.denied_until = 0.0
+        self.last = None                  # último documento calculado (testes/diagnóstico)
+
+    def say(self, s):
+        if self.out:
+            self.out(s)
+
+    # ---- estado local ----
+    def load(self):
+        d = read_json(self.path)
+        d = d if isinstance(d, dict) else {}
+        st = {"estado": d.get("estado") if d.get("estado") in SOCK_STATES else "",
+              "desde": d["desde"] if is_int(d.get("desde")) and d["desde"] > 0 else 0,
+              "dono_at": d["dono_at"] if is_int(d.get("dono_at")) and d["dono_at"] > 0 else 0}
+        return st
+
+    def save(self):
+        try:
+            os.makedirs(self.cloud.dir, mode=0o700, exist_ok=True)
+            write_private(self.path, json.dumps(self.st, separators=(",", ":")))
+        except OSError as e:
+            self.say("SocketServer: não gravou o estado local (%s)" % e)
+
+    # ---- ciclo de vida ----
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="socket", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(15)
+
+    def loop(self):
+        t_end = time.time() + SVC_FIRST_WAIT
+        while self.ready is not None and not self.stop_ev.is_set() and time.time() < t_end:
+            if self.ready():
+                break
+            self.stop_ev.wait(2)
+        while not self.stop_ev.is_set():
+            try:
+                self.step()
+            except Exception as e:                        # nunca derruba a thread
+                self.say("SocketServer: erro interno (%s: %s)" % (type(e).__name__, e))
+            self.stop_ev.wait(SOCK_EVERY)
+
+    # ---- banco (só leitura) ----
+    def db_cfg(self):
+        if self.db is None or not self.ident.sync_cfg()["db_access"]:
+            return None
+        return getattr(self.db, "cfg", None)
+
+    @staticmethod
+    def q(pg, sql):
+        """Uma consulta numa transação READ ONLY própria; tabela/coluna ausente ou permissão = None (campo omitido)."""
+        pg.simple("BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d%s"
+                  % (QUEUE_TIMEOUT_MS, QUEUE_LOCK_MS, SQL_RO_SNAPSHOT))
+        try:
+            rows = pg.query(sql, [], 50)[2]
+        except DbError as e:
+            if e.code != "sql" or e.broken:
+                raise
+            rows = None
+        pg.simple("ROLLBACK")
+        return rows
+
+    def read_db(self, c):
+        """{porta?, ip?, alvos, passivo?} ou None (sem conexão: fica a última leitura boa, sem os rastros)."""
+        pg = None
+        try:
+            pg = PgConn(c.get("host"), c.get("port"), c.get("dbname") or "", c.get("user") or "",
+                        c.get("password") or "", c.get("sslmode"), timeout=10, app=SOCK_APP)
+            pg.sock.settimeout(QUEUE_TIMEOUT_MS / 1000.0 + 5)
+            parms = self.q(pg, SOCK_Q_PARMS)
+            out = {"alvos": [], "fv": parms is not None}      # fv: banco do FV (admin.parm_sist legível)
+            for nome, valor in parms or ():
+                if nome == "SYNCSERVER_PORTA_HTTP" and "porta" not in out and sock_port(valor):
+                    out["porta"] = sock_port(valor)
+                elif nome == "IP_SOCKET_SERVER" and "ip" not in out and sock_ipv4(valor):
+                    out["ip"] = sock_ipv4(valor)
+            rows = self.q(pg, SOCK_Q_URL)
+            out["alvos"] = sock_alvos(rows[0][0]) if rows else []
+            pas = {}
+            rows = self.q(pg, SOCK_Q_CONX)
+            if rows and rows[0][0] is not None and str(rows[0][0]).lstrip("-").isdigit():
+                pas["ultima_conx"] = max(0, int(rows[0][0]))
+            rows = self.q(pg, SOCK_Q_PERM)
+            if rows:
+                if rows[0][0] is not None and str(rows[0][0]).lstrip("-").isdigit():
+                    pas["ultimo_contato_ws"] = max(0, int(rows[0][0]))
+                if rows[0][1] is not None and str(rows[0][1]).isdigit():
+                    pas["online_ws"] = int(rows[0][1])
+            if pas:
+                out["passivo"] = pas
+            self.db_error = ""
+            return out
+        except DbError as e:
+            self.db_error = clip(str(e), 300)
+            return None
+        finally:
+            if pg is not None:
+                pg.close()
+
+    # ---- sonda externa ----
+    def probe_ext(self, alvos):
+        """POST na sonda (Bearer = ID token do agente; corpo {sid, alvos}: o relay confere o sid como dono do uid). {at, ip_origem?, alvos?} ou {at, erro}. O token nunca vai
+        para o log nem para o documento."""
+        at = int(time.time() * 1000)
+        try:
+            tok = self.live.token()
+        except CloudError:
+            return {"at": at, "erro": "token"}
+        body = json.dumps({"sid": self.sid, "alvos": [{"host": a["host"], "porta": a["porta"]} for a in alvos]}).encode()
+        req = urllib.request.Request(SOCK_PROBE_URL, data=body, method="POST", headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + tok,
+            "User-Agent": "usage-monitor/" + VERSION})
+        try:
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=SOCK_PROBE_TIMEOUT) as r:
+                raw = r.read(SOCK_PROBE_MAX + 1)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                self.live.id_token = None             # renova na próxima vez (token vencido ou revogado)
+                return {"at": at, "erro": "token"}
+            if e.code == 403:                          # {"erro": "origem"}: IP de origem do pedido não é público
+                with contextlib.suppress(Exception):
+                    if (json.loads(e.read(SOCK_PROBE_MAX).decode("utf-8")) or {}).get("erro") == "origem":
+                        return {"at": at, "erro": "origem"}
+            return {"at": at, "erro": "limite" if e.code == 429 else "indisponivel"}
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+            return {"at": at, "erro": "indisponivel"}
+        try:
+            d = json.loads(raw[:SOCK_PROBE_MAX].decode("utf-8")) if len(raw) <= SOCK_PROBE_MAX else None
+        except (ValueError, UnicodeError):
+            d = None
+        if not isinstance(d, dict):
+            return {"at": at, "erro": "indisponivel"}
+        if d.get("erro") == "sem_ipv4":
+            return {"at": at, "erro": "sem_ipv4"}
+        got = d.get("alvos")
+        if not isinstance(got, list):
+            return {"at": at, "erro": "indisponivel"}
+        out = {"at": at, "alvos": {}}
+        ip = d.get("ip_origem")
+        if isinstance(ip, str) and SOCK_IPV4_RE.match(ip):
+            out["ip_origem"] = ip
+        for i, a in enumerate(alvos):
+            r = next((g for g in got if isinstance(g, dict) and str(g.get("host", "")).lower() == a["host"]
+                      and g.get("porta") == a["porta"] and g.get("res") in SOCK_EXT_RES), None)
+            if r is not None:
+                out["alvos"][str(i)] = {"host": a["host"], "porta": a["porta"], "res": r["res"]}
+        if not out["alvos"]:
+            return {"at": at, "erro": "indisponivel"}
+        return out
+
+    # ---- ciclo ----
+    def step(self, now=None):
+        """Um ciclo. Devolve desligado | nada (sem nada a testar) | o estado calculado (publicado ou não)."""
+        now = time.time() if now is None else now
+        if not self.ident.sync_cfg()["socket_watch"]:
+            return "desligado"
+        procs = sock_procs()
+        c = self.db_cfg()
+        slow = now >= self.slow_at
+        if slow:
+            self.slow_at = now + SOCK_SLOW_EVERY
+            if c is None:
+                self.dbinfo = None
+            else:
+                info = self.read_db(c)
+                if info is not None:
+                    self.dbinfo = info
+                elif self.dbinfo is not None:
+                    self.dbinfo.pop("passivo", None)  # sem banco agora: rastros omitidos, porta/endereços ficam
+            self.win_svc = sock_win_service()
+        now_ms = int(now * 1000)
+        if procs:
+            if not self.st["dono_at"] or now_ms - self.st["dono_at"] > SOCK_DONO_SAVE * 1000:
+                self.st["dono_at"] = now_ms
+                self.save()
+        dono = bool(procs or self.win_svc or (self.st["dono_at"] and now_ms - self.st["dono_at"] < SOCK_DONO_KEEP * 1000))
+        info = self.dbinfo or {}
+        if not dono and not info.get("fv") and self.sent is None and not self.st["estado"]:
+            return "nada"                         # sem processo, sem banco do FV e nada publicado antes: não publica
+        doc = {"proto": 1, "agent_version": VERSION, "papel": "dono" if dono else "rede"}
+        porta, origem = info.get("porta"), "parm_sist" if info.get("porta") else None
+        proc = escuta = None
+        if dono:
+            main = sorted(procs, key=lambda p: (p[2] != "java", p[0]))[0] if procs else None
+            if main is None:
+                proc = {"estado": "parado"}
+            else:
+                proc = {"estado": "rodando", "pid": main[0]}
+                if main[1]:
+                    proc["desde"] = main[1]
+                lis = sock_listens([p[0] for p in procs])
+                if lis is not None:
+                    mine, anyp = lis
+                    if porta is None and mine:
+                        porta, origem = min(mine), "processo"
+                    if porta is not None:
+                        escuta = porta in (mine if mine is not None else anyp)
+                    elif mine is not None:
+                        escuta = False            # processo aberto sem nenhuma porta TCP em escuta
+            doc["processo"] = proc
+            if escuta is not None:
+                doc["escuta"] = escuta
+        alvo = None
+        if dono:
+            alvo = "127.0.0.1"
+        else:
+            alvo = info.get("ip")
+            if alvo is None:
+                if now - self.udp_at >= SOCK_UDP_EVERY:  # sem IP_SOCKET_SERVER: descoberta na LAN, no máx. 1x/h
+                    self.udp_at = now
+                    self.udp = sock_udp_discover()
+                if self.udp is not None:
+                    alvo = self.udp[0]
+                    if porta is None:
+                        porta, origem = self.udp[1], "udp"
+        if porta is not None:
+            doc["porta"] = porta
+            if origem in ("parm_sist", "processo"):
+                doc["porta_origem"] = origem
+        if alvo is not None and porta is not None and (not dono or (proc or {}).get("estado") == "rodando"):
+            res, ms = sock_probe(alvo, porta)
+            doc["local"] = {"alvo": alvo, "res": res, "ms": ms}
+        elif dono and (proc or {}).get("estado") != "rodando":
+            pass                                  # desligado: nada a sondar
+        else:
+            doc["local"] = {"res": "nao_testado"}
+            if alvo is not None:
+                doc["local"]["alvo"] = alvo
+        alvos = info.get("alvos") or []
+        if alvos and self.ext_at is None:
+            self.ext_at = now + random.uniform(0, SOCK_EXT_JITTER)
+        if alvos and now >= self.ext_at:
+            self.ext_at = now + SOCK_SLOW_EVERY
+            ext = self.probe_ext(alvos)
+            if ext.get("alvos"):
+                self.ext, self.ext_ok_at = ext, now
+            elif self.ext is not None and self.ext.get("alvos") and now - self.ext_ok_at < SOCK_EXT_KEEP:
+                # sonda indisponível/limite/token: o resultado anterior continua valendo (não muda o estado)
+                self.ext = dict(self.ext, at=ext["at"], erro=ext["erro"])
+            else:
+                self.ext = ext
+        elif not alvos:
+            self.ext = None
+        if self.ext is not None:
+            doc["externo"] = self.ext
+        if info.get("passivo"):
+            doc["passivo"] = info["passivo"]
+        estado, det = sock_state(doc["papel"], porta, proc, escuta, doc.get("local"), self.ext)
+        if estado != self.st["estado"] or not self.st["desde"]:
+            self.st["estado"], self.st["desde"] = estado, now_ms
+            self.save()
+        doc.update(estado=estado, desde=self.st["desde"], detalhe=clip(det, SOCK_DET_MAX))
+        self.last = doc
+        self.publish(doc, now)
+        return estado
+
+    @staticmethod
+    def cmp_doc(doc):
+        """O que decide o reenvio: tudo menos at, local.ms e externo.at (o estado e os resultados: res dos alvos,
+        ip_origem, erro, processo, porta, escuta); dos rastros, só quais existem e online_ws zero ou não (as datas
+        entram por changed(), com a tolerância de SOCK_PASSIVE_TOL)."""
+        d = json.loads(json.dumps(doc))
+        (d.get("local") or {}).pop("ms", None)
+        (d.get("externo") or {}).pop("at", None)
+        p = d.get("passivo")
+        if p is not None:
+            d["passivo"] = {k: (v > 0 if k == "online_ws" else True) for k, v in p.items()}
+        return d
+
+    def changed(self, doc, cmp):
+        if cmp != self.sent:
+            return True
+        old, new = self.sent_pas or {}, doc.get("passivo") or {}
+        return any(abs(new[k] - old.get(k, new[k])) > SOCK_PASSIVE_TOL
+                   for k in ("ultima_conx", "ultimo_contato_ws") if k in new)
+
+    def publish(self, doc, now):
+        cmp = self.cmp_doc(doc)
+        if not self.changed(doc, cmp) or now < self.denied_until:
+            return False
+        try:
+            self.live.patch("", {"socket_status/" + self.sid: dict(doc, at={".sv": "timestamp"})}, timeout=15)
+        except CloudError as e:
+            if getattr(e, "denied", False) or getattr(e, "code", 0) in (400, 401, 403):
+                self.denied_until = now + SOCK_DENIED_WAIT     # regras sem o nó (ainda não publicadas)
+            self.say("SocketServer: não gravou socket_status (%s)" % e)
+            return False
+        if self.sent is None or cmp.get("estado") != self.sent.get("estado"):
+            self.say("SocketServer: %s — %s" % (doc["estado"], doc["detalhe"]))
+        self.sent, self.sent_pas, self.denied_until = cmp, dict(doc.get("passivo") or {}), 0.0
+        return True
+
+
+# ---- fim 2.39 socket server ----
 
 
 # ---- 2.28 s ----
@@ -38542,4 +39221,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.38.0:20261208T172508Z:B8E5pjiYnvT55ldShoDbuLnNvUqiruMkzyXKjj2BZcAGD/Fzr72wWLU2zFEgE9Z/68xZ3QIfG+rMvnyn7THPCg==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.0:20261214T153409Z:8m7su3Zm6t5MBCjtHk9vRWuq26KUWS47WrlSvzh7yspejKKrEVr1JIwAbC9DEnA56+uwxzEuS+ren+C1J3p7bA==
