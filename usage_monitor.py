@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.39.1"
+VERSION = "2.40.1"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -5016,6 +5016,10 @@ class LiveStatus:
         self.gate = LiveGate.of(base)
 
     def configured(self):
+        # 2.40.1: "precisa cadastrar" (owners/{sid} nunca criado: JSON sem código, cadastro que falhou, id novo) não é
+        # Firebase configurado, mesmo com url/chave e login anônimo (o envio seria todo recusado pelas regras)
+        if (getattr(self.ident, "data", None) or {}).get("needs_enroll"):
+            return False
         return bool(self.db and self.key and os.path.exists(self.path))
 
     # ---- R3-3: parado (sid removido) / suspenso (owners ausente) ----
@@ -10356,6 +10360,19 @@ CLIPBOARD_MAX = 1 << 20                 # bytes UTF-8 nos dois sentidos
 CLIPBOARD_SET_S, CLIPBOARD_GET_S = 5.0, 2.0     # prazo do auxiliar (passou = terminado)
 CLIPBOARD_RATE = 2                      # pedidos por segundo no agente (o resto = C2032)
 SQL_EXEC_FRAME_MAX = 3 << 20            # quadro exec (clip set: 1 MiB de texto com os escapes do JSON)
+# 2.40 texto grande em partes (§8.2; condições CL-1..CL-10 do Sentinela, 2026-12-15): set_ini/set_parte/set_fim e
+# get {partes: true} + get_parte. Uma transferência por AGENTE, presa à sessão (transf = secrets.token_hex(16)).
+CLIPBOARD_TOTAL_MAX = 128 << 20         # bytes UTF-8 do texto inteiro (ida e volta)
+CLIPBOARD_PART_MAX = 2 << 20            # bytes brutos por parte (base64 ≈ 2,7 MiB: cabe no quadro exec de 3 MiB)
+CLIPBOARD_B64_MAX = 4 * ((CLIPBOARD_PART_MAX + 2) // 3)
+CLIPBOARD_XFER_IDLE_S = 120             # transferência sem atividade = descartada (C2036 depois)
+CLIPBOARD_TIMEOUT_MAX = 120.0           # prazo do auxiliar: base + 1 s por MiB completo, até este teto
+CLIPBOARD_MEM_FACTOR = 2                # memória livre exigida = 2 × o total (CL-1); Windows 8× (B-2: pico do auxiliar)
+CLIPBOARD_MEM_FACTOR_WIN = 8
+CLIPBOARD_SEM_MEMORIA = "memória livre insuficiente no servidor para copiar texto grande"
+CLIPBOARD_XFER_OPS = ("set_ini", "set_parte", "set_fim", "get_parte", "cancelar")
+CLIPBOARD_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+CLIPBOARD_TRANSF_RE = re.compile(r"^[0-9a-f]{32}$")
 CLIPBOARD_PATH = "/usr/local/bin:/usr/bin:/bin"
 CLIPBOARD_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR")
 # códigos de saída do auxiliar (os mesmos RC_* de CLIPBOARD_HELPER_SRC; nunca texto na saída de erro)
@@ -10470,7 +10487,7 @@ import struct
 import sys
 import time
 
-MAX = 1048576
+MAX = 134217728
 RC_OK, RC_ERR, RC_BAD, RC_BUSY, RC_BIG, RC_SECRET = 0, 1, 2, 3, 4, 5
 CF_UNICODETEXT = 13
 SECRET_FMT = "ExcludeClipboardContentFromMonitorProcessing"
@@ -10508,14 +10525,14 @@ def open_clip(u):
     return False
 
 
-def set_text(u, k, text):
-    raw = text.encode("utf-16-le") + b"\0\0"
+def set_text(u, k, raw):
+    """raw = texto já em UTF-16-LE, sem o NUL final (alocado len+2 e zerado aqui: nada de cópia com + NUL)."""
     if not open_clip(u):
         return False
     try:
         if not u.EmptyClipboard():
             return False
-        h = k.GlobalAlloc(0x0002, len(raw))
+        h = k.GlobalAlloc(0x0002, len(raw) + 2)
         if not h:
             return False
         p = k.GlobalLock(h)
@@ -10523,6 +10540,7 @@ def set_text(u, k, text):
             k.GlobalFree(h)
             return False
         ctypes.memmove(p, raw, len(raw))
+        ctypes.memset(p + len(raw), 0, 2)
         k.GlobalUnlock(h)
         if not u.SetClipboardData(CF_UNICODETEXT, h):
             k.GlobalFree(h)
@@ -10548,7 +10566,7 @@ def secret(u, k):
     return False
 
 
-def get_text(u, k):
+def get_text(u, k, limit=MAX):
     if not open_clip(u):
         return RC_BUSY, ""
     try:
@@ -10564,7 +10582,7 @@ def get_text(u, k):
             return RC_BUSY, ""
         try:
             n = int(k.GlobalSize(h))
-            if n > 4 * MAX + 4:
+            if n // 2 - 1 > limit:
                 return RC_BIG, ""
             raw = ctypes.string_at(p, n - n % 2)
         finally:
@@ -10574,29 +10592,34 @@ def get_text(u, k):
         u.CloseClipboard()
 
 
-def run(flag, stdin, stdout, dlls):
+def run(flag, stdin, stdout, dlls, limit=None):
     op = OPS.get(flag)
     try:
         u, k = dlls
         if op is None or u is None or k is None:
             return RC_ERR
+        limit = MAX if limit is None else min(int(limit), MAX)
+        if limit < 1:
+            return RC_ERR
         apis(u, k)
         if op == "set":
-            raw = stdin.read(MAX + 1)
-            if len(raw) > MAX:
+            raw = stdin.read(limit + 1)
+            if len(raw) > limit:
                 return RC_BIG
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 return RC_BAD
+            raw = None
             if "\0" in text:
                 return RC_BAD
-            return RC_OK if set_text(u, k, text) else RC_BUSY
-        rc, text = get_text(u, k)
+            raw, text = text.encode("utf-16-le"), None
+            return RC_OK if set_text(u, k, raw) else RC_BUSY
+        rc, text = get_text(u, k, limit)
         if rc != RC_OK:
             return rc
-        out = text.encode("utf-8", "replace")
-        if len(out) > MAX:
+        out, text = text.encode("utf-8", "replace"), None
+        if len(out) > limit:
             return RC_BIG
         stdout.write(out)
         stdout.flush()
@@ -10610,7 +10633,9 @@ def main():
         dlls = (ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32"))
     except (AttributeError, OSError):
         return RC_ERR
-    return run(sys.argv[1] if len(sys.argv) == 2 else "", sys.stdin.buffer, sys.stdout.buffer, dlls)
+    if len(sys.argv) != 3 or not sys.argv[2].isdigit():
+        return RC_ERR
+    return run(sys.argv[1], sys.stdin.buffer, sys.stdout.buffer, dlls, int(sys.argv[2]))
 
 
 if __name__ == "__main__":
@@ -10790,7 +10815,7 @@ def clipboard_runtime_setup(pydir=None):
     return CLIPBOARD_RUNTIME
 
 
-def clipboard_helper_cmd(op):
+def clipboard_helper_cmd(op, limit=CLIPBOARD_MAX):
     """(executável, linha de comando, pasta) do auxiliar: o Python que o agente usa e a cópia conferida em clip\\,
     argumentos fixos. O texto nunca vai na linha de comando."""
     script = clipboard_helper_ready()
@@ -10798,7 +10823,7 @@ def clipboard_helper_cmd(op):
     if not py or '"' in py + script:
         raise DiagErro("C2034", "caminho do agente inválido para o auxiliar da área de transferência")
     flag = "--clip-set" if op == "set" else "--clip-get"
-    return py, '"%s" -I -S -X utf8 "%s" %s' % (py, script, flag), cwd
+    return py, '"%s" -I -S -X utf8 "%s" %s %d' % (py, script, flag, int(limit)), cwd   # 2.40 (B-2): limite por argv
 
 
 def clipboard_win_env():
@@ -10839,7 +10864,7 @@ def clipboard_win_still(t):
     return now.get("pid") == t.get("pid") and now.get("sess") == t.get("sess")
 
 
-def clipboard_win_run(t, op, data, timeout):
+def clipboard_win_run(t, op, data, timeout, limit=CLIPBOARD_MAX):
     """Roda o auxiliar na sessão t["sess"] com o token do usuário dela (WTSQueryUserToken + CreateProcessAsUserW,
     sem elevar, CREATE_NO_WINDOW, SW_HIDE, ambiente limpo, só os dois pipes herdados) e devolve (código de saída,
     stdout); código None = passou do prazo e foi terminado. Criado suspenso: só continua se o -kvm1 de t ainda está
@@ -10850,7 +10875,9 @@ def clipboard_win_run(t, op, data, timeout):
     k, a, w = mesh_dll("kernel32"), mesh_dll("advapi32"), mesh_dll("wtsapi32")
     if k is None or a is None or w is None:
         raise DiagErro("C2034", "APIs do Windows indisponíveis para o auxiliar da área de transferência")
-    py, cmdline, cwd = clipboard_helper_cmd(op)
+    # set: o tamanho EXATO do texto (mín. 1) — o auxiliar faz stdin.read(limite + 1), que reserva o limite inteiro
+    # (teste real 2.40: com 128 MiB, qualquer Ctrl+V reservava ~135 MB); get: o teto pedido
+    py, cmdline, cwd = clipboard_helper_cmd(op, max(1, len(data or b"")) if op == "set" else limit)
     SA, SI, SIX, PI = clipboard_win_structs()
     tok = ctypes.c_void_p()
     if not w.WTSQueryUserToken(ctypes.c_uint32(sess), ctypes.byref(tok)):
@@ -10908,7 +10935,7 @@ def clipboard_win_run(t, op, data, timeout):
             raise DiagErro("C2031", "a Área de Trabalho do Mesh fechou ou mudou de sessão: auxiliar terminado")
         k.ResumeThread(pi.hThread)
         k.CloseHandle(pi.hThread)
-        out, room = bytearray(), CLIPBOARD_MAX + 16
+        out, room = bytearray(), limit + 16          # 2.40: get em partes até CLIPBOARD_TOTAL_MAX
 
         def writer():
             try:
@@ -10947,7 +10974,7 @@ def clipboard_win_run(t, op, data, timeout):
             k.WaitForSingleObject(proc, 1000)
         for t_ in ts:
             t_.join(2)
-        return rc, bytes(out)
+        return rc, out                                # bytearray: o chamador zera ao descartar (2.40)
     finally:
         for h in own:
             k.CloseHandle(h)
@@ -10977,9 +11004,23 @@ def clipboard_linux_cmd(t, op):
     raise DiagErro("C2030", "sem xclip (X11) nem wl-copy/wl-paste (Wayland) para a sessão gráfica do Mesh")
 
 
-def clipboard_linux_run(t, op, data, timeout):
+CLIPBOARD_AUX_OUT_MAX = 64 << 10         # saída de types/hint (lista de alvos, marca do KDE)
+
+
+def clipboard_linux_kill(p):
+    with contextlib.suppress(OSError):
+        os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        p.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        p.wait(1)
+
+
+def clipboard_linux_run(t, op, data, timeout, limit=CLIPBOARD_MAX):
     """xclip/wl-copy como o usuário da sessão gráfica do Mesh (uid/gid do -kvm1, DISPLAY/WAYLAND_DISPLAY dele),
-    ambiente limpo, texto pelo stdin. (código, stdout); None = passou do prazo e o grupo foi terminado."""
+    ambiente limpo, texto pelo stdin. (código, stdout); None = passou do prazo e o grupo foi terminado. 2.40: a
+    leitura (get/types/hint) é em blocos com teto (get: limit + 1; types/hint: CLIPBOARD_AUX_OUT_MAX): passou = grupo
+    terminado e C2033, sem acumular sem limite; o get devolve um bytearray (zerável no descarte)."""
     cmd = clipboard_linux_cmd(t, op)
     uid, gid = t["uid"], t["gid"]
     try:
@@ -10996,20 +11037,49 @@ def clipboard_linux_run(t, op, data, timeout):
         os.setgroups([gid])
         os.setgid(gid)
         os.setuid(uid)
-    p = clipboard_popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if op == "set" else subprocess.PIPE,
+    setop = op == "set"
+    p = clipboard_popen(cmd, stdin=subprocess.PIPE if setop else subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL if setop else subprocess.PIPE,
                         stderr=subprocess.DEVNULL, env=env, cwd="/", close_fds=True, start_new_session=True,
                         preexec_fn=demote if os.geteuid() == 0 and uid != 0 else None)
+    if setop:
+        try:
+            p.communicate(data or b"", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            clipboard_linux_kill(p)
+            return None, b""
+        return p.returncode, b""
+    cap = (limit + 1) if op == "get" else CLIPBOARD_AUX_OUT_MAX
+    out, over = bytearray(), []
+
+    def reader():
+        with contextlib.suppress(OSError, ValueError):
+            while True:
+                b = p.stdout.read(65536)
+                if not b:
+                    return
+                if len(out) + len(b) > cap:
+                    over.append(1)
+                    clipboard_linux_kill(p)
+                    return
+                out.extend(b)
+    th = threading.Thread(target=reader, name="clip-out", daemon=True)
+    th.start()
     try:
-        out, _ = p.communicate(data or b"", timeout=timeout)
+        p.wait(timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            os.killpg(p.pid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
-            p.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            p.wait(1)
+        clipboard_linux_kill(p)
+        th.join(2)
+        clipboard_wipe(out)
         return None, b""
-    return p.returncode, out or b""
+    th.join(timeout)
+    with contextlib.suppress(OSError):
+        p.stdout.close()
+    if over:
+        clipboard_wipe(out)
+        raise DiagErro("C2033", "texto maior que %s" % clipboard_size(limit) if op == "get" else
+                       "saída da área de transferência do servidor grande demais")
+    return p.returncode, out
 
 
 def clipboard_linux_secret(t, timeout):
@@ -11024,16 +11094,91 @@ def clipboard_linux_secret(t, timeout):
                                 "senhas): não foi copiada")
 
 
-def clipboard_do(op, data=None):
-    """Executa set (data = bytes UTF-8) ou get na sessão do Mesh. get -> texto. Erros = DiagErro (C2030-C2035)."""
-    t = clipboard_target()
-    timeout = CLIPBOARD_SET_S if op == "set" else CLIPBOARD_GET_S
+def clipboard_timeout(base, n):
+    """2.40: prazo do auxiliar = base + 1 s por MiB completo, até CLIPBOARD_TIMEOUT_MAX."""
+    return min(CLIPBOARD_TIMEOUT_MAX, base + (max(0, n) >> 20))
+
+
+def clipboard_size(n):
+    return "%d MiB" % (n >> 20) if n > CLIPBOARD_MAX else "%d KiB" % (n // 1024)
+
+
+def clipboard_utf8_ok(buf):
+    """UTF-8 estrito do texto INTEIRO (montado), em fatias de 1 MiB: sem criar uma cópia str do texto todo."""
+    dec = codecs.getincrementaldecoder("utf-8")()
+    with memoryview(buf) as mv:
+        try:
+            for i in range(0, len(mv), 1 << 20):
+                dec.decode(mv[i:i + (1 << 20)])
+            dec.decode(b"", True)
+        except UnicodeDecodeError:
+            return False
+    return True
+
+
+def clipboard_wipe(buf):
+    """2.40 (CL-9): zera e libera o bytearray do texto (bytes imutáveis só são soltos)."""
+    if not isinstance(buf, bytearray) or not buf:
+        return
+    n = len(buf)
+    with contextlib.suppress(BufferError, ValueError, TypeError, AttributeError):
+        if ctypes is not None:
+            arr = (ctypes.c_char * n).from_buffer(buf)
+            ctypes.memset(arr, 0, n)
+            del arr
+        else:
+            buf[:] = bytes(n)
+    with contextlib.suppress(BufferError):
+        del buf[:]
+
+
+def clipboard_mem_free():
+    """2.40 (CL-1): bytes de memória livre (Linux MemAvailable; Windows GlobalMemoryStatusEx.ullAvailPhys) ou None."""
     if IS_WINDOWS:
-        rc, out = clipboard_win_run(t, op, data, timeout)
+        k = win_dll("kernel32")
+        if k is None or ctypes is None:
+            return None
+        m = win_structs()[0]()
+        m.dwLength = ctypes.sizeof(m)
+        try:
+            return int(m.ullAvailPhys) if k.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+        except (AttributeError, OSError):
+            return None
+    for line in read_text(os.path.join(PROC, "meminfo"), 16384).splitlines():
+        p = line.split()
+        if len(p) >= 2 and p[0] == "MemAvailable:" and p[1].isdigit():
+            return int(p[1]) * 1024
+    return None
+
+
+def clipboard_mem_factor():
+    return CLIPBOARD_MEM_FACTOR_WIN if IS_WINDOWS else CLIPBOARD_MEM_FACTOR
+
+
+def clipboard_mem_check(total):
+    """CL-1: memória livre ≥ fator × total (2× Linux, 8× Windows), senão C2033 (sem medida = recusa)."""
+    free = clipboard_mem_free()
+    if free is None or free < clipboard_mem_factor() * total:
+        raise DiagErro("C2033", "memória insuficiente no servidor para o texto de %.1f MiB (é preciso %d× livre; "
+                                "livre: %s)" % (total / 1048576.0, clipboard_mem_factor(),
+                                                "desconhecida" if free is None else "%d MiB" % (free >> 20)))
+
+
+def clipboard_do(op, data=None, limit=CLIPBOARD_MAX):
+    """Executa set (data = bytes/bytearray UTF-8) ou get na sessão do Mesh. get -> texto (str); com limit acima de
+    CLIPBOARD_MAX (2.40, get em partes) -> os bytes UTF-8 já conferidos (bytearray no Windows). Erros = DiagErro
+    (C2030-C2035)."""
+    t = clipboard_target()
+    if op == "set":
+        timeout = clipboard_timeout(CLIPBOARD_SET_S, len(data or b""))
+    else:
+        timeout = CLIPBOARD_GET_S if limit <= CLIPBOARD_MAX else clipboard_timeout(CLIPBOARD_GET_S, limit)
+    if IS_WINDOWS:
+        rc, out = clipboard_win_run(t, op, data, timeout, limit)
     else:
         if op == "get":
-            clipboard_linux_secret(t, timeout)
-        rc, out = clipboard_linux_run(t, op, data, timeout)
+            clipboard_linux_secret(t, CLIPBOARD_GET_S)
+        rc, out = clipboard_linux_run(t, op, data, timeout, limit)
         if op == "get" and rc not in (None, 0):
             rc, out = 0, b""                              # xclip/wl-paste sem texto copiado: sai com erro
     if rc is None:
@@ -11043,7 +11188,7 @@ def clipboard_do(op, data=None):
         raise DiagErro("C2035", "a área de transferência do servidor está marcada como sensível (gerenciador de "
                                 "senhas): não foi copiada")
     if rc == CLIPBOARD_RC_BIG:
-        raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+        raise DiagErro("C2033", "texto maior que %s" % clipboard_size(CLIPBOARD_TOTAL_MAX if op == "set" else limit))
     if rc == CLIPBOARD_RC_BAD:
         raise DiagErro("C2033", "texto inválido (UTF-8 com NUL ou malformado)")
     if rc == CLIPBOARD_RC_BUSY:
@@ -11052,12 +11197,33 @@ def clipboard_do(op, data=None):
         raise DiagErro("C2034", "o auxiliar da área de transferência falhou (código %d)" % rc)
     if op != "get":
         return None
-    if len(out) > CLIPBOARD_MAX:
-        raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+    if len(out) > limit:
+        clipboard_wipe(out)
+        raise DiagErro("C2033", "texto maior que %s" % clipboard_size(limit))
+    if limit > CLIPBOARD_MAX:
+        if not clipboard_utf8_ok(out):
+            clipboard_wipe(out)
+            raise DiagErro("C2033", "a área de transferência do servidor não tem texto UTF-8 válido")
+        return out
     try:
-        return out.decode("utf-8")
+        return bytes(out).decode("utf-8")
     except UnicodeDecodeError:
         raise DiagErro("C2033", "a área de transferência do servidor não tem texto UTF-8 válido")
+    finally:
+        clipboard_wipe(out)
+
+
+class ClipXfer:
+    """2.40: uma transferência em partes (sentido set/get), presa à sessão que a abriu. buf = bytearray único
+    (set: cresce a cada parte; get: o instantâneo lido no get, congelado). Nunca vai para log/auditoria."""
+
+    def __init__(self, sess, sentido, total, sha, buf):
+        self.id = secrets.token_hex(16)
+        self.sess, self.sentido, self.total, self.sha, self.buf = sess, sentido, total, sha, buf
+        self.n = 0                       # set: bytes recebidos; get: maior offset+parte já enviado
+        self.h = hashlib.sha256() if sentido == "set" else None
+        self.t0 = self.last = time.monotonic()
+        self.busy = False                # set_fim com o auxiliar rodando (não expira nem aceita parte)
 
 
 def sql_qident(name):
@@ -11151,6 +11317,7 @@ class SqlSession:
 
     def finish(self, opened, code, msg):
         self.state = "fechada"
+        self.ed.clip_xfer_expire(sess=self)               # 2.40 (CL-9): sessão/túnel fechado = transferência descartada
         with self.mx:
             execs = list(self.execs.values())
         for e in execs:                                   # Central sumiu ou sessão encerrada: cancela no Postgres
@@ -11315,7 +11482,8 @@ class SqlSession:
             extra["clip_motivo"] = cb_why
         else:
             extra["clip"] = {"ops": ["set", "get"], "max_bytes": CLIPBOARD_MAX, "quadro_max": SQL_EXEC_FRAME_MAX,
-                             "por_s": CLIPBOARD_RATE}
+                             "por_s": CLIPBOARD_RATE,       # 2.40: texto grande em partes (§8.2)
+                             "partes": {"max_total": CLIPBOARD_TOTAL_MAX, "parte_max": CLIPBOARD_PART_MAX}}
         if version is not None:
             extra["pg_version"] = clip(version, 128)
         ia = self.export_dir()                            # 2.32 (SNT F3): exportar para a ia-tmp
@@ -11951,10 +12119,11 @@ class SqlSession:
         """2.36 (docs/ACESSO_REMOTO.md §8): exec {modo: clip, op: set|get, texto (set)}. Ordem: exec_id (C2003) →
         sync.clipboard/plataforma (C2030) → op (C2003) → texto (C2033) → vaga (C2032); a sessão do Mesh (C2031) e o
         auxiliar (C2034/C2035) na execução. Resposta: fim {exec_id, modo, op, bytes, ms, extra.texto (get)}. O texto
-        nunca vai para log nem auditoria (só tamanho e hora)."""
+        nunca vai para log nem auditoria (só tamanho e hora). 2.40: set_ini/set_parte/set_fim/get_parte e get
+        {partes: true} (§8.2)."""
         eid = d.get("exec_id")
         eid_s = eid if isinstance(eid, str) and SQL_ID_RE.match(eid) else None
-        ed, op, data = self.ed, d.get("op"), None
+        ed, op, data, partes = self.ed, d.get("op"), None, False
         try:
             if eid_s is None:
                 raise DiagErro("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
@@ -11963,8 +12132,12 @@ class SqlSession:
             why = clipboard_supported()
             if why:
                 raise DiagErro("C2030", "área de transferência indisponível neste servidor (%s)" % why)
+            if op in CLIPBOARD_XFER_OPS:
+                self.last_act = time.monotonic()
+                return getattr(self, "clip_" + op)(eid_s, d)
             if op not in ("set", "get"):
-                raise DiagErro("C2003", "op da área de transferência deve ser set ou get")
+                raise DiagErro("C2003", "op da área de transferência deve ser set, get, set_ini, set_parte, set_fim, "
+                                        "get_parte ou cancelar")
             if op == "set":
                 t = d.get("texto")
                 try:
@@ -11975,21 +12148,177 @@ class SqlSession:
                     raise DiagErro("C2033", "texto da área de transferência inválido (só texto UTF-8, sem NUL)")
                 if len(data) > CLIPBOARD_MAX:
                     raise DiagErro("C2033", "texto maior que %d KiB" % (CLIPBOARD_MAX // 1024))
+            elif d.get("partes") is True:
+                partes = True
+                if ed.clip_xfer_busy():                   # CL-1: uma transferência por agente
+                    raise DiagErro("C2032", "outra transferência grande da área de transferência em andamento "
+                                            "neste servidor")
+                try:
+                    clipboard_mem_check(CLIPBOARD_TOTAL_MAX)   # B-1: antes de ler (o tamanho só aparece depois)
+                except DiagErro:
+                    partes = "simples"            # B-1 ajustado: pouca memória = get simples (teto de 1 MiB)
             ed.clip_take()
         except DiagErro as x:
             return self.err(eid_s, x.codigo, str(x))
         self.last_act = time.monotonic()
-        threading.Thread(target=self.run_clip, args=(eid_s, op, data), name="clip", daemon=True).start()
-
-    def run_clip(self, eid, op, data):
-        t0, n, state, code = time.monotonic(), len(data or b""), "erro", None
         try:
-            text = clipboard_do(op, data)
-            doc = {"exec_id": eid, "modo": "clip", "op": op, "ms": round((time.monotonic() - t0) * 1000, 1)}
-            if op == "get":
+            threading.Thread(target=self.run_clip, args=(eid_s, op, data, partes), name="clip", daemon=True).start()
+        except Exception as x:                            # I-1: sem thread = vaga devolvida
+            ed.clip_done()
+            self.err(eid_s, "C2034", "não consegui iniciar a área de transferência (%s)" % type(x).__name__)
+
+    # 2.40: partes (CL-2/CL-3). set_ini/set_parte/get_parte rodam na thread do canal (em ordem, sem auxiliar); só o
+    # set_fim (auxiliar) vai para thread própria com a vaga do agente. Qualquer erro descarta a transferência.
+    def clip_fim(self, eid, op, **kw):
+        doc = {"exec_id": eid, "modo": "clip", "op": op}
+        doc.update(kw)
+        self.send(SQL_A_FIM, doc)
+
+    def clip_set_ini(self, eid, d):
+        total, sha, ed = d.get("total"), d.get("sha256"), self.ed
+        if not is_int(total) or not 1 <= total <= CLIPBOARD_TOTAL_MAX:
+            raise DiagErro("C2033", "tamanho do texto fora do limite (1 byte a %s)" % clipboard_size(
+                CLIPBOARD_TOTAL_MAX))
+        if not isinstance(sha, str) or not CLIPBOARD_SHA_RE.match(sha):
+            raise DiagErro("C2033", "sha256 inválido (64 dígitos hexadecimais minúsculos)")
+        if ed.clip_xfer_busy():
+            raise DiagErro("C2032", "outra transferência grande da área de transferência em andamento neste servidor")
+        clipboard_mem_check(total)
+        ed.clip_take(hold=False)                          # conta nos 2/s; não segura a vaga do auxiliar
+        x = ed.clip_xfer_new(self, "set", total, sha, bytearray())
+        self.clip_fim(eid, "set_ini", transf=x.id, sha256=sha, bytes=total)
+
+    def clip_set_parte(self, eid, d):
+        ed = self.ed
+        x = ed.clip_xfer_find(self, d.get("transf"), "set")
+        try:
+            off, dados = d.get("offset"), d.get("dados")
+            if not is_int(off) or off != x.n:
+                raise DiagErro("C2033", "parte fora de ordem (esperado o offset %d)" % x.n)
+            if not isinstance(dados, str) or not dados or len(dados) > CLIPBOARD_B64_MAX:
+                raise DiagErro("C2033", "parte vazia ou maior que %s" % clipboard_size(CLIPBOARD_PART_MAX))
+            try:
+                raw = base64.b64decode(dados, validate=True)
+            except ValueError:                            # binascii.Error é ValueError
+                raise DiagErro("C2033", "parte com base64 inválido") from None
+            dados = None
+            if not 1 <= len(raw) <= CLIPBOARD_PART_MAX:
+                raise DiagErro("C2033", "parte vazia ou maior que %s" % clipboard_size(CLIPBOARD_PART_MAX))
+            if x.n + len(raw) > x.total:                  # CL-3: antes de anexar
+                raise DiagErro("C2033", "a parte passa do tamanho declarado (%d bytes)" % x.total)
+            with ed.clip_mx:                              # I-2: nunca anexa num xfer já descartado pela varredura
+                if ed.clip_xfer is not x:
+                    raise DiagErro("C2036", "transferência da área de transferência desconhecida ou expirada: "
+                                            "comece de novo")
+                x.buf += raw
+                x.h.update(raw)
+                x.n += len(raw)
+                x.last = time.monotonic()
+        except DiagErro as e:
+            ed.clip_xfer_drop(x, "erro", e.codigo)
+            raise
+        self.clip_fim(eid, "set_parte", transf=x.id, bytes=x.n)
+
+    def clip_set_fim(self, eid, d):
+        ed = self.ed
+        x = ed.clip_xfer_find(self, d.get("transf"), "set")
+        ed.clip_take(rate=False)          # um auxiliar por vez; não conta nos 2/s. B-3: sem vaga = C2032 SEM descartar
+        x.busy = True                     # (a central tenta de novo; a varredura de 120 s continua valendo)
+        try:
+            threading.Thread(target=self.run_clip, args=(eid, "set_fim", None, False, x), name="clip",
+                             daemon=True).start()
+        except Exception as e:                            # I-1: sem thread = vaga devolvida e upload descartado
+            ed.clip_done()
+            x.busy = False
+            ed.clip_xfer_drop(x, "erro", "C2034")
+            raise DiagErro("C2034", "não consegui iniciar a gravação na área de transferência (%s)"
+                           % type(e).__name__) from None
+
+    def clip_get_parte(self, eid, d):
+        ed = self.ed
+        x = ed.clip_xfer_find(self, d.get("transf"), "get")
+        off = d.get("offset")
+        if not is_int(off) or not 0 <= off <= x.n or off >= x.total:
+            ed.clip_xfer_drop(x, "erro", "C2033")
+            raise DiagErro("C2033", "offset fora de ordem (até %d)" % x.n)
+        with memoryview(x.buf) as mv:
+            dados = base64.b64encode(mv[off:off + CLIPBOARD_PART_MAX]).decode("ascii")
+        end = min(x.total, off + CLIPBOARD_PART_MAX)
+        x.n, x.last = max(x.n, end), time.monotonic()
+        self.clip_fim(eid, "get_parte", transf=x.id, offset=off, bytes=end, extra={"dados": dados})
+        dados = None
+        if end == x.total:                                # última parte: auditoria única e memória liberada
+            ed.clip_xfer_drop(x, "concluida")
+
+    def clip_cancelar(self, eid, d):
+        """2.40: a central desiste (janela perdeu o foco/fechou): descarta a transferência DESTA sessão, nos dois
+        sentidos (memória zerada, transf invalidado). Não conta nos 2/s. Alheia/inexistente = C2036."""
+        x = self.ed.clip_xfer_find(self, d.get("transf"), None)
+        self.ed.clip_xfer_drop(x, "cancelada")
+        self.clip_fim(eid, "cancelar", transf=x.id)
+
+    def clip_check_set(self, x):
+        """CL-4, nesta ordem: tamanho, sha256 (compare_digest), UTF-8 estrito no texto montado, sem NUL."""
+        if x.n != x.total:
+            raise DiagErro("C2033", "transferência incompleta (%d de %d bytes)" % (x.n, x.total))
+        if not hmac.compare_digest(x.h.hexdigest(), x.sha):
+            raise DiagErro("C2033", "sha256 do texto recebido não confere")
+        if not clipboard_utf8_ok(x.buf):
+            raise DiagErro("C2033", "texto inválido (UTF-8 malformado)")
+        if b"\0" in x.buf:
+            raise DiagErro("C2033", "texto inválido (contém NUL)")
+
+    def run_clip(self, eid, op, data, partes=False, xfer=None):
+        t0, n, state, code, audit = time.monotonic(), len(data or b""), "erro", None, xfer is None
+        ed = self.ed
+        try:
+            if xfer is not None:                          # 2.40: set_fim (texto montado)
+                self.clip_check_set(xfer)
+                clipboard_do("set", xfer.buf, limit=CLIPBOARD_TOTAL_MAX)
+                state = "concluida"
+                self.clip_fim(eid, "set_fim", transf=xfer.id, bytes=xfer.total,
+                              ms=round((time.monotonic() - t0) * 1000, 1))
+                return
+            if partes == "simples":                       # B-1: get de sempre; texto maior = aviso próprio
+                partes = False
+                try:
+                    text = clipboard_do(op, data, limit=CLIPBOARD_MAX)
+                except DiagErro as e:
+                    if e.codigo == "C2033" and str(e).startswith("texto maior que"):
+                        raise DiagErro("C2033", CLIPBOARD_SEM_MEMORIA) from None
+                    raise
+            else:
+                text = clipboard_do(op, data, limit=CLIPBOARD_TOTAL_MAX if partes else CLIPBOARD_MAX)
+            doc = {"exec_id": eid, "modo": "clip", "op": op}
+            if op == "get" and partes and len(text) > CLIPBOARD_MAX:
+                n = len(text)                             # CL-5: sensível/UTF-8 já decididos no texto inteiro
+                try:
+                    clipboard_mem_check(n)
+                    sha = hashlib.sha256(text).hexdigest()
+                    x = ed.clip_xfer_new(self, "get", n, sha, text)
+                except DiagErro:
+                    clipboard_wipe(text)
+                    raise
+                text, audit = None, False                 # auditoria no último get_parte (ou no descarte)
+                doc.update(bytes=n, sha256=sha, transf=x.id, ms=round((time.monotonic() - t0) * 1000, 1))
+                if self.state != "aberta" or self.closing:      # M-1: a sessão fechou durante a leitura
+                    ed.clip_xfer_drop(x, "interrompida", "C2036")
+                    raise SqlClosed("sessão fechada durante a leitura da área de transferência")
+                try:
+                    self.send(SQL_A_FIM, doc)
+                except BaseException:
+                    ed.clip_xfer_drop(x, "interrompida", "C2036")
+                    raise
+                state = "concluida"
+                return
+            elif op == "get":
+                if partes:
+                    raw, text = text, bytes(text).decode("utf-8")
+                    clipboard_wipe(raw)
                 n = len(text.encode("utf-8"))
                 doc["extra"] = {"texto": text}
-            doc["bytes"] = n
+            doc.setdefault("bytes", n)
+            doc["ms"] = round((time.monotonic() - t0) * 1000, 1)
             state = "concluida"
             self.send(SQL_A_FIM, doc)
         except DiagErro as x:
@@ -12001,10 +12330,14 @@ class SqlSession:
             code = "C2034"
             self.err(eid, code, "falha inesperada na área de transferência (%s)" % type(x).__name__)
         finally:
-            self.ed.clip_done()
+            ed.clip_done()
             self.last_act = time.monotonic()
-            self.ed.audit_line({"ev": "clip", "sess": self.sess, "by": self.by, "op": op, "bytes": n,
-                                "ms": round((time.monotonic() - t0) * 1000, 1), "estado": state, "codigo": code})
+            if xfer is not None:                          # set_fim: grava ou não, a transferência acaba aqui
+                xfer.busy = False
+                ed.clip_xfer_drop(xfer, state, code)
+            elif audit:
+                ed.audit_line({"ev": "clip", "sess": self.sess, "by": self.by, "op": op, "bytes": n,
+                               "ms": round((time.monotonic() - t0) * 1000, 1), "estado": state, "codigo": code})
 
     def start_diag(self, d):
         """Ordem do §3: sync.diag (C2020) → exec_id (C2003) → op/plataforma (C2020) → args/formato (C2021) →
@@ -12440,29 +12773,86 @@ class SqlEditor:
         self.web_stats = {"sessoes": 0, "recusadas": 0}
         self.clip_mx = threading.Lock()      # 2.36: área de transferência (uma por vez, CLIPBOARD_RATE por segundo)
         self.clip_busy, self.clip_times = False, collections.deque()
+        self.clip_xfer = None                # 2.40: transferência em partes (uma por agente, CL-1)
         db.sql = self
 
     def say(self, msg):
         if self.out:
             self.out(msg)
 
-    def clip_take(self, now=None):
-        """2.36: vaga para um pedido da área de transferência: um por vez no agente e no máximo CLIPBOARD_RATE por
-        segundo; sem vaga = DiagErro C2032."""
+    def clip_take(self, now=None, rate=True, hold=True):
+        """2.36: vaga para um pedido da área de transferência: um por vez no agente (hold) e no máximo CLIPBOARD_RATE
+        por segundo (rate); sem vaga = DiagErro C2032. 2.40: set_fim não conta no rate; set_ini só conta no rate."""
         now = time.monotonic() if now is None else now
         with self.clip_mx:
             while self.clip_times and now - self.clip_times[0] >= 1.0:
                 self.clip_times.popleft()
-            if self.clip_busy:
+            if hold and self.clip_busy:
                 raise DiagErro("C2032", "outro pedido da área de transferência em andamento")
-            if len(self.clip_times) >= CLIPBOARD_RATE:
+            if rate and len(self.clip_times) >= CLIPBOARD_RATE:
                 raise DiagErro("C2032", "limite de %d pedidos por segundo da área de transferência" % CLIPBOARD_RATE)
-            self.clip_busy = True
-            self.clip_times.append(now)
+            if hold:
+                self.clip_busy = True
+            if rate:
+                self.clip_times.append(now)
 
     def clip_done(self):
         with self.clip_mx:
             self.clip_busy = False
+
+    # ---- 2.40: transferência em partes (docs/ACESSO_REMOTO.md §8.2, CL-1..CL-10 do Sentinela) ----
+    def clip_xfer_new(self, sess, sentido, total, sha, buf):
+        """Registra a transferência (uma por AGENTE: outra = C2032)."""
+        with self.clip_mx:
+            if self.clip_xfer is not None:
+                raise DiagErro("C2032", "outra transferência grande da área de transferência em andamento neste "
+                                        "servidor")
+            x = self.clip_xfer = ClipXfer(sess, sentido, total, sha, buf)
+        return x
+
+    def clip_xfer_busy(self):
+        with self.clip_mx:
+            return self.clip_xfer is not None
+
+    def clip_xfer_find(self, sess, tid, sentido):
+        """Transferência viva desta sessão, deste sentido (None = qualquer), com este transf; senão C2036 (desconhecida, expirada,
+        de outra sessão ou em gravação)."""
+        self.clip_xfer_expire()
+        with self.clip_mx:
+            x = self.clip_xfer
+            ok = (x is not None and isinstance(tid, str) and CLIPBOARD_TRANSF_RE.match(tid) is not None
+                  and hmac.compare_digest(x.id, tid) and x.sess is sess and sentido in (None, x.sentido)
+                  and not x.busy)
+            if ok:
+                x.last = time.monotonic()                 # o vigia não descarta no meio desta parte
+        if not ok:
+            raise DiagErro("C2036", "transferência da área de transferência desconhecida ou expirada: comece de novo")
+        return x
+
+    def clip_xfer_drop(self, x, estado, codigo=None):
+        """Descarta (zera e libera o texto, invalida o transf) e registra UMA linha de auditoria (só bytes e ms)."""
+        with self.clip_mx:
+            if x is None or self.clip_xfer is not x:
+                return False
+            self.clip_xfer = None
+        n = x.total if estado == "concluida" else x.n
+        clipboard_wipe(x.buf)
+        x.buf = x.h = None
+        self.audit_line({"ev": "clip", "sess": x.sess.sess, "by": x.sess.by, "op": x.sentido, "bytes": n,
+                         "ms": round((time.monotonic() - x.t0) * 1000, 1), "estado": estado, "codigo": codigo})
+        return True
+
+    def clip_xfer_expire(self, now=None, sess=None):
+        """CL-9: sem atividade há CLIPBOARD_XFER_IDLE_S ou a sessão dona fechou (sess) = descartada."""
+        now = time.monotonic() if now is None else now
+        with self.clip_mx:
+            x = self.clip_xfer
+        if x is None or x.busy:
+            return
+        if (sess is not None and x.sess is sess) or getattr(x.sess, "state", "") == "fechada":
+            self.clip_xfer_drop(x, "interrompida", "C2036")   # M-1: dona fechada também (varredura do step)
+        elif now - x.last > CLIPBOARD_XFER_IDLE_S:
+            self.clip_xfer_drop(x, "expirada", "C2036")
 
     # ---- ciclo de vida ----
     def start(self):
@@ -12495,6 +12885,7 @@ class SqlEditor:
     def step(self, wait=None):
         self.check()
         now = time.monotonic()
+        self.clip_xfer_expire(now)                        # 2.40 (CL-9/M-1): 1× por ciclo, mesmo sem sessão aberta
         for s in self.session_list():
             s.check(now)
         self.flush_audit()
@@ -32426,6 +32817,36 @@ def parked_renew(ident):
     return True
 
 
+def never_enrolled(ident):
+    """2.40.1 (Cadis-Windows, 2026-12-17): instalação com url/chave e login anônimo, mas cujo owners/{sid} nunca foi
+    criado (comando com JSON sem codigo_cadastro até a 2.40.0). Só consulta quando o sid ainda não foi confirmado como
+    meu (gate.owned): owners/{sid}/uid == meu uid = cadastrado (marca, não pergunta mais); null ou recusa (401/403:
+    as regras só deixam o dono ler) = nunca cadastrado, marca needs_enroll; rede fora/login que falhou = não sei,
+    segue como configurado (nunca reabre o cadastro de um servidor bom por engano)."""
+    g, sid = LiveGate.of(ident.base), ident.install_id
+    if not sid or g.owned == sid:
+        return False
+    live = LiveStatus(ident, ident.base)
+    try:
+        try:
+            cur = live.get("owners/%s/uid" % sid, timeout=15)
+        except CloudError as e:
+            if getattr(e, "code", 0) not in (401, 403):
+                return False
+            cur = None
+        me = live.uid()
+    except (CloudError, KeyError, TypeError):
+        return False
+    if cur is not None and cur == me:
+        live.gate_mark(sid)
+        return False
+    ident.data["needs_enroll"] = True                     # o próximo comando com código cadastra
+    ident.save()
+    print("AVISO: este servidor tem login no Firebase, mas nunca foi cadastrado (owners/%s ausente): falta o código "
+          "de cadastro" % sid)
+    return True
+
+
 def config_missing(ident):
     """Itens de configuração que faltam nesta instalação, na ordem de CONFIG_ITEMS."""
     miss = []
@@ -32435,8 +32856,9 @@ def config_missing(ident):
         miss.append("nome")
     g = LiveGate.of(ident.base)
     parked = bool(ident.install_id) and g.active(ident.install_id) and g.state == "removido"
-    if parked or ident.data.get("needs_enroll") or not LiveStatus(ident, ident.base).configured():
-        miss.append("firebase")                           # R3-3: parado/id novo = cadastrar de novo
+    if (parked or ident.data.get("needs_enroll") or not LiveStatus(ident, ident.base).configured()
+            or never_enrolled(ident)):
+        miss.append("firebase")                           # R3-3: parado/id novo = cadastrar de novo; 2.40.1: nunca cadastrado
     return miss                                           # 2.29: chave_catalogo não é mais pedida
 
 
@@ -32500,9 +32922,13 @@ def apply_config(ident, cfg, missing):
         db = fb.get("url") or cur.get("db_url") or FIREBASE_DB_URL
         key = fb.get("api_key") or cur.get("api_key") or FIREBASE_API_KEY
         if "codigo_cadastro" not in fb:
-            ident.data["live"] = {"db_url": db, "api_key": key}   # padrões das perguntas individuais
+            # 2.40.1: url/chave viram os padrões das perguntas, mas o servidor continua "precisa cadastrar" (antes o
+            # login anônimo do resgate do token fazia parecer configurado e o comando seguinte, com código, era ignorado)
+            ident.data["live"] = {"db_url": db, "api_key": key}
+            ident.data["needs_enroll"] = True
             ident.save()
-            print("Firebase: falta o codigo_cadastro no JSON (será perguntado)")
+            print("Firebase: falta o código de cadastro (codigo_cadastro) no JSON: servidor NÃO cadastrado; gere o "
+                  "comando de novo na central (ou informe o código quando for perguntado)")
         elif enroll_firebase(ident, db, key, fb["codigo_cadastro"]) == 0:
             left.remove("firebase")
     return left
@@ -35625,6 +36051,9 @@ def main():
     if not cloud.live.configured():
         if ask_ok and require_firebase(ident):
             cloud = CloudSync(log, ident, host)               # relê a configuração recém-salva
+        elif not cloud.live.configured() and ident.data.get("needs_enroll"):
+            print("AVISO: servidor NÃO cadastrado no Firebase (falta o código de cadastro); não aparece no painel "
+                  "central: gere o comando de instalação de novo na central")
         elif not cloud.live.configured():
             print("AVISO: Firebase não configurado; este servidor não aparece no painel central"
                   " (rode: %s --firebase-setup)" % sys.argv[0])
@@ -39237,4 +39666,4 @@ def mw_report(ident, out=print):
 
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.39.1:20261214T161151Z:AVcPaAY1BOCMJ1IWRXMmEF76JN1K18nyMW5QYyIrWzleGYwr6oxJE7Lm6ga5HU8xKjFqEq2RoQjZwNRhOm975w==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.40.1:20261218T050227Z:bFLi4Utjm7kNFcXyCai9fZ7O1KHrPJiB/hujKWANMxwRnhbi3kZoKtnQQMztmuCkOvpBOOuPJlZ78iuF9Hdmig==
