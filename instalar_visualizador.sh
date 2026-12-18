@@ -238,4 +238,4 @@ FIM
 [ "$SELF" -ef "$DIR/instalar_visualizador.sh" ] || cp "$SELF" "$DIR/instalar_visualizador.sh" 2> /dev/null
 read -r -p "Abrir agora? [S/n] " R
 case "$R" in n|N) ;; *) exec ./ver_relatorios.sh ;; esac
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.40.1:20261218T050227Z:ShHVzJaQEjZnTAwTUoo7mc1+R+jsIJ+RXD633IJdd3tjpOqPs/Ru2KZlHTPIYyBtuQ8HmMnm2bkUbwtyUfqPXw==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.41.0:20261218T211843Z:TK46ihtw4dMLz5SrlBRt/lpckvLyFzn3oTjOgsatNVJiB+kEE7PETsmfA5IeYJJpAsNzzEU86EPjtXbNs5Y3ow==

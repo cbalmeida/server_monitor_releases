@@ -110,7 +110,7 @@ except ImportError:
 from array import array
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "2.40.1"
+VERSION = "2.41.0"
 # Projeto Firebase da C2 (padrão do --firebase-setup). Não são segredos: a URL só identifica o banco e
 # a chave só identifica o projeto (restrita às APIs de login); o acesso é decidido pelas regras.
 FIREBASE_DB_URL = "https://c2-server-monitor-default-rtdb.firebaseio.com"
@@ -2851,6 +2851,7 @@ class Monitor:
         self.svc = None                 # ServiceKeeper (controle de serviços com Autorizo, v2.28)
         self.mw = None                  # MwKeeper (instalação do C2 Manager Web pela central, 2.32)
         self.sock = None                # SocketWatch (2.39, monitor do SocketServer -> socket_status)
+        self.bridge = None              # BridgeLink (2.41, C2 Database Bridge -> bridge_status), só no Linux
 
     def say(self, s):
         if self.out:
@@ -3247,6 +3248,8 @@ class Monitor:
             self.mw.stop()
         if getattr(self, "sock", None) is not None:
             self.sock.stop()
+        if getattr(self, "bridge", None) is not None:
+            self.bridge.stop()
         if self.sql is not None:
             self.sql.stop()
         if self.db is not None:
@@ -4694,6 +4697,7 @@ SYNC_DEFAULTS = {
     "backup_check": True,        # 2.37: verificação do backup do banco (BackupKeeper -> backup_status/<sid>; exige db_access)
     "backup_fix": True,          # 2.37 E5: correção do backup por ordem assinada da central (c2-backup-fix-v1, Autorizo)
     "socket_watch": True,        # 2.39: monitor do SocketServer (processo/porta/sondas -> socket_status/<sid>)
+    "bridge": True,              # 2.41: escrita no C2 Database Bridge com ticket da central (bridge_status/<sid>)
 }
 HIST_MIN_GAP = 600               # mudança de estado só antecipa o histórico se o último envio tiver > 10 min
 HB_POLL = 5                      # s entre verificações da thread do heartbeat
@@ -11486,6 +11490,8 @@ class SqlSession:
                              "partes": {"max_total": CLIPBOARD_TOTAL_MAX, "parte_max": CLIPBOARD_PART_MAX}}
         if version is not None:
             extra["pg_version"] = clip(version, 128)
+        if getattr(self.ed, "bridge", None) is not None:  # 2.41: C2 Database Bridge (docs/BRIDGE_TICKET.md)
+            extra.update(self.ed.bridge.hello())
         ia = self.export_dir()                            # 2.32 (SNT F3): exportar para a ia-tmp
         if ia is not None:
             extra["exportar"] = {"pasta": ia, "max_bytes": PULL_MAX}
@@ -11604,6 +11610,8 @@ class SqlSession:
             return self.start_diag(d)
         if d.get("modo") == "clip":                       # 2.36: área de transferência (não precisa do PostgreSQL)
             return self.start_clip(d)
+        if d.get("modo") == "bridge":                     # 2.41: escrita no C2 Database Bridge (docs/BRIDGE_TICKET.md)
+            return self.start_bridge(d)
         if not self.banco_ok:                             # 2.28: sessão só diagnóstico (PostgreSQL fora)
             return self.err(eid if isinstance(eid, str) else None, "08001", "sem conexão com o PostgreSQL: sessão "
                             "só de diagnóstico (%s)" % self.banco_err)
@@ -12113,6 +12121,121 @@ class SqlSession:
         if not rows or rows[0][0] is None:
             return ""
         return "%s.%s" % (sql_qident(rows[0][0]), sql_qident(rows[0][1]))
+
+    # ---- 2.41 bridge ticket: escrita no C2 Database Bridge (docs/BRIDGE_TICKET.md) ----
+    def start_bridge(self, d):
+        """exec {modo: bridge, op: health|exec|batch, corpo (texto JSON, exec/batch), ticket {text, esig}}. Ordem:
+        exec_id (C2003) → Bridge neste agente (C2040) → op (C2003) → exec_id repetido (C2001) → vaga (53400); o
+        corpo, o ticket (C2041) e a chamada (C2040/C2042/C2043/C2044) na thread da execução."""
+        eid = d.get("exec_id")
+        eid_s = eid if isinstance(eid, str) and SQL_ID_RE.match(eid) else None
+        link = getattr(self.ed, "bridge", None)
+        op = d.get("op")
+        try:
+            if eid_s is None:
+                raise DiagErro("C2003", "exec_id inválido (formato ^[0-9]{13}_[0-9a-z]{8}$)")
+            if link is None or not link.on():
+                raise DiagErro("C2040", "C2 Database Bridge desligado ou indisponível neste agente (sync.bridge)")
+            if op not in BRIDGE_OPS:
+                raise DiagErro("C2003", "op do Bridge deve ser health, exec ou batch")
+            if self.ed.exec_known(eid_s):
+                raise DiagErro("C2001", "exec_id já recebido: nada foi reexecutado")
+        except DiagErro as x:
+            return self.err(eid_s, x.codigo, x.msg)
+        e = self.take_slot(eid_s, {"modo": "bridge", "op": op, "corpo": d.get("corpo"), "ticket": d.get("ticket"),
+                                   "sql": ""})
+        if e is not None:
+            self.last_act = time.monotonic()
+            self.launch(e, self.run_bridge)
+
+    def run_bridge(self, e):
+        ed, link, o, t0 = self.ed, self.ed.bridge, e.d, time.monotonic()
+        eid, op, state, aud = e.id, o["op"], "erro", None
+        try:
+            if op == "health":
+                link.refresh()
+                with link.mx:
+                    doc = {"exec_id": eid, "modo": "bridge", "op": op, "estado": link.estado,
+                           "detalhe": clip(link.detalhe, 300)}
+                doc.update(link.hello())
+                doc["ms"] = round((time.monotonic() - t0) * 1000, 1)
+                state = "concluida"
+                self.send(SQL_A_FIM, doc)
+                return
+            try:
+                exp = bridge_body(op, o["corpo"])
+                if not link.health and link.refresh() != "ok":
+                    raise BridgeFalha("indisponivel", "Bridge %s%s" % (link.estado, (": " + link.detalhe)
+                                                                       if link.detalhe else ""))
+                tk = link.authorize(o["ticket"], exp, self.by)
+            except BridgeRecusa as r:
+                ed.audit_line({"ev": "bridge_recusa", "sess": self.sess, "by": self.by, "exec_id": eid, "op": op,
+                               "motivo": r.motivo})
+                return self.err(eid, "C2041", "ticket recusado: %s" % r.motivo, motivo=r.motivo)
+            aud = {"ev": "bridge", "sess": self.sess, "by": self.by, "exec_id": eid, "op": op, "tid": tk["tid"],
+                   "ticket_by": tk["by"], "connection": exp["connection"], "profile": exp["profile"],
+                   "db": tk["db"], "classe": tk["classe"], "commit": exp["commit"], "sql_sha256": exp["sql_sha256"],
+                   "sql": exp["sql"], "origem": e.origem}
+            ed.audit_line(dict(aud, estado="enviando"), sync=True)      # antes de enviar (sem os parâmetros, B4)
+            body = bridge_body_with(o["corpo"], o["ticket"], "c2t-" + tk["tid"])
+            st, text, rid, tries = link.send(op, body, exp["timeout_s"] + BRIDGE_SLACK)
+            aud.update(http=st, request_id=rid, tentativas=tries)
+            if st == 200:
+                try:
+                    r = json.loads(text)
+                except ValueError:
+                    r = {}
+                r = r if isinstance(r, dict) else {}
+                doc = {"exec_id": eid, "modo": "bridge", "op": op, "status": st, "tid": tk["tid"],
+                       "request_id": rid, "tentativas": tries, "resposta": text,
+                       "ms": round((time.monotonic() - t0) * 1000, 1)}
+                for k in ("commit", "rows_affected", "rows_ok", "implicit_commit"):
+                    if k in r:
+                        doc[k] = r[k]
+                aud.update(commit_estado=r.get("commit"), linhas=r.get("rows_affected", r.get("rows_ok")))
+                state = "concluida"
+                self.send(SQL_A_FIM, doc)
+                return
+            try:
+                er = (json.loads(text) or {}).get("error") or {}
+            except (ValueError, AttributeError):
+                er = {}
+            er = er if isinstance(er, dict) else {}
+            code, msg = clip(str(er.get("code") or ""), 40), clip(str(er.get("message") or ""), 500)
+            aud.update(codigo=code)
+            if st == 403 and code == "TICKET_INVALID":
+                motivo = msg.split("ticket recusado:", 1)[-1].strip() if "ticket recusado:" in msg else msg
+                motivo = motivo if re.fullmatch(r"[a-z_]{1,32}", motivo or "") else "desconhecido"
+                aud.update(motivo=motivo)
+                return self.err(eid, "C2042", "Bridge recusou o ticket: %s" % motivo, motivo=motivo, tid=tk["tid"])
+            return self.err(eid, "C2043", "Bridge respondeu %d %s%s" % (st, code, (": " + msg) if msg else ""),
+                            status=st, codigo=code or None, db_code=er.get("db_code") if is_int(er.get(
+                                "db_code")) else None, tid=tk["tid"], request_id=rid)
+        except DiagErro as x:
+            return self.err(eid, x.codigo, x.msg)
+        except BridgeFalha as x:
+            if aud is not None:
+                aud.update(falha=x.tipo)
+            if x.tipo == "incerto":
+                return self.err(eid, "C2044", "resultado desconhecido: confira no banco antes de autorizar de novo "
+                                              "(%s)" % x, tid=aud and aud["tid"])
+            if x.tipo == "cortada":                       # B1: 200 sem corpo inteiro = sem commit nem linhas
+                return self.err(eid, "C2043", "resposta acima de %d MiB, resultado desconhecido: confira no banco "
+                                              "antes de autorizar de novo" % (BRIDGE_RESP_MAX >> 20),
+                                status=x.status, codigo="RESPOSTA_GRANDE", tid=aud and aud["tid"],
+                                request_id=x.request_id)
+            return self.err(eid, "C2040", "C2 Database Bridge indisponível: %s" % x)
+        except SqlClosed:
+            state = "interrompida"
+        except Exception as x:                            # sem traceback nem texto: só o tipo
+            self.err(eid, "XX000", "falha inesperada no Bridge (%s)" % type(x).__name__)
+        finally:
+            e.final = state
+            if aud is not None:
+                ed.audit_line(dict(aud, estado=state, ms=round((time.monotonic() - t0) * 1000, 1)), sync=True)
+            self.drop_slot(e)
+            ed.remember(eid, state)
+            self.last_act = time.monotonic()
 
     # ---- 2.28 b: canal de diagnóstico (docs/DIAGNOSTICO.md) ----
     def start_clip(self, d):
@@ -12774,6 +12897,7 @@ class SqlEditor:
         self.clip_mx = threading.Lock()      # 2.36: área de transferência (uma por vez, CLIPBOARD_RATE por segundo)
         self.clip_busy, self.clip_times = False, collections.deque()
         self.clip_xfer = None                # 2.40: transferência em partes (uma por agente, CL-1)
+        self.bridge = None                   # 2.41: BridgeLink (C2 Database Bridge), só no Linux
         db.sql = self
 
     def say(self, msg):
@@ -35820,6 +35944,9 @@ def parse_args():
     p.add_argument("--instalar-servico", action="store_true",
                    help="Linux, como root: registra o serviço systemd (inicia com o servidor), passa a coleta para "
                         "ele e sai (usado pelo instalar.sh; sem systemd grava um @reboot no cron)")
+    p.add_argument("--bridge-usuario", action="store_true",
+                   help="Linux, como root: cria a conta de sistema %s (nologin, sem home) no grupo %s, usada para "
+                        "falar com o C2 Database Bridge (usado pelo instalar.sh) e sai" % (BRIDGE_USER, BRIDGE_GROUP))
     p.add_argument("--diagnostico", action="store_true",
                    help="mostra sistema, Python, uma amostra de cada fonte, configuração, rede, banco local, "
                         "editor SQL (certificado e relays) e tarefa agendada (para colar no suporte) e sai")
@@ -35922,6 +36049,10 @@ def main():
         log = a.view or log
     base = os.path.dirname(os.path.abspath(log))
     ident = Identity(base)
+    if a.bridge_usuario:
+        ok, why = bridge_user_ensure()
+        print("Conta %s para o C2 Database Bridge: %s" % (BRIDGE_USER, "pronta" if ok else "NÃO criada (%s)" % why))
+        sys.exit(0 if ok else 1)
     if a.diagnostico:
         sys.exit(run_diagnostics(log, ident, host, script_dir))
     if a.parar:
@@ -36103,6 +36234,8 @@ def main():
             mon.backup.queues = mon.queues                                  # pg_dump visto na amostra de conexões
             mon.backup.biz = lambda: (a.biz_start, a.biz_end)               # E3: leitura completa fora dele
             mon.sock = SocketWatch(cloud, mon.db, out=mon.say, ready=lambda: sync.last_hb > 0)   # SocketServer (2.39)
+            if not IS_WINDOWS:                                              # C2 Database Bridge (2.41)
+                mon.bridge = mon.sql.bridge = BridgeLink(cloud, out=mon.say)
     # autoatualização: só o coletor; ao gravar a versão nova para a coleta e o laço abaixo sai para reiniciar
     mon.updater = Updater(os.path.abspath(__file__), ident.sync_cfg(), out=mon.say, on_restart=mon.stop_ev.set,
                           state_path=os.path.join(cloud.dir, UPDATE_STATE_FILE))
@@ -36183,6 +36316,10 @@ def main():
             print("Verificação do backup do banco (descoberta): %s." % (
                 "ligada junto com o acesso ao banco" if c["backup_check"] and c["db_access"]
                 else "DESLIGADA (sync.%s)" % ("backup_check" if not c["backup_check"] else "db_access")))
+        if mon.bridge is not None:
+            mon.bridge.start()
+            print("C2 Database Bridge: %s." % ("liga sozinho quando o pacote c2-bridge existir"
+                                               if ident.sync_cfg()["bridge"] else "DESLIGADO (sync.bridge)"))
         if mon.sock is not None:
             mon.sock.start()
             print("Monitor do SocketServer: %s." % ("liga sozinho ao achar o processo ou o banco do FV"
@@ -39664,6 +39801,847 @@ def mw_report(ident, out=print):
         out("  última ordem: %s %s -> %s (%s)" % (u.get("aid"), u.get("action"), u.get("resultado"), u.get("para")))
 
 
+# ---- 2.41 bridge ticket (C2 Database Bridge: ticket de escrita c2-bridge-sql-v1; docs/BRIDGE_TICKET.md) ----
+# O agente NÃO assina: confere o ticket que a central assinou (esig da chave de ordens, como uma ordem) e só então
+# o leva ao Bridge pelo socket Unix, num processo filho com o uid próprio c2monitor-bridge (o Bridge recusa root;
+# T-9). Canal: o túnel do editor SQL (exec modo "bridge"): o ticket nunca passa pelo RTDB nem fica em disco (T-7).
+# O Bridge confere tudo de novo, sozinho (não confia no agente); o agente recusa antes o que dá para ver daqui
+# (os mesmos motivos do Bridge) e gasta o tid no seu store (fsync) antes de enviar.
+BRIDGE_TAG = "c2-bridge-sql-v1"
+BRIDGE_SOCK = "/run/c2-bridge/bridge.sock"
+BRIDGE_ETC = "/etc/c2-bridge"                 # do pacote c2-bridge (root:c2bridge 0750); o agente grava só o sid
+BRIDGE_SID_FILE = "sid"                       # /etc/c2-bridge/sid: install_id do agente (root 0644), §10
+BRIDGE_USER = "c2monitor-bridge"              # conta de sistema do agente para o Bridge (nologin, sem home)
+BRIDGE_GROUP = "c2bridge-clients"             # grupo do socket do Bridge
+BRIDGE_ROOT_UID = 0                           # dono exigido de /etc/c2-bridge e do sid (os testes trocam)
+BRIDGE_TICKET_MAX = 4096                      # bytes do texto canônico
+BRIDGE_TTL = 600                              # s: expires_at - ts
+BRIDGE_SKEW = 300                             # s: relógio local (igual ao Bridge)
+BRIDGE_STORE_FILE = "bridge_tickets.json"     # SYNC_DIR: tids gastos (fsync) e piso
+BRIDGE_STORE_MAX = 20000                      # tids vivos no store (cheio = recusa, nunca expurga antes)
+BRIDGE_STATUS_FILE = "bridge_status.json"     # SYNC_DIR: último bridge_status publicado (só na mudança)
+BRIDGE_BODY_MAX = 900 * 1024                  # bytes do corpo (o quadro da central tem 1 MiB)
+BRIDGE_RESP_MAX = 8 << 20                     # bytes da resposta lida do Bridge
+BRIDGE_CHECK = 60                             # s entre olhadas no socket (barato: stat)
+BRIDGE_HEALTH_EVERY = 600                     # s entre /health (antes, se o socket mudar)
+BRIDGE_DENIED_WAIT = 3600                     # s sem regravar bridge_status depois de recusa das regras
+BRIDGE_TIMEOUT_DEFAULT, BRIDGE_TIMEOUT_MAX = 300, 3600   # s (options.timeout_s); o filho espera + BRIDGE_SLACK
+BRIDGE_SLACK = 30
+BRIDGE_TRIES = 3                              # tentativas com a mesma idempotency_key em falha de transporte
+BRIDGE_OPS = ("health", "exec", "batch")
+BRIDGE_SHELLS = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false")   # I3: shells aceitos da conta, lista exata
+BRIDGE_REFRESH_GAP = 5                        # s: no mínimo entre duas leituras do /health (I1: op health em laço)
+BRIDGE_EXEC_KEYS = ("connection", "profile", "sql", "parameters", "options")
+BRIDGE_EXEC_OPTS = ("timeout_s", "commit")
+BRIDGE_BATCH_KEYS = ("connection", "profile", "sql", "rows", "options")
+BRIDGE_BATCH_OPTS = ("stop_on_error", "commit_partial", "timeout_s")
+BRIDGE_NUM_MAX = 256
+BRIDGE_ESTADOS = ("ok", "sem_bridge", "sem_usuario", "usuario_inseguro", "sem_monitor", "erro", "desligado")
+BRIDGE_SID_RE = re.compile(r"[0-9a-f]{32}")
+BRIDGE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+BRIDGE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+BRIDGE_DB_RE = re.compile(r"[A-Za-z0-9_$#.-]{1,128}/[A-Za-z0-9_$#.-]{1,128}")
+BRIDGE_LINES = (BRIDGE_SID_RE, BRIDGE_ID_RE, BRIDGE_NAME_RE, BRIDGE_DB_RE, BRIDGE_NAME_RE,
+                re.compile(r"exec|batch"), re.compile(r"WRITE|DDL|PROCEDURAL"), re.compile(r"[01]"),
+                re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9a-f]{64}"), re.compile(r"[0-9a-f]{32}"),
+                re.compile(r"[1-9][0-9]{0,11}"), re.compile(r"[1-9][0-9]{0,11}"), re.compile(r"[A-Za-z0-9_-]{1,128}"))
+BRIDGE_POS_RE = re.compile(r"[1-9][0-9]{0,3}")
+BRIDGE_PNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,29}")
+BRIDGE_TYPE_RE = re.compile(r"[A-Z][A-Z0-9_ ]{0,31}")
+BRIDGE_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+# motivo -> texto curto (os mesmos nomes do 403 TICKET_INVALID do Bridge; "by" e "agente" são só do agente)
+BRIDGE_MOTIVOS = {
+    "ausente": "pedido sem ticket", "tamanho": "texto acima de 4096 bytes",
+    "dominio": "texto não começa por c2-bridge-sql-v1 (outra ordem assinada)",
+    "formato": "linhas a mais/a menos ou alguma fora do seu formato", "esig_formato": "esig fora do formato",
+    "kid_desconhecido": "chave fora das ORDER_KEYS deste agente", "assinatura": "assinatura não confere",
+    "sid_ausente": "agente sem install_id", "sid": "ticket de outro servidor", "bridge_id_ausente":
+    "bridge_id deste Bridge desconhecido (sem /health)", "bridge_id": "ticket de outro Bridge",
+    "conexao": "connection diferente da do pedido", "perfil": "profile diferente do pedido",
+    "endpoint": "endpoint diferente do pedido", "sql": "sql_sha256 diferente do SQL do pedido",
+    "parametros": "parâmetro sem forma canônica", "params": "params_sha256 diferente dos parâmetros do pedido",
+    "commit": "commit diferente do pedido", "commit_partial": "batch com commit_partial",
+    "prazo": "validade fora de 1..600 s", "adiantado": "ts adiantado mais de 300 s",
+    "vencido": "ticket vencido", "piso": "ticket anterior ao piso do store",
+    "by": "ticket autorizado por outra conta que não a da sessão", "tid_repetido": "tid já usado",
+    "store": "store de tickets do agente corrompido ou sem gravação", "store_cheio": "store de tickets cheio"}
+
+
+class BridgeRecusa(Exception):
+    """Ticket/pedido recusado pelo agente: motivo = um de BRIDGE_MOTIVOS (o mesmo nome do Bridge)."""
+
+    def __init__(self, motivo):
+        Exception.__init__(self, motivo)
+        self.motivo = motivo
+
+
+class BridgeFalha(Exception):
+    """Chamada ao Bridge que não chegou ao fim: tipo = indisponivel (nada enviado) | incerto (pode ter rodado) |
+    cortada (respondeu acima de BRIDGE_RESP_MAX: resultado desconhecido, status/request_id da resposta)."""
+
+    def __init__(self, tipo, msg, status=None, request_id=None):
+        Exception.__init__(self, msg)
+        self.tipo, self.status, self.request_id = tipo, status, request_id
+
+
+def bridge_json(text):
+    """JSON do corpo como o Bridge lê: números como texto exato (Decimal, nunca float), chave repetida, NaN e
+    Infinity recusados (ValueError)."""
+    def pairs(items):
+        d = {}
+        for k, v in items:
+            if k in d:
+                raise ValueError("chave repetida: %s" % k)
+            d[k] = v
+        return d
+
+    def const(x):
+        raise ValueError("%s não é JSON" % x)
+    return json.loads(text, object_pairs_hook=pairs, parse_float=decimal.Decimal, parse_int=decimal.Decimal,
+                      parse_constant=const)
+
+
+def bridge_num(d):
+    """BigDecimal(texto).stripTrailingZeros().toPlainString(); zero e -0 = "0"; > 256 caracteres = recusa."""
+    if not d.is_finite():
+        raise BridgeRecusa("parametros")
+    sign, digits, exp = d.as_tuple()
+    digits = list(digits)
+    if not any(digits):
+        return "0"
+    while digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    if len(digits) > BRIDGE_NUM_MAX or abs(exp) > BRIDGE_NUM_MAX:   # antes de montar (1e999999999)
+        raise BridgeRecusa("parametros")
+    s = "".join(str(x) for x in digits)
+    if exp >= 0:
+        t = s + "0" * exp
+    elif -exp >= len(s):
+        t = "0." + "0" * (-exp - len(s)) + s
+    else:
+        t = s[:exp] + "." + s[exp:]
+    t = ("-" if sign else "") + t
+    if len(t) > BRIDGE_NUM_MAX:
+        raise BridgeRecusa("parametros")
+    return t
+
+
+def bridge_value(v):
+    """VALOR da forma canônica (§3.1): \\N, s:texto escapado, n:número; booleano/objeto/lista = recusa."""
+    if v is None:
+        return "\\N"
+    if isinstance(v, str):
+        try:
+            v.encode("utf-8")                     # surrogate solto (UTF-16 inválido)
+        except UnicodeEncodeError:
+            raise BridgeRecusa("parametros") from None
+        return "s:" + v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+    if isinstance(v, decimal.Decimal):
+        return "n:" + bridge_num(v)
+    raise BridgeRecusa("parametros")
+
+
+def bridge_key(name):
+    """Chave de ordenação e NOME canônico: posicional "1".."9999" -> #n (antes, numérico); nomeado ASCII -> upper."""
+    if isinstance(name, str) and BRIDGE_POS_RE.fullmatch(name):
+        return (0, int(name), "#" + name)
+    if isinstance(name, str) and BRIDGE_PNAME_RE.fullmatch(name):
+        return (1, 0, name.upper())
+    raise BridgeRecusa("parametros")
+
+
+def bridge_lines(items):
+    out = {}
+    for name, rest in items:
+        k = bridge_key(name)
+        if k[2] in out:
+            raise BridgeRecusa("parametros")      # nomes iguais depois do upper
+        out[k[2]] = (k, rest)
+    return [k[2] + "\t" + rest for k, rest in sorted(out.values())]
+
+
+def bridge_params_canon(params):
+    """Forma canônica dos parâmetros de /v1/exec (docs/ticket-escrita.md §3.1, vetores-ticket-v1.json)."""
+    if params is None:
+        return ""
+    if not isinstance(params, dict):
+        raise BridgeRecusa("parametros")
+    items = []
+    for name, p in params.items():
+        if isinstance(p, dict):
+            if set(p) - {"mode", "type", "value"}:
+                raise BridgeRecusa("parametros")
+            mode = p.get("mode", "in")
+            if not isinstance(mode, str) or not mode.isascii() or mode.lower() not in ("in", "out", "inout"):
+                raise BridgeRecusa("parametros")
+            mode = mode.lower()
+            typ = p.get("type")
+            if typ is None:
+                if mode != "in":
+                    raise BridgeRecusa("parametros")
+                typ = "-"
+            elif not (isinstance(typ, str) and typ.isascii() and BRIDGE_TYPE_RE.fullmatch(typ.upper())):
+                raise BridgeRecusa("parametros")
+            else:
+                typ = typ.upper()
+            if mode == "out" and "value" in p:
+                raise BridgeRecusa("parametros")
+            val = p.get("value")
+            if isinstance(val, (dict, list)):
+                raise BridgeRecusa("parametros")
+            items.append((name, "%s\t%s\t%s" % (mode, typ, bridge_value(None if mode == "out" else val))))
+        elif isinstance(p, list):
+            raise BridgeRecusa("parametros")
+        else:
+            items.append((name, "in\t-\t" + bridge_value(p)))
+    return "\n".join(bridge_lines(items))
+
+
+def bridge_rows_canon(rows):
+    """Forma canônica das linhas de /v1/batch: contagem, depois linha<TAB>i e os parâmetros de cada linha."""
+    if not isinstance(rows, list) or not rows:
+        raise BridgeRecusa("parametros")
+    out = [str(len(rows))]
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise BridgeRecusa("parametros")
+        out.append("linha\t%d" % i)
+        out.extend(bridge_lines([(k, "in\t-\t" + bridge_value(v)) for k, v in row.items()]))
+    return "\n".join(out)
+
+
+def bridge_sha(s, motivo):
+    try:
+        return hashlib.sha256(s.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        raise BridgeRecusa(motivo) from None
+
+
+def bridge_body(op, corpo):
+    """Corpo (texto JSON) que a central manda para /v1/exec|/v1/batch, sem ticket nem idempotency_key (o agente
+    acrescenta). Formato errado = DiagErro C2003; parâmetro sem forma canônica / commit_partial = BridgeRecusa.
+    Devolve o que o ticket tem de bater: connection, profile, endpoint, commit, sql_sha256, params_sha256."""
+    if not isinstance(corpo, str) or not corpo.strip():
+        raise DiagErro("C2003", "corpo ausente (texto JSON do pedido ao Bridge)")
+    if len(corpo.encode("utf-8", "surrogatepass")) > BRIDGE_BODY_MAX:
+        raise DiagErro("54000", "corpo maior que %d KiB" % (BRIDGE_BODY_MAX // 1024))
+    try:
+        b = bridge_json(corpo)
+    except (ValueError, RecursionError) as x:
+        raise DiagErro("C2003", "corpo JSON inválido (%s)" % clip(str(x), 200)) from None
+    if not isinstance(b, dict):
+        raise DiagErro("C2003", "corpo deve ser um objeto JSON")
+    keys, opts = (BRIDGE_EXEC_KEYS, BRIDGE_EXEC_OPTS) if op == "exec" else (BRIDGE_BATCH_KEYS, BRIDGE_BATCH_OPTS)
+    extra = sorted(set(b) - set(keys))
+    if extra:
+        raise DiagErro("C2003", "campo não aceito no corpo: %s (ticket e idempotency_key são do agente)"
+                       % ", ".join(clip(k, 40) for k in extra[:3]))
+    for k in ("connection", "profile", "sql"):
+        if not isinstance(b.get(k), str) or not b[k].strip():
+            raise DiagErro("C2003", "%s é obrigatório (texto)%s" % (k, " com ticket" if k == "profile" else ""))
+    o = b.get("options")
+    if o is None:
+        o = {}
+    if not isinstance(o, dict) or set(o) - set(opts):
+        raise DiagErro("C2003", "options inválido (aceitos: %s)" % ", ".join(opts))
+    for k in ("commit", "stop_on_error", "commit_partial"):
+        if k in o and not isinstance(o[k], bool):
+            raise DiagErro("C2003", "options.%s deve ser true ou false" % k)
+    t = o.get("timeout_s")
+    if t is not None and not (isinstance(t, decimal.Decimal) and t == t.to_integral_value() and
+                              1 <= t <= BRIDGE_TIMEOUT_MAX):
+        raise DiagErro("C2003", "options.timeout_s deve ser inteiro de 1 a %d" % BRIDGE_TIMEOUT_MAX)
+    if op == "exec":
+        canon, commit = bridge_params_canon(b.get("parameters")), "1" if o.get("commit", True) else "0"
+    else:
+        if o.get("commit_partial") is True:
+            raise BridgeRecusa("commit_partial")  # o ticket aprova tudo ou nada
+        canon, commit = bridge_rows_canon(b.get("rows")), "1"
+    return {"connection": b["connection"], "profile": b["profile"], "endpoint": op, "commit": commit,
+            "sql_sha256": bridge_sha(b["sql"], "sql"), "params_sha256": bridge_sha(canon, "parametros"),
+            "timeout_s": int(t) if t is not None else BRIDGE_TIMEOUT_DEFAULT, "sql": b["sql"]}
+
+
+def bridge_ticket_parse(text):
+    """Texto canônico -> lista das 15 linhas (motivos tamanho, dominio, formato; T-4/T-5)."""
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(text) > BRIDGE_TICKET_MAX or len(raw) > BRIDGE_TICKET_MAX:
+        raise BridgeRecusa("tamanho")
+    if not text.startswith(BRIDGE_TAG + "\n"):
+        raise BridgeRecusa("dominio")
+    lines = text.split("\n")
+    if len(lines) != 1 + len(BRIDGE_LINES):
+        raise BridgeRecusa("formato")
+    for rx_, line in zip(BRIDGE_LINES, lines[1:]):
+        if not rx_.fullmatch(line):
+            raise BridgeRecusa("formato")
+    return lines
+
+
+def bridge_ticket_check(ticket, exp, sid, bridge_id, now, floor=0, by=None, keys=None):
+    """Confere o ticket contra o pedido, na ordem do Bridge (docs/ticket-escrita.md §4.3; classe e db ficam com o
+    Bridge, que os calcula do SQL e da sessão viva). by (sessão do canal) None = não confere. Devolve
+    {tid, ts, expires_at, by}; recusa = BridgeRecusa(motivo)."""
+    if not isinstance(ticket, dict) or not isinstance(ticket.get("text"), str) or not isinstance(
+            ticket.get("esig"), str) or set(ticket) - {"text", "esig"}:
+        raise BridgeRecusa("ausente")
+    text, esig = ticket["text"], ticket["esig"]
+    lines = bridge_ticket_parse(text)
+    m = ESIG_RE.fullmatch(esig)
+    raw = b64u_dec(m.group(2)) if m else None
+    if raw is None or len(raw) != 64:
+        raise BridgeRecusa("esig_formato")
+    if m.group(1) not in order_keys(keys):
+        raise BridgeRecusa("kid_desconhecido")
+    if not esig_verify(text, esig, keys):
+        raise BridgeRecusa("assinatura")
+    (t_sid, t_bid, t_conn, t_db, t_prof, t_end, t_cls, t_commit, t_sql, t_par, tid, ts, xp, t_by) = lines[1:]
+    if not (isinstance(sid, str) and BRIDGE_SID_RE.fullmatch(sid)):
+        raise BridgeRecusa("sid_ausente")
+    if t_sid != sid:
+        raise BridgeRecusa("sid")
+    if not (isinstance(bridge_id, str) and BRIDGE_ID_RE.fullmatch(bridge_id)):
+        raise BridgeRecusa("bridge_id_ausente")
+    if t_bid != bridge_id:
+        raise BridgeRecusa("bridge_id")
+    for got, want, motivo in ((t_conn, exp["connection"], "conexao"), (t_prof, exp["profile"], "perfil"),
+                              (t_end, exp["endpoint"], "endpoint"), (t_sql, exp["sql_sha256"], "sql"),
+                              (t_par, exp["params_sha256"], "params"), (t_commit, exp["commit"], "commit")):
+        if got != want:
+            raise BridgeRecusa(motivo)
+    ts, xp = int(ts), int(xp)
+    if xp <= ts or xp - ts > BRIDGE_TTL:
+        raise BridgeRecusa("prazo")
+    if ts > now + BRIDGE_SKEW:
+        raise BridgeRecusa("adiantado")
+    if now > xp + BRIDGE_SKEW:
+        raise BridgeRecusa("vencido")
+    if xp <= floor:
+        raise BridgeRecusa("piso")
+    if by is not None and t_by != by:
+        raise BridgeRecusa("by")
+    mine = "\n".join([BRIDGE_TAG, sid, bridge_id, exp["connection"], t_db, exp["profile"], exp["endpoint"], t_cls,
+                      exp["commit"], exp["sql_sha256"], exp["params_sha256"], tid, str(ts), str(xp), t_by])
+    if mine != text:
+        raise BridgeRecusa("formato")
+    return {"tid": tid, "ts": ts, "expires_at": xp, "by": t_by, "db": t_db, "classe": t_cls}
+
+
+def bridge_body_with(corpo, ticket, idem):
+    """Corpo enviado ao Bridge: o texto da central (bytes intactos) + idempotency_key + ticket no objeto raiz."""
+    s = corpo.rstrip()
+    out = s[:-1] + ',"idempotency_key":%s,"ticket":{"text":%s,"esig":%s}}' % (
+        json.dumps(idem), json.dumps(ticket["text"]), json.dumps(ticket["esig"]))
+    bridge_json(out)                              # continua um objeto sem chave repetida
+    return out
+
+
+class BridgeTids:
+    """Store dos tids gastos (SYNC_DIR/bridge_tickets.json, 600): fsync antes de enviar ao Bridge, guardado até
+    expires_at + 300 s; piso = maior expires_at já expurgado (T-3: abaixo dele recusa seja qual for o relógio).
+    Ilegível/corrompido/sem gravação = toda escrita recusada (motivo store, fail-closed, T-8); cheio = store_cheio."""
+
+    def __init__(self, path, maxn=BRIDGE_STORE_MAX):
+        self.path, self.max = path, maxn
+        self.mx = threading.Lock()
+        self.tids, self.floor, self.error = None, 0, ""
+
+    def load(self):
+        if self.tids is not None or self.error:
+            return
+        try:
+            with open(self.path, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            self.tids = {}
+            return
+        except OSError as x:
+            self.error = "ilegível (%s)" % type(x).__name__
+            return
+        try:
+            d = json.loads(raw.decode("utf-8"))
+            tids, floor = d["tids"], d["piso"]
+            ok = (d.get("v") == 1 and isinstance(tids, dict) and is_int(floor) and floor >= 0 and all(
+                isinstance(k, str) and re.fullmatch(r"[0-9a-f]{32}", k) and is_int(x) and x > 0
+                for k, x in tids.items()))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            ok = False
+        if not ok:
+            self.error = "corrompido"
+            return
+        self.tids, self.floor = dict(tids), floor
+
+    def purge(self, now):
+        for k in [k for k, x in self.tids.items() if x + BRIDGE_SKEW < now]:
+            self.floor = max(self.floor, self.tids.pop(k))
+
+    def state(self, now):
+        """(piso, erro) para a conferência; com o store aberto e expurgado."""
+        with self.mx:
+            self.load()
+            if self.error:
+                return 0, self.error
+            self.purge(now)
+            return self.floor, ""
+
+    def consume(self, tid, expires_at, now):
+        with self.mx:
+            self.load()
+            if self.error:
+                raise BridgeRecusa("store")
+            self.purge(now)
+            if expires_at <= self.floor:
+                raise BridgeRecusa("piso")
+            if tid in self.tids:
+                raise BridgeRecusa("tid_repetido")
+            if len(self.tids) >= self.max:
+                raise BridgeRecusa("store_cheio")
+            new = dict(self.tids)
+            new[tid] = expires_at
+            try:
+                os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+                write_private(self.path, json.dumps({"v": 1, "piso": self.floor, "tids": new},
+                                                    separators=(",", ":")), durable=True)
+                fsync_dir(os.path.dirname(self.path))
+            except OSError as x:
+                self.error = "sem gravação (%s)" % type(x).__name__
+                raise BridgeRecusa("store") from None
+            self.tids = new
+
+
+def fsync_dir(path):
+    """fsync do diretório (a troca do arquivo sobrevive a uma queda); sem suporte (Windows) = nada."""
+    if IS_WINDOWS:
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# Filho que fala com o Bridge: interpretador novo (-I, sem herdar threads/travas do agente), troca para o uid
+# c2monitor-bridge (grupos = só c2bridge-clients) ANTES de abrir o socket e confere que não volta a root.
+BRIDGE_CHILD = r'''
+import http.client, json, os, socket, sys
+def out(d, code):
+    sys.stdout.write(json.dumps(d)); sys.stdout.flush(); sys.exit(code)
+a = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+if os.geteuid() == 0 or os.getuid() == 0:
+    import grp, pwd
+    try:
+        pw = pwd.getpwnam(a["user"]); gid = grp.getgrnam(a["group"]).gr_gid
+        if pw.pw_uid == 0 or pw.pw_gid == 0:
+            raise OSError("conta com uid/gid 0")
+        os.setgroups([gid]); os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid); os.setresuid(pw.pw_uid, pw.pw_uid, pw.pw_uid)
+    except (KeyError, OSError) as x:
+        out({"erro": "uid", "detalhe": type(x).__name__ + ": " + str(x)[:200]}, 3)
+    if 0 in os.getresuid() or 0 in os.getresgid() or 0 in os.getgroups():
+        out({"erro": "uid", "detalhe": "continua root"}, 3)
+    try:
+        os.setuid(0)
+    except OSError:
+        pass
+    else:
+        out({"erro": "uid", "detalhe": "voltou a root"}, 3)
+os.umask(0o077)
+class C(http.client.HTTPConnection):
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(a["sock"])
+        self.sock = s
+c = C("localhost", timeout=a["timeout"])
+body = a.get("body")
+h = {"Host": "localhost", "Accept": "application/json", "Connection": "close", "User-Agent": "c2-server-monitor"}
+try:
+    c.connect()
+except OSError as x:
+    out({"erro": "conexao", "detalhe": type(x).__name__ + ": " + str(x)[:200]}, 2)
+try:
+    if body is not None:
+        h["Content-Type"] = "application/json"
+        c.request(a["method"], a["path"], body=body.encode("utf-8"), headers=h)
+    else:
+        c.request(a["method"], a["path"], headers=h)
+    r = c.getresponse()
+    data = r.read(a["max"] + 1)
+except (OSError, http.client.HTTPException) as x:
+    out({"erro": "incerto", "detalhe": type(x).__name__ + ": " + str(x)[:200]}, 4)
+out({"status": r.status, "body": data[:a["max"]].decode("utf-8", "replace"), "cortada": len(data) > a["max"],
+     "request_id": r.getheader("X-Request-Id")}, 0)
+'''
+
+
+def bridge_child_argv():
+    return [sys.executable, "-I", "-c", BRIDGE_CHILD]
+
+
+def bridge_call(method, path, body=None, timeout=30):
+    """Uma troca HTTP/1.1 com o Bridge pelo socket Unix, no filho com o uid c2monitor-bridge (agente root) ou o
+    próprio uid (agente sem root). Devolve (status, texto, request_id); BridgeFalha indisponivel (nada enviado)
+    ou incerto (pode ter chegado)."""
+    if IS_WINDOWS:
+        raise BridgeFalha("indisponivel", "C2 Database Bridge só no Linux")
+    if os.geteuid() == 0:
+        ok, why = bridge_user_check()
+        if not ok:
+            raise BridgeFalha("indisponivel", "conta %s: %s" % (BRIDGE_USER, why))
+    a = {"user": BRIDGE_USER, "group": BRIDGE_GROUP, "sock": BRIDGE_SOCK, "method": method, "path": path,
+         "body": body, "timeout": timeout, "max": BRIDGE_RESP_MAX}
+    try:
+        p = subprocess.run(bridge_child_argv(), input=json.dumps(a).encode("utf-8"), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=timeout + 15, cwd="/", close_fds=True,
+                           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    except subprocess.TimeoutExpired:
+        raise BridgeFalha("incerto" if body is not None else "indisponivel",
+                          "o Bridge não respondeu em %d s" % timeout) from None
+    except OSError as x:
+        raise BridgeFalha("indisponivel", "não consegui iniciar o processo do Bridge (%s)" % x) from None
+    try:
+        d = json.loads(p.stdout.decode("utf-8"))
+    except ValueError:
+        d = {"erro": "incerto", "detalhe": "processo do Bridge terminou sem resposta (código %s)" % p.returncode}
+    if p.returncode == 0 and is_int(d.get("status")):
+        if d.get("cortada"):                      # B1: nunca um 200 "sem commit nem linhas" a partir de meia resposta
+            raise BridgeFalha("cortada", "resposta do Bridge acima de %d MiB" % (BRIDGE_RESP_MAX >> 20),
+                              status=d["status"], request_id=d.get("request_id"))
+        return d["status"], d.get("body") or "", d.get("request_id")
+    tipo = "incerto" if d.get("erro") == "incerto" and body is not None else "indisponivel"
+    raise BridgeFalha(tipo, clip("%s: %s" % ({"uid": "troca de usuário", "conexao": "sem conexão com o socket",
+                                             "incerto": "conexão caiu"}.get(d.get("erro"), "falha"),
+                                            d.get("detalhe") or ""), 300))
+
+
+def bridge_nologin():
+    for p in BRIDGE_SHELLS:
+        if os.path.exists(p):
+            return p
+    return "/bin/false"
+
+
+def bridge_user_check():
+    """(True, "") com a conta de sistema pronta: uid/gid ≠ 0, shell nologin/false, home que ela não grava e membro
+    de c2bridge-clients; senão (False, sem_usuario | usuario_inseguro | sem_grupo | fora_do_grupo)."""
+    if IS_WINDOWS:
+        return False, "windows"
+    import grp
+    import pwd
+    try:
+        pw = pwd.getpwnam(BRIDGE_USER)
+    except KeyError:
+        return False, "sem_usuario"
+    if pw.pw_uid == 0 or pw.pw_gid == 0 or pw.pw_shell not in BRIDGE_SHELLS:
+        return False, "usuario_inseguro"
+    if pw.pw_dir != "/nonexistent" and os.path.lexists(pw.pw_dir or "/"):
+        return False, "usuario_inseguro"              # I3: home só /nonexistent ou inexistente
+    try:
+        g = grp.getgrnam(BRIDGE_GROUP)
+    except KeyError:
+        return False, "sem_grupo"
+    if BRIDGE_USER not in g.gr_mem and pw.pw_gid != g.gr_gid:
+        return False, "fora_do_grupo"
+    return True, ""
+
+
+def bridge_user_ensure(run=None):
+    """Cria o que falta (root, Linux): grupo c2bridge-clients, conta de sistema c2monitor-bridge (nologin, home
+    /nonexistent, grupo próprio) e a entrada no grupo. Conta já existente fora do padrão (usuario_inseguro) não é
+    mexida: fica recusada. Devolve (ok, motivo)."""
+    ok, why = bridge_user_check()
+    if ok or why in ("usuario_inseguro", "windows") or os.geteuid() != 0:
+        return ok, why
+    run = run or (lambda argv: subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30))
+    steps = []
+    import grp
+    try:
+        grp.getgrnam(BRIDGE_GROUP)
+    except KeyError:
+        steps.append(["groupadd", "--system", BRIDGE_GROUP])
+    if why == "sem_usuario":
+        steps.append(["useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell",
+                      bridge_nologin(), "--user-group", "--comment", "C2 Server Monitor (cliente do C2 Database "
+                      "Bridge)", BRIDGE_USER])
+    steps.append(["usermod", "-a", "-G", BRIDGE_GROUP, BRIDGE_USER])
+    for argv in steps:
+        exe = shutil.which(argv[0], path="/usr/sbin:/sbin:/usr/bin:/bin")
+        if exe is None:
+            return False, "sem %s" % argv[0]
+        try:
+            r = run([exe] + argv[1:])
+        except (OSError, subprocess.SubprocessError) as x:
+            return False, "%s: %s" % (argv[0], type(x).__name__)
+        if r.returncode != 0:
+            return False, clip("%s: %s" % (argv[0], (r.stderr or b"").decode("utf-8", "replace").strip()), 200)
+    return bridge_user_check()
+
+
+def bridge_sid_write(sid, etc=None):
+    """/etc/c2-bridge/sid = install_id (root 0644, §10), só se a pasta existe (pacote c2-bridge instalado), é do root
+    e ninguém mais grava nela; troca atômica sem seguir link. Devolve "" (gravado ou já igual) ou o motivo."""
+    if IS_WINDOWS or not (isinstance(sid, str) and BRIDGE_SID_RE.fullmatch(sid)):
+        return "sid inválido"
+    etc = etc or BRIDGE_ETC
+    try:
+        dfd = os.open(etc, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return "sem %s" % etc
+    tmp = ".sid.novo"
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid != BRIDGE_ROOT_UID or st.st_mode & 0o022:
+            return "%s fora do padrão (dono/permissão)" % etc
+        try:
+            fd = os.open(BRIDGE_SID_FILE, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+            try:                                  # I5: FIFO plantada não trava a thread (O_NONBLOCK + S_ISREG)
+                fs = os.fstat(fd)
+                cur = os.read(fd, 128).decode("ascii", "replace").strip() if stat.S_ISREG(fs.st_mode) else None
+            finally:
+                os.close(fd)
+            if cur == sid and fs.st_uid == BRIDGE_ROOT_UID and stat.S_IMODE(fs.st_mode) == 0o644 and \
+                    stat.S_ISREG(fs.st_mode):
+                return ""
+        except OSError:
+            pass
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dfd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        try:
+            os.write(fd, (sid + "\n").encode("ascii"))
+            os.fchmod(fd, 0o644)
+            if os.geteuid() == 0:
+                os.fchown(fd, BRIDGE_ROOT_UID, BRIDGE_ROOT_UID)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, BRIDGE_SID_FILE, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+        return ""
+    except OSError as x:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=dfd)
+        return "não gravou o sid (%s)" % type(x).__name__
+    finally:
+        os.close(dfd)
+
+
+def bridge_health_parse(text):
+    """/health detalhado -> só o que vai para a central: bridge_id, kids e o db de cada conexão/perfil (o resto, como
+    last_error e pools, fica de fora). None = resposta sem os campos detalhados (o cliente não tem monitor)."""
+    try:
+        h = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(h, dict) or "bridge_id" not in h:
+        return None
+    bid = h.get("bridge_id")
+    t = h.get("ticket") if isinstance(h.get("ticket"), dict) else {}
+    kids = sorted({k for k in (t.get("kids") or []) if isinstance(k, str) and KID_RE.fullmatch(k)})[:16]
+    perfis = []
+    conns = h.get("connections") if isinstance(h.get("connections"), dict) else {}
+    for cn in sorted(conns):
+        profs = conns[cn] if isinstance(conns[cn], dict) else {}
+        for pn in sorted(profs):
+            if not (BRIDGE_NAME_RE.fullmatch(cn) and BRIDGE_NAME_RE.fullmatch(pn)) or len(perfis) >= 64:
+                continue
+            p = {"connection": cn, "profile": pn}
+            db = profs[pn].get("db") if isinstance(profs[pn], dict) else None
+            if isinstance(db, str) and BRIDGE_DB_RE.fullmatch(db):
+                p["db"] = db
+            perfis.append(p)
+    return {"bridge_id": bid if isinstance(bid, str) and BRIDGE_ID_RE.fullmatch(bid) else None, "kids": kids,
+            "perfis": perfis}
+
+
+class BridgeLink:
+    """Elo do agente com o C2 Database Bridge deste servidor (thread 'bridge'): enquanto o pacote existir, garante a
+    conta c2monitor-bridge e o /etc/c2-bridge/sid, lê o /health detalhado (10 min, ou na hora se o socket mudar) e
+    publica bridge_status/{sid} só na mudança. As escritas chegam pelo canal do editor SQL (SqlSession.start_bridge)
+    e passam por authorize (ticket conferido + tid gasto) e send (filho com o uid próprio)."""
+
+    def __init__(self, cloud, out=None):
+        self.cloud, self.live, self.ident, self.out = cloud, cloud.live, cloud.ident, out
+        self.sid = self.ident.install_id
+        self.tids = BridgeTids(os.path.join(cloud.dir, BRIDGE_STORE_FILE))
+        self.status_path = os.path.join(cloud.dir, BRIDGE_STATUS_FILE)
+        self.mx = threading.Lock()
+        self.stop_ev = threading.Event()
+        self.thread = None
+        self.health = None                # {bridge_id, kids, perfis} do último /health bom
+        self.estado, self.detalhe = "sem_bridge", ""
+        self.next_at, self.sock_id, self.last_ref = 0.0, None, None
+        self.sent = read_json(self.status_path)
+        self.denied_until = 0.0
+
+    def say(self, s):
+        if self.out:
+            self.out(s)
+
+    def on(self):
+        return not IS_WINDOWS and bool(self.ident.sync_cfg().get("bridge", True))
+
+    @staticmethod
+    def present():
+        return os.path.exists(BRIDGE_SOCK) or os.path.isdir(BRIDGE_ETC)
+
+    def start(self):
+        self.thread = threading.Thread(target=self.loop, name="bridge", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+
+    def loop(self):
+        while not self.stop_ev.is_set():
+            try:
+                self.tick(time.time())
+            except Exception as x:                    # nunca derruba o agente
+                self.say("Bridge: falha inesperada (%s)" % type(x).__name__)
+            self.stop_ev.wait(BRIDGE_CHECK)
+
+    def tick(self, now):
+        try:
+            s = os.stat(BRIDGE_SOCK)
+            sid_ = (s.st_ino, s.st_mtime)
+        except OSError:
+            sid_ = None
+        if now >= self.next_at or sid_ != self.sock_id:
+            self.sock_id = sid_
+            self.refresh(now)
+
+    def refresh(self, now=None):
+        """Lê o /health e publica o resumo. Devolve o estado."""
+        now = time.time() if now is None else now
+        mono = time.monotonic()
+        if self.last_ref is not None and 0 <= mono - self.last_ref < BRIDGE_REFRESH_GAP:
+            return self.estado                    # I1: no máximo 1 leitura a cada BRIDGE_REFRESH_GAP s
+        self.last_ref = mono
+        self.next_at = now + BRIDGE_HEALTH_EVERY
+        health, det = None, ""
+        if not self.on():
+            est = "desligado"
+        elif not self.present():
+            est = "sem_bridge"
+        else:
+            est = ""
+            if os.geteuid() == 0:
+                ok, why = bridge_user_ensure()
+                if not ok:
+                    est, det = ("usuario_inseguro" if why == "usuario_inseguro" else "sem_usuario"), why
+                bad = bridge_sid_write(self.sid)
+                if bad:
+                    det = clip((det + "; " if det else "") + bad, 300)
+            if not est:
+                try:
+                    st, text, _ = bridge_call("GET", "/health", timeout=10)
+                    health = bridge_health_parse(text) if st == 200 else None
+                    if st != 200:
+                        est, det = "erro", clip("/health respondeu %d" % st, 300)
+                    elif health is None:
+                        est, det = "sem_monitor", ("o Bridge não mostra o /health detalhado para %s (monitor = true "
+                                                   "no cliente)" % BRIDGE_USER)
+                    elif health["bridge_id"] is None:
+                        est, det = "erro", "Bridge sem bridge_id (reinstale o pacote c2-bridge)"
+                    else:
+                        est = "ok"
+                except BridgeFalha as x:
+                    est, det = "erro", clip(str(x), 300)
+        with self.mx:
+            self.estado, self.detalhe, self.health = est, det, health if est == "ok" else None
+        self.publish()
+        return est
+
+    def doc(self):
+        d = {"proto": 1, "agent_version": VERSION, "estado": self.estado, "detalhe": clip(self.detalhe, 300)}
+        h = self.health
+        if h is not None:
+            d["bridge_id"] = h["bridge_id"]
+            if h["kids"]:
+                d["kids"] = ",".join(h["kids"])
+            if h["perfis"]:
+                d["perfis"] = {str(i): p for i, p in enumerate(h["perfis"])}
+        return d
+
+    def publish(self):
+        """bridge_status/{sid} só na mudança; servidor sem Bridge que nunca publicou não grava nada."""
+        doc = self.doc()
+        if doc == self.sent or (self.sent is None and doc["estado"] in ("sem_bridge", "desligado")) or \
+                time.time() < self.denied_until or not self.sid:
+            return False
+        try:
+            self.live.patch("", {"bridge_status/" + self.sid: dict(doc, at={".sv": "timestamp"})}, timeout=15)
+        except CloudError as x:
+            if getattr(x, "denied", False) or getattr(x, "code", 0) in (400, 401, 403):
+                self.denied_until = time.time() + BRIDGE_DENIED_WAIT    # regras sem o nó (ainda não publicadas)
+            self.say("Bridge: não gravou bridge_status (%s)" % x)
+            return False
+        if self.sent is None or self.sent.get("estado") != doc["estado"]:
+            self.say("Bridge: %s%s" % (doc["estado"], " — " + doc["detalhe"] if doc["detalhe"] else ""))
+        self.sent = doc
+        with contextlib.suppress(OSError):
+            write_private(self.status_path, json.dumps(doc, separators=(",", ":")))
+        return True
+
+    def hello(self):
+        """hello_ok do canal: bridge {ops, bridge_id, kids, perfis, ttl_s} com o Bridge pronto; senão bridge_motivo."""
+        with self.mx:
+            h, est = self.health, self.estado
+        if h is None:
+            return {"bridge_motivo": est if est != "ok" else "erro"}
+        return {"bridge": {"ops": list(BRIDGE_OPS), "ticket": BRIDGE_TAG, "bridge_id": h["bridge_id"],
+                           "kids": h["kids"], "perfis": h["perfis"], "ttl_s": BRIDGE_TTL}}
+
+    def authorize(self, ticket, exp, by, now=None):
+        """Ticket conferido (bridge_ticket_check) e tid gasto no store (fsync) antes de qualquer envio. bridge_id
+        diferente do conhecido = relê o /health uma vez (Bridge reinstalado) antes de recusar."""
+        now = time.time() if now is None else now
+        floor, err = self.tids.state(now)
+        if err:
+            raise BridgeRecusa("store")
+        bid = self.health["bridge_id"] if self.health else None
+        try:
+            t = bridge_ticket_check(ticket, exp, self.sid, bid, now, floor=floor, by=by)
+        except BridgeRecusa as r:
+            if r.motivo not in ("bridge_id", "bridge_id_ausente"):
+                raise
+            self.refresh()
+            bid = self.health["bridge_id"] if self.health else None
+            t = bridge_ticket_check(ticket, exp, self.sid, bid, now, floor=floor, by=by)
+        self.tids.consume(t["tid"], t["expires_at"], now)
+        return t
+
+    def send(self, op, body, timeout):
+        """POST /v1/<op>. Falha de transporte = reenvia o MESMO corpo (mesma idempotency_key: o Bridge devolve o
+        resultado guardado em vez de executar de novo) até BRIDGE_TRIES vezes. Devolve (status, texto, request_id,
+        tentativas)."""
+        last, incerto = None, False
+        for n in range(1, BRIDGE_TRIES + 1):
+            try:
+                st, text, rid = bridge_call("POST", "/v1/" + op, body, timeout=timeout)
+            except BridgeFalha as x:
+                if x.tipo == "cortada":
+                    raise                         # chegou e respondeu: reenviar não esclarece nada
+                last, incerto = x, incerto or x.tipo == "incerto"
+                if n < BRIDGE_TRIES:
+                    self.stop_ev.wait(n)
+                continue
+            if st == 409 and "andamento" in text:
+                incerto = True                    # o 1º envio ainda roda no Bridge
+                if n < BRIDGE_TRIES:
+                    self.stop_ev.wait(2 * n)
+                    continue
+                raise BridgeFalha("incerto", "o Bridge ainda executa o pedido com esta idempotency_key")
+            if incerto and st != 200:
+                # M1 (Sentinela): depois de um envio incerto, qualquer final que não seja o resultado (403
+                # tid_repetido de um Bridge reiniciado, 409, 5xx) NÃO prova que nada rodou: resultado desconhecido
+                raise BridgeFalha("incerto", "depois de uma queda o Bridge respondeu %d em vez do resultado" % st)
+            return st, text, rid, n
+        raise BridgeFalha("incerto" if incerto else "indisponivel", str(last))
+
+
 if __name__ == "__main__":
     main()
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.40.1:20261218T050227Z:bFLi4Utjm7kNFcXyCai9fZ7O1KHrPJiB/hujKWANMxwRnhbi3kZoKtnQQMztmuCkOvpBOOuPJlZ78iuF9Hdmig==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.41.0:20261218T211843Z:aOhTzjUyG6UeenV8v0Iz1e2smi9aLy2KHF0dlwtaGMJenhcSYagexQ9DtcxVrR70YC2cnW1y2TpDztpNIlw57Q==

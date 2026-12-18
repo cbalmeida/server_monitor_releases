@@ -409,6 +409,13 @@ if [ -n "${USAGE_MONITOR_CONFIG:-}" ]; then
     fi
     unset USAGE_MONITOR_CONFIG
 fi
+# conta de sistema do agente para o C2 Database Bridge (2.41, docs/BRIDGE_TICKET.md): c2monitor-bridge, nologin,
+# sem home, no grupo c2bridge-clients; o Bridge recusa root e o agente fala com ele só por um processo filho com ela
+if $SUDO "$PY" usage_monitor.py --bridge-usuario > /dev/null 2>&1; then
+    ok "conta c2monitor-bridge (C2 Database Bridge)"
+else
+    echo "  [aviso] conta c2monitor-bridge não criada agora: o monitor tenta de novo quando o C2 Database Bridge existir."
+fi
 
 # 3. Iniciar ------------------------------------------------------------------
 echo "3. Iniciando o monitor"
@@ -490,4 +497,4 @@ if [ -t 0 ] && [ -t 1 ] && tmux has-session -t "$SESSAO" 2> /dev/null; then
     exec tmux -u attach -t "$SESSAO"
 fi
 echo "Abra o painel com: sudo tmux -u attach -t $SESSAO"
-# c2sig:v1:c2rel-m-69b53421e63eacf1:2.40.1:20261218T050227Z:R2T1gPktR5DImo3Md/LDGro6JR72TS2lsAFRoiyhNtJfqvzj+sH7vD3+G6W/un28PwPVSdjDBmT9wyywcmPgCg==
+# c2sig:v1:c2rel-m-69b53421e63eacf1:2.41.0:20261218T211843Z:MwIMbunNnKv5G+t9eR5K3dR7oA7m3Hj297xTJ4sPCqxk6uPM8N5d7N59ICh8B+fwIwG/CSlL3TMPPIOu1wCpvA==
